@@ -537,9 +537,14 @@ pub fn revealed(text: &str) -> String {
     shown
 }
 
+/// A path as a reviewer sees it. A tab is normal in code, but not here.
+pub fn shown_path(path: &str) -> String {
+    revealed(path).replace('\t', "<U+0009>")
+}
+
 /// Spell out deceptive characters, so that neither a reviewer nor an agent misses
 /// them. Paths stay as they are, because files are found by them; whoever shows
-/// one calls [`revealed`]. Run this before anything computes positions in a line.
+/// one calls [`shown_path`]. Run this before anything computes positions in a line.
 pub fn reveal_invisible(model: &mut DiffModel) {
     let reveal = |text: &mut String| {
         // The line ending of a file with Windows line endings.
@@ -703,6 +708,7 @@ mod tests {
         ] {
             assert_eq!(revealed(ordinary), ordinary);
         }
+        assert_eq!(shown_path("evil\t.js"), "evil<U+0009>.js");
     }
 
     #[test]

@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Tabs show. revu used to drop them, so Go code and Makefiles had no indentation, and a
+  line that moved out of an `if` looked the same as before.
 - Folds that you opened stay open on a live refresh. An edit that added or removed a
   fold above one used to close it, and could open another one instead.
 - In the split and vertical layouts, `w`, `Left` / `Right`, search, and copying reach

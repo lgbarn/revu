@@ -11,7 +11,7 @@ use crate::tui::style::{Color, Modifier, Style};
 use crate::tui::text::{Line, Span};
 
 use crate::comments::{Comment, Comments, LinePos};
-use crate::diff::{binary_note, revealed, DiffLine, DiffModel, FileDiff, FileStatus, LineKind};
+use crate::diff::{binary_note, shown_path, DiffLine, DiffModel, FileDiff, FileStatus, LineKind};
 use crate::expand::{self, Gap};
 use crate::fold::{compute_hunk_folds, file_fold_id, gap_id, is_expanded, is_generated, FoldId};
 use crate::highlight::{Highlighter, Paint};
@@ -142,7 +142,7 @@ pub fn file_summaries(model: &DiffModel) -> Vec<FileSummary> {
                 }
             }
             FileSummary {
-                path: revealed(&file.path),
+                path: shown_path(&file.path),
                 path_bytes: file.path_bytes.clone(),
                 status: file.meta.status,
                 additions,
@@ -290,7 +290,12 @@ fn file_rows(
         LayoutMode::Split => split_rows,
         LayoutMode::Vertical => vertical_rows,
     };
-    rows(model, files, highlighter, theme, opts, folds, width, paint)
+    let mut rendered = rows(model, files, highlighter, theme, opts, folds, width, paint);
+    // Code has none left. Hunk headers and commit messages can.
+    for line in &mut rendered.lines {
+        expand_tabs(&mut line.spans);
+    }
+    rendered
 }
 
 /// Prepend the commit/stash metadata header (the model preamble) above the
@@ -309,7 +314,9 @@ fn prepend_commit_header(rendered: &mut RenderedDiff, preamble: &[String], theme
             } else {
                 theme.gutter
             };
-            Line::styled(raw.clone(), Style::default().fg(color))
+            let mut line = Line::styled(raw.clone(), Style::default().fg(color));
+            expand_tabs(&mut line.spans);
+            line
         })
         .collect();
     rendered.prepend(header);
@@ -675,24 +682,8 @@ fn stack_rows(
                         spans.push(Span::styled(gutter, Style::default().fg(theme.gutter)));
                     }
                     spans.push(Span::styled(prefix.to_string(), prefix_style));
-                    // Emit the syntax-highlighted content, layering word-level
-                    // emphasis over the changed byte ranges. The text is identical
-                    // either way — only the style differs.
-                    let mut byte_pos = 0usize;
-                    for (color, text) in highlighted {
-                        let len = text.len();
-                        push_content_spans(
-                            &mut spans,
-                            &text,
-                            byte_pos,
-                            color,
-                            &dl.emphasis,
-                            emph_bg,
-                        );
-                        byte_pos += len;
-                    }
+                    append_content_spans(&mut spans, &highlighted, &dl.emphasis, emph_bg);
                     append_no_newline_marker(&mut spans, dl, theme);
-                    spans = expand_tabs(spans);
                     // Added/removed rows get a full-row background tint: pad to the
                     // row width with spaces, then paint the tint behind every span
                     // that isn't already carrying the stronger emphasis background.
@@ -1234,13 +1225,12 @@ fn build_cell(
     spans.push(Span::styled(prefix.to_string(), prefix_style));
     append_content_spans(&mut spans, highlighted, &dl.emphasis, emph_bg);
     append_no_newline_marker(&mut spans, dl, theme);
-    let mut cell = expand_tabs(spans);
     // With the padding, the tint reaches the edge of the column.
-    pad_to_width(&mut cell, col_w);
+    pad_to_width(&mut spans, col_w);
     if let Some(bg) = row_bg {
-        apply_row_bg(&mut cell, bg);
+        apply_row_bg(&mut spans, bg);
     }
-    cell
+    spans
 }
 
 /// The full-row background tint and the word-emphasis background for a diff
@@ -1306,20 +1296,23 @@ fn prefix_for(dl: &DiffLine, theme: &Theme) -> (char, Style) {
     (prefix, style)
 }
 
-/// Append the syntax-highlighted content of a line (with word emphasis) to
-/// `spans`, reusing the shared [`push_content_spans`] helper per token.
+/// Append the syntax-highlighted content of a line to `spans`, with word-level
+/// emphasis layered over the changed byte ranges. Only the style depends on either.
 fn append_content_spans(
     spans: &mut Vec<Span<'static>>,
     highlighted: &[(Color, String)],
     emphasis: &[(usize, usize)],
     emph_bg: Option<Color>,
 ) {
+    let code = spans.len();
     let mut byte_pos = 0usize;
     for (color, text) in highlighted {
         let len = text.len();
         push_content_spans(spans, text, byte_pos, *color, emphasis, emph_bg);
         byte_pos += len;
     }
+    // Without the gutter, so indentation looks as it does in an editor.
+    expand_tabs(&mut spans[code..]);
 }
 
 fn append_no_newline_marker(spans: &mut Vec<Span<'static>>, dl: &DiffLine, theme: &Theme) {
@@ -1333,33 +1326,27 @@ fn append_no_newline_marker(spans: &mut Vec<Span<'static>>, dl: &DiffLine, theme
     }
 }
 
-fn expand_tabs(spans: Vec<Span<'static>>) -> Vec<Span<'static>> {
-    if !spans.iter().any(|span| span.content.contains('\t')) {
-        return spans;
-    }
+/// Put spaces where tabs are, up to the next tab stop. When a row is drawn, control
+/// characters are left out, so a tab would vanish, and a change of indentation with it.
+fn expand_tabs(spans: &mut [Span<'static>]) {
     const TAB_STOP: usize = 8;
-    let mut out = Vec::with_capacity(spans.len());
-    let mut column = 0usize;
+    let mut column = 0;
     for span in spans {
-        for grapheme in span.styled_graphemes(Style::default()) {
-            if grapheme.symbol == "\t" {
-                let spaces = TAB_STOP - (column % TAB_STOP);
-                push_styled_text(&mut out, &" ".repeat(spaces), grapheme.style);
-                column += spaces;
-            } else {
-                push_styled_text(&mut out, grapheme.symbol, grapheme.style);
-                column += Span::raw(grapheme.symbol).width();
-            }
+        if !span.content.contains('\t') {
+            column += span.width();
+            continue;
         }
-    }
-    out
-}
-
-fn push_styled_text(out: &mut Vec<Span<'static>>, text: &str, style: Style) {
-    if let Some(last) = out.last_mut().filter(|span| span.style == style) {
-        last.content.to_mut().push_str(text);
-    } else {
-        out.push(Span::styled(text.to_string(), style));
+        let mut text = String::new();
+        for (i, part) in span.content.split('\t').enumerate() {
+            if i > 0 {
+                let spaces = TAB_STOP - column % TAB_STOP;
+                text.push_str(&" ".repeat(spaces));
+                column += spaces;
+            }
+            text.push_str(part);
+            column += Span::raw(part).width();
+        }
+        span.content = text.into();
     }
 }
 
@@ -1503,8 +1490,8 @@ fn push_file_header(out: &mut Vec<Line<'static>>, file: &FileDiff, theme: &Theme
         out.push(Line::styled(raw.clone(), Style::default().fg(color)));
     }
     let title = match &file.meta.old_path {
-        Some(old) => format!("── {} → {} ", revealed(old), revealed(&file.path)),
-        None => format!("── {} ", revealed(&file.path)),
+        Some(old) => format!("── {} → {} ", shown_path(old), shown_path(&file.path)),
+        None => format!("── {} ", shown_path(&file.path)),
     };
     let mut header = vec![Span::styled(
         title,
@@ -2334,8 +2321,34 @@ diff --git a/u.txt b/u.txt
             .find(|line| line.to_string().contains("wide"))
             .expect("paired change row");
         assert_eq!(row.width(), width as usize);
-        assert!(!row.to_string().contains('\t'));
-        assert_eq!(row.to_string().matches("10000").count(), 2);
+        let row = row.to_string();
+        assert!(row.contains("-        wide") && row.contains("+        new"));
+        assert_eq!(row.matches("10000").count(), 2);
+    }
+
+    #[test]
+    fn tabs_take_their_space_in_every_layout() {
+        let model = parse_unified_diff(
+            "commit 1\n\n    a\tmessage\n\ndiff --git a/x.go b/x.go\n--- a/x.go\n+++ b/x.go\n\
+             @@ -1,2 +1,2 @@ in\tfunc\n if ok {\n-\t\tdelete()\n+\tdelete()\tnow\n",
+        );
+        for mode in [LayoutMode::Stack, LayoutMode::Split, LayoutMode::Vertical] {
+            let opts = RenderOptions {
+                mode,
+                ..RenderOptions::default()
+            };
+            let highlighter = Highlighter::new();
+            let rows = render_lines(&model, &highlighter, &Theme::default(), &opts, 120);
+            let text = flatten(&rows).join("\n");
+            for shown in [
+                "    a   message",
+                "@@ in      func",
+                "-                delete()",
+                "+        delete()        now",
+            ] {
+                assert!(text.contains(shown), "{mode:?} lacks {shown:?}:\n{text}");
+            }
+        }
     }
 
     #[test]
