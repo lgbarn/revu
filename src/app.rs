@@ -27,7 +27,9 @@ use ratatui::{DefaultTerminal, Frame};
 use crate::agent;
 use crate::comments::{self, count_label, printable, Anchor, Comment, Comments, LinePos};
 use crate::config::{Config, ConfigOverrides};
-use crate::diff::{parse_unified_diff_colored, DiffModel, FileDiff, FileStatus, LineKind};
+use crate::diff::{
+    parse_unified_diff_colored, reveal_invisible, DiffModel, FileDiff, FileStatus, LineKind,
+};
 use crate::fold::{file_fold_id, fold_at_cursor, FoldId};
 use crate::forge::{Forge, PullRequest, Verdict};
 use crate::highlight::Highlighter;
@@ -73,6 +75,7 @@ pub fn build_model(diff_text: &str) -> DiffModel {
     // behaves identically to the plain parser on zero-ANSI input, so it safely
     // handles arbitrary pager/patch stdin too.
     let mut model = parse_unified_diff_colored(diff_text);
+    reveal_invisible(&mut model);
     compute_word_emphasis(&mut model);
     model
 }

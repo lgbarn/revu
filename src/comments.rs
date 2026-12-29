@@ -828,6 +828,11 @@ pub fn printable(text: &str) -> String {
         .collect()
 }
 
+/// `text` without control characters other than its line breaks.
+pub fn printable_lines(text: &str) -> String {
+    text.lines().map(printable).collect::<Vec<_>>().join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -953,6 +958,12 @@ diff --git a/a.rs b/a.rs
         // A reload keeps each comment on its own commit.
         comments.relocate(&model);
         assert_eq!(comments.export(), text);
+    }
+
+    #[test]
+    fn error_text_keeps_its_lines_but_no_escapes() {
+        let text = printable_lines("one\n  two\x1b]52;c;eA==\x07\u{9b}2J");
+        assert_eq!(text, "one\n  two]52;c;eA==2J");
     }
 
     #[test]

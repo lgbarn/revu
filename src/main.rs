@@ -37,8 +37,9 @@ use config::ConfigOverrides;
 fn main() {
     if let Err(e) = run() {
         // Clean single-line error to stderr, non-zero exit. `{e:#}` includes the
-        // anyhow context chain (e.g. "not a git repository").
-        eprintln!("revu: {e:#}");
+        // anyhow context chain (e.g. "not a git repository"). It may quote file names
+        // and config from the repository, so no escape sequence gets through.
+        eprintln!("revu: {}", comments::printable_lines(&format!("{e:#}")));
         std::process::exit(1);
     }
 }

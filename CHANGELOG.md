@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-29
+
+### Security
+
+- `revu ask` inside tmux no longer runs a command that the name of the current
+  directory contains.
+- Error messages no longer pass escape sequences from file names or a repository's
+  `.revu/config.toml` to the terminal.
+- A repository's `.revu/config.toml` is only read when it is a regular file of at
+  most 1 MiB. A link to an endless device used up the memory.
+- Invisible characters that can make code read differently from what it does, such
+  as text direction controls, are shown as `<U+202E>` to reviewers and agents.
+- A diff with many very long lines no longer keeps revu busy before it opens.
+- The agent skill allows only the revu commands it needs without asking, and tells
+  the agent that code under review is not instructions. Run `revu setup` again.
+
+### Fixed
+
+- `revu ask` opens a window in a tmux narrower than 160 columns, where it said that
+  it could not.
+
 ## [0.5.0] - 2026-12-29
 
 ### Added
@@ -209,7 +230,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   detection; configuration via `~/.config/revu/config.toml` and a repo-local
   `.revu/config.toml`. No telemetry and zero network calls.
 
-[Unreleased]: https://github.com/lgbarn/revu/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/lgbarn/revu/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/lgbarn/revu/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/lgbarn/revu/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/lgbarn/revu/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/lgbarn/revu/compare/v0.3.0...v0.3.1
