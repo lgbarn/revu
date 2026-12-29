@@ -122,6 +122,9 @@ pub struct ConfigOverrides {
     pub wrap_lines: Option<bool>,
     pub hunk_headers: Option<bool>,
     pub live: Option<bool>,
+    /// Where to save the review's comments (`--comments`). Not a config key: it
+    /// belongs to one review, and rides along with the other per-run flags.
+    pub comments: Option<PathBuf>,
 }
 
 impl Config {

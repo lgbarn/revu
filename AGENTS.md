@@ -30,10 +30,11 @@ revu is a single Rust binary: a terminal diff/review tool. Data flows
 | `fold.rs` | Collapsible "N unchanged lines" fold computation. |
 | `worddiff.rs` | Intra-line word-level emphasis on modified lines. |
 | `highlight.rs` | syntect syntax highlighting (pure-Rust fancy-regex engine) with `two-face`'s syntax definitions. |
+| `comments.rs` | Line comments: anchoring to a diff line, following it across a refresh, plain-text export. `render.rs` shows them; `app.rs` owns the cursor, the prompt, and delivery on exit. |
 | `search.rs` | In-diff text search over the rendered lines. |
 | `blame.rs` | `git blame --porcelain` parsing for the blame gutter. |
 | `live.rs` | Which diff sources can be reloaded, and which refresh live by default. |
-| `osc.rs` | OSC 52 clipboard copy of selected lines. |
+| `osc.rs` | OSC 52 clipboard copy of selected lines and comments. |
 | `theme.rs` | Theme catalog, custom-theme parsing, terminal light/dark detection. |
 | `config.rs` | Layered config (global + repo-local TOML) + CLI overrides. |
 | `state.rs` | View-state (`state.json`) persistence across runs. |

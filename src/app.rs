@@ -4,17 +4,18 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::IsTerminal;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-    MouseButton, MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -23,15 +24,16 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
+use crate::comments::{printable, Anchor, Comments, LinePos};
 use crate::config::{Config, ConfigOverrides};
-use crate::diff::{parse_unified_diff_colored, DiffModel, FileDiff, FileStatus};
+use crate::diff::{parse_unified_diff_colored, DiffModel, FileDiff, FileStatus, LineKind};
 use crate::fold::{fold_at_cursor, FoldId};
 use crate::highlight::Highlighter;
 use crate::live::DiffSource;
 use crate::osc;
 use crate::render::{
-    file_at_offset, file_summaries, highlight_file, render_layout, FileSummary, LayoutMode,
-    RenderOptions,
+    comment_rows, file_at_offset, file_summaries, highlight_file, render_layout, split_cell_width,
+    FileSummary, LayoutMode, LineRow, RenderOptions,
 };
 use crate::search::{Match, Search};
 use crate::state::ViewState;
@@ -186,8 +188,6 @@ fn gh_pr_diff_args(number: u64) -> Vec<String> {
 /// Surfaces a clear, actionable error when `gh` is missing or the command fails
 /// (not installed, not a GitHub repo, unknown PR, not authenticated).
 fn gh_pr_diff(number: u64) -> Result<String> {
-    use anyhow::Context;
-
     let output = std::process::Command::new("gh")
         .args(gh_pr_diff_args(number))
         .output()
@@ -453,9 +453,11 @@ pub fn review_text(
     install_mouse_cleanup_panic_hook();
     let termination_signal = register_termination_signals()?;
     let mut terminal = init_review_terminal();
+    let mut comments = Comments::default();
     let result = run_loop(
         &mut terminal,
         model,
+        &mut comments,
         highlighter,
         theme,
         opts,
@@ -473,6 +475,8 @@ pub fn review_text(
         Arc::clone(&termination_signal),
     );
     restore_review_terminal();
+    // However the review ended, hand over the comments: they exist nowhere else.
+    let delivered = deliver_comments(&comments, overrides.comments.as_deref());
     #[cfg(unix)]
     {
         let signal = termination_signal.load(Ordering::Relaxed);
@@ -480,7 +484,28 @@ pub fn review_text(
             signal_hook::low_level::emulate_default_handler(signal as i32)?;
         }
     }
-    result
+    result.and(delivered)
+}
+
+/// Save the comments to `file`, or print them when there is none or it cannot be
+/// written. Printing is best-effort: after SIGHUP the terminal may be gone.
+fn deliver_comments(comments: &Comments, file: Option<&Path>) -> Result<()> {
+    use std::io::Write;
+
+    let text = comments.export();
+    let mut stdout = std::io::stdout();
+    if let Some(file) = file {
+        let saved = std::fs::write(file, &text);
+        if saved.is_ok() {
+            let count = comments.count_label();
+            let _ = writeln!(stdout, "{count} saved to {}", file.display());
+            return Ok(());
+        }
+        let _ = stdout.write_all(text.as_bytes());
+        return saved.with_context(|| format!("cannot save comments to {}", file.display()));
+    }
+    let _ = stdout.write_all(text.as_bytes());
+    Ok(())
 }
 
 fn install_mouse_cleanup_panic_hook() {
@@ -488,7 +513,7 @@ fn install_mouse_cleanup_panic_hook() {
     INSTALL.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let _ = write_mouse_disable(std::io::stdout());
+            let _ = write_input_modes_disable(std::io::stdout());
             previous(info);
         }));
     });
@@ -522,30 +547,32 @@ fn init_review_terminal() -> DefaultTerminal {
     // Best-effort: a terminal that rejects mouse capture just won't wheel-scroll;
     // the keyboard path is unaffected.
     let _ = execute!(std::io::stdout(), EnableMouseCapture);
+    // Pasted text arrives as one event. As key presses, a line break in it would
+    // end a comment and the rest would run as commands.
+    let _ = execute!(std::io::stdout(), EnableBracketedPaste);
     terminal
 }
 
-/// Leave the review UI: disable mouse capture, show the cursor, then restore the
+/// Leave the review UI: disable mouse capture and bracketed paste, show the cursor, then restore the
 /// normal screen and cooked mode, handing the terminal back clean to the shell, `$EDITOR`, or
 /// the exiting process. Mirrors [`init_review_terminal`].
 ///
 /// ratatui only shows the cursor when its `Terminal` is dropped. That is too late
 /// for an editor or a Ctrl-Z, and never happens when a signal ends the process.
 fn restore_review_terminal() {
-    let _ = write_mouse_disable(std::io::stdout());
+    let _ = write_input_modes_disable(std::io::stdout());
     let _ = execute!(std::io::stdout(), Show);
     ratatui::restore();
 }
 
-fn write_mouse_disable(mut writer: impl std::io::Write) -> std::io::Result<()> {
-    execute!(writer, DisableMouseCapture)
+fn write_input_modes_disable(mut writer: impl std::io::Write) -> std::io::Result<()> {
+    execute!(writer, DisableMouseCapture, DisableBracketedPaste)
 }
 
 /// Redirect the terminal onto stdin (fd 0) so the interactive loop can read key
 /// events even when the diff was piped in. Uses rustix (no libc).
 #[cfg(unix)]
 fn reopen_controlling_tty() -> Result<()> {
-    use anyhow::Context;
     use std::fs::OpenOptions;
 
     let path = terminal_path();
@@ -722,6 +749,7 @@ fn main_content_width(term_width: u16, sidebar_visible: bool) -> u16 {
 fn run_loop(
     terminal: &mut DefaultTerminal,
     mut model: DiffModel,
+    comments: &mut Comments,
     mut highlighter: Highlighter,
     mut theme: Theme,
     mut opts: RenderOptions,
@@ -772,6 +800,16 @@ fn run_loop(
     let mut fold_bars: Vec<(usize, FoldId)> = Vec::new();
     // Row -> (file index, new-side line) for the blame gutter, rebuilt per render.
     let mut blame_keys: HashMap<usize, (usize, usize)> = HashMap::new();
+    // The rows showing a diff line, where the comment cursor can stand.
+    let mut line_rows: Vec<LineRow> = Vec::new();
+    // The line cursor (`a` or a click), for commenting. `on_removed` is the side
+    // it prefers where the split layout shows two lines in one row.
+    let mut cursor: Option<LinePos> = None;
+    let mut on_removed = false;
+    // Scroll the cursor's line and its comment into view on the next frame.
+    let mut reveal_cursor = false;
+    // The comment being typed for the cursor's line, while its prompt is open.
+    let mut comment_input: Option<String> = None;
     // The folds the user has expanded. Empty = every fold collapsed (the default
     // view). A render toggle (like the display toggles) re-renders when it changes.
     let mut expanded_folds: HashSet<FoldId> = HashSet::new();
@@ -845,8 +883,10 @@ fn run_loop(
         let eff_mode = effective_mode(&mode, main_width);
         // Rebuild lines only when something that affects them changed: a toggle
         // (needs_render), the layout mode, or — for the width-dependent layouts
-        // (split's columns, vertical's full-width cells + rule) — the width.
-        let width_dependent = matches!(eff_mode, LayoutMode::Split | LayoutMode::Vertical);
+        // (split's columns, vertical's full-width cells + rule, wrapped comments) —
+        // the width.
+        let width_dependent =
+            matches!(eff_mode, LayoutMode::Split | LayoutMode::Vertical) || !comments.is_empty();
         if needs_render
             || cur_mode != Some(eff_mode)
             || (width_dependent && main_width != cur_width)
@@ -858,6 +898,7 @@ fn run_loop(
                 &theme,
                 &opts,
                 &expanded_folds,
+                comments,
                 main_width,
             );
             lines = r.lines;
@@ -866,6 +907,7 @@ fn run_loop(
             hunk_starts = r.hunk_starts;
             fold_bars = r.fold_bars;
             blame_keys = r.blame_keys;
+            line_rows = r.line_rows;
             painted = vec![false; file_starts.len()];
             widest_line = line_texts
                 .iter()
@@ -909,6 +951,16 @@ fn run_loop(
             max_offset.max(visual_rows.visual_start(row))
         });
         offset = offset.min(jump_max);
+        if let Some(pos) = cursor {
+            // A resize must not push the line being commented on out of view.
+            if std::mem::take(&mut reveal_cursor) || comment_input.is_some() {
+                if let Some(line) = line_rows.iter().find(|line| line.shows(pos)) {
+                    let rows = 1 + comment_rows(comments, line, &theme, main_width).len();
+                    offset = offset_showing(line.row, rows, &visual_rows, offset, view_h);
+                }
+            }
+            cursor = cursor_in_view(pos, on_removed, &line_rows, &visual_rows, offset, view_h);
+        }
         let (logical_offset, _) = visual_rows.logical_at(offset);
         // Derive the active file from the current scroll offset so the sidebar
         // highlight and the "file X/Y" status follow scrolling for free.
@@ -926,6 +978,7 @@ fn run_loop(
                     &theme,
                     &opts,
                     &expanded_folds,
+                    comments,
                     main_width,
                 );
                 for (line, row) in lines[start..].iter_mut().zip(rows) {
@@ -935,7 +988,31 @@ fn run_loop(
         }
         // Status line for the search prompt / counter, shown in place of the
         // normal status bar while typing a query or with a search active.
-        let search_status = search_status_text(search_input.as_deref(), search.as_ref());
+        let cursor_label = cursor
+            .and_then(|pos| Anchor::new(&model, pos))
+            .map(|anchor| anchor.label());
+        let search_status = match (&comment_input, &cursor_label) {
+            (Some(text), Some(label)) => Some(comment_prompt(label, text, term_width)),
+            _ => search_status_text(search_input.as_deref(), search.as_ref()),
+        };
+        let cursor_hint = cursor_label.map(|label| {
+            let commented = cursor.is_some_and(|pos| comments.at(pos).next().is_some());
+            if commented {
+                format!(" {label}  Enter edit comment  x delete it  Esc done ")
+            } else {
+                format!(" {label}  j/k move  Enter comment  Esc done ")
+            }
+        });
+        let cursor_cells = cursor.and_then(|pos| {
+            let line = line_rows.iter().find(|line| line.shows(pos))?;
+            let cell = split_cell_width(main_width);
+            let columns = match line.removed {
+                None => 0..usize::MAX,
+                Some(removed) if removed == pos => 0..cell,
+                Some(_) => cell + 1..usize::MAX,
+            };
+            Some((line.row, columns))
+        });
         let (search_matches, search_current): (&[Match], Option<Match>) = match &search {
             Some(s) => (&s.matches, s.current_match()),
             None => (&[], None),
@@ -963,7 +1040,9 @@ fn run_loop(
             search_status,
             selection,
             notice: notice.clone(),
-            reload_notice: reload_notice.clone(),
+            reload_notice: reload_notice.clone().or(cursor_hint),
+            cursor: cursor_cells,
+            comment_count: comments.len(),
             blame_on,
             blame_cache: &blame_cache,
             blame_keys: &blame_keys,
@@ -988,10 +1067,13 @@ fn run_loop(
         // active search is re-validated in the render block (needs_render).
         // Best-effort: a fetch error is swallowed and retried next interval, so
         // a mid-save/rebase hiccup never crashes or blanks the view.
-        if live_on && pending_fetch.is_none() && last_fetch.elapsed() >= live_interval {
+        // Held back while a comment is typed, so its line cannot move or vanish.
+        let typing = comment_input.is_some();
+        if live_on && !typing && pending_fetch.is_none() && last_fetch.elapsed() >= live_interval {
             pending_fetch = reload.as_ref().map(spawn_fetch);
         }
-        let fetched = match pending_fetch.as_ref().map(Receiver::try_recv) {
+        let arrived = pending_fetch.as_ref().filter(|_| !typing);
+        let fetched = match arrived.map(Receiver::try_recv) {
             None | Some(Err(TryRecvError::Empty)) => None,
             Some(Ok(result)) => Some(result),
             Some(Err(TryRecvError::Disconnected)) => {
@@ -1024,6 +1106,10 @@ fn run_loop(
                             Some((model.files[active_file].path.clone(), below))
                         });
                         expanded_folds = remap_folds(&expanded_folds, &model, &new_model);
+                        cursor = cursor
+                            .and_then(|pos| Anchor::new(&model, pos)?.locate(&new_model))
+                            .map(|(pos, _)| pos);
+                        comments.relocate(&new_model);
                         model = new_model;
                         summaries = file_summaries(&model);
                         file_count = model.files.len();
@@ -1046,10 +1132,12 @@ fn run_loop(
         // Mouse: the wheel scrolls; a left-button drag selects whole lines and
         // copies them to the clipboard (OSC 52) on release. Both are inert while
         // an overlay (help / theme selector / search prompt) is open. A plain
-        // click selects a sidebar file or toggles a fold bar. The main view's
+        // click selects a sidebar file, toggles a fold bar, or puts the comment
+        // cursor on a line. The main view's
         // top is row 0, so a body row maps to line `offset + row`.
         if let Event::Mouse(me) = &ev {
-            if !show_theme_selector && !show_help && search_input.is_none() {
+            let prompting = search_input.is_some() || comment_input.is_some();
+            if !show_theme_selector && !show_help && !prompting {
                 let in_sidebar = main_width < term_width && me.column < SIDEBAR_W;
                 // Clamp a body row to a valid line index (rows >= view_h are the
                 // status bar).
@@ -1098,6 +1186,10 @@ fn run_loop(
                             if let Ok(bar) = fold_bars.binary_search_by_key(&row, |bar| bar.0) {
                                 toggle_fold(&mut expanded_folds, fold_bars[bar].1);
                                 needs_render = true;
+                            } else if let Ok(at) = line_rows.binary_search_by_key(&row, |l| l.row) {
+                                let column = me.column.saturating_sub(term_width - main_width);
+                                on_removed = usize::from(column) < split_cell_width(main_width);
+                                cursor = Some(line_on_side(&line_rows[at], on_removed));
                             }
                         }
                         if was_dragging && dragged {
@@ -1116,6 +1208,18 @@ fn run_loop(
                     }
                     _ => {}
                 }
+            }
+            continue;
+        }
+        if let Event::Paste(text) = &ev {
+            if let Some(input) = comment_input.as_mut() {
+                input.push_str(&printable(text));
+            } else if let Some(input) = search_input.as_mut() {
+                input.push_str(&printable(text));
+                let mut s = Search::new(input.clone(), &line_texts);
+                s.seek(visual_rows.logical_at(search_origin).0);
+                jump_to_match(&s, &visual_rows, &mut offset, &mut h_offset, max_offset);
+                search = Some(s);
             }
             continue;
         }
@@ -1223,6 +1327,58 @@ fn run_loop(
                 }
                 continue;
             }
+            // Like the search prompt, the comment prompt takes every key.
+            if let Some(input) = comment_input.as_mut() {
+                match key.code {
+                    KeyCode::Esc => comment_input = None,
+                    KeyCode::Enter => {
+                        if let (Some(pos), Some(text)) = (cursor, comment_input.take()) {
+                            comments.set(&model, pos, &text);
+                            needs_render = true;
+                            reveal_cursor = true;
+                        }
+                    }
+                    _ => edit_input(input, key.code, key.modifiers),
+                }
+                continue;
+            }
+            // The comment cursor takes the line-movement keys and Enter; every
+            // other key keeps its meaning.
+            if let Some(pos) = cursor {
+                let step = match key.code {
+                    KeyCode::Down | KeyCode::Char('j') => Some(1),
+                    KeyCode::Up | KeyCode::Char('k') => Some(-1),
+                    KeyCode::Left | KeyCode::Right if eff_mode == LayoutMode::Split => {
+                        on_removed = key.code == KeyCode::Left;
+                        Some(0)
+                    }
+                    _ => None,
+                };
+                if let Some(step) = step {
+                    cursor = Some(step_cursor(pos, step, on_removed, &line_rows));
+                    reveal_cursor = true;
+                    continue;
+                }
+                match key.code {
+                    KeyCode::Enter | KeyCode::Char('a') => {
+                        let existing = comments.at(pos).next();
+                        comment_input = Some(existing.map_or(String::new(), |c| c.text.clone()));
+                        continue;
+                    }
+                    KeyCode::Char('x') => {
+                        if comments.remove(pos) {
+                            notice = Some(" comment deleted ".to_string());
+                            needs_render = true;
+                        }
+                        continue;
+                    }
+                    KeyCode::Esc => {
+                        cursor = None;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             // Scroll + file/hunk navigation are pure offset math, extracted into
             // `scroll_offset` so they can be unit-tested. Handle them first;
             // every other key falls through to the match below.
@@ -1261,6 +1417,23 @@ fn run_loop(
                         };
                     }
                 }
+                // Start commenting: put the cursor on the first change in view.
+                KeyCode::Char('a') => {
+                    cursor = first_cursor(&model, &line_rows, &visual_rows, offset, view_h);
+                    if cursor.is_some() {
+                        reveal_cursor = true;
+                    } else {
+                        notice = Some(" no line to comment on below ".to_string());
+                    }
+                }
+                KeyCode::Char('y') => {
+                    notice = Some(if comments.is_empty() {
+                        " no comments to copy ".to_string()
+                    } else {
+                        let _ = write_osc52_copy(&comments.export());
+                        format!(" copied {} to clipboard ", comments.count_label())
+                    });
+                }
                 // Reload: re-fetch the diff from its source and rebuild the
                 // model. A no-op when the source can't be re-fetched (piped
                 // stdin -> `reload` is None) or the fetch errors (keep the
@@ -1275,6 +1448,8 @@ fn run_loop(
                                 reload_notice = None;
                                 model = build_model(&text);
                                 apply_path_hint(&mut model, &context);
+                                comments.relocate(&model);
+                                cursor = None;
                                 // Track the reloaded text so the next live-poll's
                                 // compare-before-rebuild sees it unchanged and skips
                                 // a redundant fetch+rebuild right after `r`.
@@ -1420,6 +1595,13 @@ fn run_loop(
         }
     }
 
+    // Quitting mid-comment (Ctrl-C, a signal) keeps what was typed.
+    if let (Some(pos), Some(text)) = (cursor, comment_input) {
+        if !text.trim().is_empty() {
+            comments.set(&model, pos, &text);
+        }
+    }
+
     // Persist the toggle state so the next run reopens with the same view.
     // Best-effort: a write failure must not fail the (already-finished) review.
     let _ = ViewState {
@@ -1430,6 +1612,111 @@ fn run_loop(
     }
     .save();
     Ok(())
+}
+
+/// The line of a row that the cursor stands on, given the side it prefers.
+fn line_on_side(line: &LineRow, on_removed: bool) -> LinePos {
+    line.removed.filter(|_| on_removed).unwrap_or(line.pos)
+}
+
+/// Where the cursor starts: the first changed line in view, else the first line
+/// from the top of the view on.
+fn first_cursor(
+    model: &DiffModel,
+    line_rows: &[LineRow],
+    visual_rows: &VisualRows,
+    offset: usize,
+    view_h: usize,
+) -> Option<LinePos> {
+    let first = line_rows.partition_point(|l| visual_rows.visual_start(l.row) < offset);
+    let below = &line_rows[first..];
+    let changed = |line: &&LineRow| {
+        let LinePos { file, hunk, line } = line.pos;
+        model.files[file].hunks[hunk].lines[line].kind != LineKind::Context
+    };
+    below
+        .iter()
+        .take_while(|l| visual_rows.visual_start(l.row) < offset + view_h)
+        .find(changed)
+        .or(below.first())
+        .map(|line| line.pos)
+}
+
+/// The cursor after moving `step` rows, stopping at either end of the diff.
+fn step_cursor(pos: LinePos, step: isize, on_removed: bool, line_rows: &[LineRow]) -> LinePos {
+    let Some(at) = line_rows.iter().position(|line| line.shows(pos)) else {
+        return pos;
+    };
+    let next = at.saturating_add_signed(step).min(line_rows.len() - 1);
+    line_on_side(&line_rows[next], on_removed)
+}
+
+/// Keep the cursor on screen when the view scrolls under it, by moving it to the
+/// nearest line in view. `None` when its line is no longer shown at all.
+fn cursor_in_view(
+    pos: LinePos,
+    on_removed: bool,
+    line_rows: &[LineRow],
+    visual_rows: &VisualRows,
+    offset: usize,
+    view_h: usize,
+) -> Option<LinePos> {
+    let line = line_rows.iter().find(|line| line.shows(pos))?;
+    let first = line_rows.partition_point(|l| visual_rows.visual_start(l.row) < offset);
+    let end = line_rows.partition_point(|l| visual_rows.visual_start(l.row) < offset + view_h);
+    let in_view = &line_rows[first..end];
+    let nearest = if visual_rows.visual_start(line.row) < offset {
+        in_view.first()
+    } else if visual_rows.visual_start(line.row) >= offset + view_h {
+        in_view.last()
+    } else {
+        None
+    };
+    Some(nearest.map_or(pos, |line| line_on_side(line, on_removed)))
+}
+
+/// The scroll offset nearest to `offset` that shows `rows` rows from `row` on, or
+/// as many as fit.
+fn offset_showing(
+    row: usize,
+    rows: usize,
+    visual_rows: &VisualRows,
+    offset: usize,
+    view_h: usize,
+) -> usize {
+    let top = visual_rows.visual_start(row);
+    let bottom = visual_rows.visual_start(row + rows);
+    offset.max(bottom.saturating_sub(view_h)).min(top)
+}
+
+/// Apply one key to the text being typed: a character, Backspace, or the shell's
+/// Ctrl-W (delete a word) and Ctrl-U (delete everything).
+fn edit_input(input: &mut String, key: KeyCode, modifiers: KeyModifiers) {
+    let control = modifiers.contains(KeyModifiers::CONTROL);
+    match key {
+        KeyCode::Char('u') if control => input.clear(),
+        KeyCode::Char('w') if control => {
+            let kept = input.trim_end().rfind(' ').map_or(0, |space| space + 1);
+            input.truncate(kept);
+        }
+        KeyCode::Char(c) if !control => input.push(c),
+        KeyCode::Backspace => {
+            input.pop();
+        }
+        _ => {}
+    }
+}
+
+/// The comment prompt for the status line. Text too long for it loses its start,
+/// so the end being typed stays visible.
+fn comment_prompt(label: &str, text: &str, width: u16) -> String {
+    let prompt = format!(" Comment on {label} (Enter saves, Esc cancels): ");
+    let room = (width as usize).saturating_sub(prompt.len() + 1);
+    let mut start = 0;
+    while Span::raw(&text[start..]).width() > room {
+        start += text[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    format!("{prompt}{}█", &text[start..])
 }
 
 /// Resolve which editor to launch: `$VISUAL`, else `$EDITOR`, else `vi`. The
@@ -1607,6 +1894,9 @@ struct ReviewFrame<'a> {
     notice: Option<String>,
     /// Most recent automatic/manual reload error, cleared on recovery.
     reload_notice: Option<String>,
+    /// The comment cursor: its row and the columns to reverse.
+    cursor: Option<(usize, Range<usize>)>,
+    comment_count: usize,
     /// Whether the blame gutter is shown (stack layout only).
     blame_on: bool,
     /// Per-file `git blame`, indexed by file then new-side line (0-based).
@@ -1680,12 +1970,18 @@ fn draw_review(frame: &mut Frame, v: &ReviewFrame) {
     // Reverse the drag-selected line range so the user sees what will be copied.
     if let Some((a, b)) = v.selection {
         let selected = a.min(b)..=a.max(b);
-        for (line, row) in display_lines.iter_mut().zip(on_screen) {
+        for (line, row) in display_lines.iter_mut().zip(on_screen.clone()) {
             if selected.contains(&row) {
                 for span in line.spans.iter_mut() {
                     span.style = span.style.add_modifier(Modifier::REVERSED);
                 }
             }
+        }
+    }
+    if let Some((row, columns)) = &v.cursor {
+        if on_screen.contains(row) {
+            let line = &mut display_lines[row - logical_start];
+            *line = reverse_columns(line, columns);
         }
     }
     let local_offset = if v.wrap {
@@ -1725,6 +2021,7 @@ fn draw_review(frame: &mut Frame, v: &ReviewFrame) {
                 v.theme,
                 v.live_on,
                 v.live_toggleable,
+                v.comment_count,
             ),
             chunks[1],
         );
@@ -2101,6 +2398,32 @@ fn highlight_line(
     Line::from(spans)
 }
 
+/// Reverse the part of a line that covers `columns`.
+fn reverse_columns(line: &Line<'static>, columns: &Range<usize>) -> Line<'static> {
+    let mut column = 0;
+    let mut covered = 0..0;
+    for (index, ch) in line
+        .spans
+        .iter()
+        .flat_map(|s| s.content.chars())
+        .enumerate()
+    {
+        if column < columns.start {
+            covered.start = index + 1;
+        }
+        if column < columns.end {
+            covered.end = index + 1;
+        }
+        column += Span::raw(ch.to_string()).width();
+    }
+    let range = Match {
+        line: 0,
+        start: covered.start,
+        end: covered.end,
+    };
+    highlight_line(line, &[range], Some(range))
+}
+
 /// Truncate a path to `max` columns, keeping the tail (the filename is the most
 /// useful part) and marking the cut with a leading `..`.
 fn truncate_path(path: &str, max: usize) -> String {
@@ -2216,6 +2539,7 @@ fn status_bar(
     theme: &Theme,
     live_on: bool,
     live_toggleable: bool,
+    comment_count: usize,
 ) -> Paragraph<'static> {
     let pct = if max_offset == 0 {
         100
@@ -2260,8 +2584,14 @@ fn status_bar(
     } else {
         selected_file + 1
     };
+    // The key that adds a comment, until there are some to count.
+    let comments = match comment_count {
+        0 => "a comment".to_string(),
+        1 => "1 comment".to_string(),
+        n => format!("{n} comments"),
+    };
     let text = format!(
-        " file {pos}/{file_count}  {pct}%  [{toggles}]  o fold  s sidebar  e edit  ? help "
+        " file {pos}/{file_count}  {pct}%  [{toggles}]  {comments}  o fold  s sidebar  e edit  ? help "
     );
     let base = Style::default()
         .fg(theme.status_fg)
@@ -2352,13 +2682,18 @@ const HELP: &[&str] = &[
     "  m   cycle layout auto/split/stack/vertical",
     "  t   theme selector",
     "",
+    "  a   comment on a line   (then j/k move, Enter write)",
+    "      Enter / x   edit / delete the comment on this line",
+    "      Left / Right   old / new side in split layout",
+    "  y   copy all comments (OSC52); quitting prints them",
+    "",
     "  e   open file in $EDITOR at this line",
     "  r   reload the diff from its source",
     "  L   toggle live auto-refresh",
     "  B   blame gutter (working-tree diff)",
     "  Ctrl-Z   suspend",
     "",
-    "  click   select a sidebar file / toggle a fold",
+    "  click   select a file or a line / toggle a fold",
     "  drag    select lines; release copies (OSC52)",
     "",
 ];
@@ -2611,7 +2946,7 @@ index 5555555..6666666 100644
     #[test]
     fn panic_cleanup_emits_disable_mouse_capture_sequence() {
         let mut bytes = Vec::new();
-        write_mouse_disable(&mut bytes).unwrap();
+        write_input_modes_disable(&mut bytes).unwrap();
         let text = String::from_utf8(bytes).unwrap();
         assert!(
             text.contains("\x1b[?1000l"),
@@ -2674,6 +3009,8 @@ index 5555555..6666666 100644
             selection: None,
             notice: None,
             reload_notice: None,
+            cursor: None,
+            comment_count: 0,
             blame_on: false,
             blame_cache: &blame_empty,
             blame_keys: &blame_keys_empty,
@@ -2743,6 +3080,8 @@ index 5555555..6666666 100644
             selection: None,
             notice: None,
             reload_notice: None,
+            cursor: None,
+            comment_count: 0,
             blame_on: true,
             blame_cache: &blame_cache,
             blame_keys: &rendered.blame_keys,
@@ -3089,6 +3428,8 @@ index 5555555..6666666 100644
             selection: None,
             notice: None,
             reload_notice: None,
+            cursor: None,
+            comment_count: 0,
             blame_on: false,
             blame_cache: &blame_empty,
             blame_keys: &blame_keys_empty,

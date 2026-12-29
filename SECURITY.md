@@ -35,6 +35,9 @@ The security-relevant surfaces are:
 - **Parsing untrusted diff/patch input** (`revu patch`, piped `pager` input, two
   arbitrary files). Parsing is pure and must never panic or execute input; a
   crash on malformed input is a valid report.
+- **Writing diff text to the terminal.** Exported comments quote paths and lines
+  from the diff, with control characters removed. An escape sequence in a diff
+  that reaches the terminal is a valid report.
 - **Invoking external programs** — `git`, `$EDITOR`/`$VISUAL`, and
   `$PAGER`/`$REVU_TEXT_PAGER`. revu builds these as argument vectors (never a
   shell string) and separates user-supplied paths with `--`. A path that escapes

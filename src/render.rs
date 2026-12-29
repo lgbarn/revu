@@ -9,6 +9,7 @@ use std::ops::Range;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use crate::comments::{Comments, LinePos};
 use crate::diff::{DiffLine, DiffModel, FileDiff, FileStatus, Hunk, LineKind};
 use crate::fold::{compute_hunk_folds, file_fold_id, is_expanded, is_generated, FoldId};
 use crate::highlight::{Highlighter, Paint};
@@ -82,6 +83,25 @@ pub struct RenderedDiff {
     /// for the blame gutter (stack layout only) and to open the editor at the
     /// line on screen (every layout).
     pub blame_keys: HashMap<usize, (usize, usize)>,
+    /// The rows that show a diff line, ascending: where a comment can go.
+    pub line_rows: Vec<LineRow>,
+}
+
+/// A rendered row that shows a diff line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineRow {
+    pub row: usize,
+    /// The line shown. In the split layout, the new-side one when both sides
+    /// show a changed line.
+    pub pos: LinePos,
+    /// The removed line beside it, in the split layout only.
+    pub removed: Option<LinePos>,
+}
+
+impl LineRow {
+    pub fn shows(&self, pos: LinePos) -> bool {
+        self.pos == pos || self.removed == Some(pos)
+    }
 }
 
 /// One row of the file sidebar: a path with its add/remove line counts.
@@ -130,20 +150,25 @@ pub fn file_summaries(model: &DiffModel) -> Vec<FileSummary> {
 ///
 /// `width` is the available content width in columns. Split and vertical size
 /// their cells with it; stack only pads the add/remove row tint to it.
+#[allow(clippy::too_many_arguments)]
 pub fn render_layout(
     model: &DiffModel,
     highlighter: &Highlighter,
     theme: &Theme,
     opts: &RenderOptions,
     folds: &HashSet<FoldId>,
+    comments: &Comments,
     width: u16,
 ) -> RenderedDiff {
-    layout_rows(model, highlighter, theme, opts, folds, width, Paint::Plain)
+    let mut rendered = layout_rows(model, highlighter, theme, opts, folds, width, Paint::Plain);
+    rendered.insert_comments(comments, theme, width);
+    rendered
 }
 
 /// The syntax-colored rows of one file. They replace that file's rows from
 /// [`render_layout`] one for one, starting at its `file_starts` entry, provided
 /// the other arguments are the same: coloring never changes text or row count.
+#[allow(clippy::too_many_arguments)]
 pub fn highlight_file(
     model: &DiffModel,
     file_idx: usize,
@@ -151,10 +176,11 @@ pub fn highlight_file(
     theme: &Theme,
     opts: &RenderOptions,
     folds: &HashSet<FoldId>,
+    comments: &Comments,
     width: u16,
 ) -> Vec<Line<'static>> {
     let only = file_idx..file_idx + 1;
-    file_rows(
+    let mut rendered = file_rows(
         model,
         only,
         highlighter,
@@ -163,8 +189,9 @@ pub fn highlight_file(
         folds,
         width,
         Paint::Syntax,
-    )
-    .lines
+    );
+    rendered.insert_comments(comments, theme, width);
+    rendered.lines
 }
 
 /// The whole model with every file syntax-colored, as the tests inspect it.
@@ -209,6 +236,7 @@ fn layout_rows(
             hunk_starts: Vec::new(),
             fold_bars: Vec::new(),
             blame_keys: HashMap::new(),
+            line_rows: Vec::new(),
         }
     } else {
         let all = 0..model.files.len();
@@ -264,21 +292,110 @@ fn prepend_commit_header(rendered: &mut RenderedDiff, preamble: &[String], theme
     let shift = header.len();
     header.append(&mut rendered.lines);
     rendered.lines = header;
-    for s in rendered
-        .file_starts
-        .iter_mut()
-        .chain(&mut rendered.hunk_starts)
-    {
-        *s += shift;
+    rendered.move_rows(|row| row + shift);
+}
+
+impl RenderedDiff {
+    /// Renumber every row index after rows were inserted.
+    fn move_rows(&mut self, moved: impl Fn(usize) -> usize) {
+        for row in self.file_starts.iter_mut().chain(&mut self.hunk_starts) {
+            *row = moved(*row);
+        }
+        for (row, _) in &mut self.fold_bars {
+            *row = moved(*row);
+        }
+        for line in &mut self.line_rows {
+            line.row = moved(line.row);
+        }
+        self.blame_keys = self
+            .blame_keys
+            .iter()
+            .map(|(&row, &key)| (moved(row), key))
+            .collect();
     }
-    for (row, _) in &mut rendered.fold_bars {
-        *row += shift;
+
+    /// Show each comment below the row of its line. A comment on a line that is
+    /// folded away stays hidden with it.
+    fn insert_comments(&mut self, comments: &Comments, theme: &Theme, width: u16) {
+        if comments.is_empty() {
+            return;
+        }
+        let mut lines = std::mem::take(&mut self.lines).into_iter();
+        let mut taken = 0;
+        // `(row, rows inserted up to and including it)`, for renumbering.
+        let mut inserted: Vec<(usize, usize)> = Vec::new();
+        for line in &self.line_rows {
+            let rows = comment_rows(comments, line, theme, width);
+            if rows.is_empty() {
+                continue;
+            }
+            self.lines.extend(lines.by_ref().take(line.row + 1 - taken));
+            taken = line.row + 1;
+            let before = inserted.last().map_or(0, |&(_, count)| count);
+            inserted.push((line.row, before + rows.len()));
+            self.lines.extend(rows);
+        }
+        self.lines.extend(lines);
+        self.move_rows(|row| {
+            let above = inserted.partition_point(|&(at, _)| at < row);
+            row + above.checked_sub(1).map_or(0, |last| inserted[last].1)
+        });
     }
-    rendered.blame_keys = rendered
-        .blame_keys
-        .iter()
-        .map(|(&row, &v)| (row + shift, v))
-        .collect();
+}
+
+/// The rows showing the comments on `line`, wrapped to stay readable and to fit
+/// beside the blame gutter.
+pub fn comment_rows(
+    comments: &Comments,
+    line: &LineRow,
+    theme: &Theme,
+    width: u16,
+) -> Vec<Line<'static>> {
+    const INDENT: &str = "    ┃ ";
+    let text_width = (width as usize).saturating_sub(30).clamp(20, 100);
+    let style = Style::default()
+        .fg(theme.file_header)
+        .add_modifier(Modifier::BOLD);
+    let on_removed = line.removed.into_iter().flat_map(|pos| comments.at(pos));
+    let on_removed = on_removed.map(|comment| ("on the removed line: ", comment));
+    let on_line = comments.at(line.pos).map(|comment| ("", comment));
+    on_removed
+        .chain(on_line)
+        .flat_map(|(side, comment)| {
+            let state = if comment.outdated { "outdated: " } else { "" };
+            wrap_words(&format!("{state}{side}{}", comment.text), text_width)
+        })
+        .map(|text| Line::styled(format!("{INDENT}{text}"), style))
+        .collect()
+}
+
+/// Break `text` into lines at most `width` columns wide, at spaces where it can.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut used = 0;
+    for word in text.split_whitespace() {
+        let word_width = Span::raw(word).width();
+        if used > 0 && used + 1 + word_width > width {
+            lines.push(std::mem::take(&mut line));
+            used = 0;
+        }
+        if used > 0 {
+            line.push(' ');
+            used += 1;
+        }
+        for grapheme in Span::raw(word).styled_graphemes(Style::default()) {
+            let columns = Span::raw(grapheme.symbol).width();
+            if used + columns > width {
+                lines.push(std::mem::take(&mut line));
+                used = 0;
+            }
+            line.push_str(grapheme.symbol);
+            used += columns;
+        }
+    }
+    lines.push(line);
+    lines
 }
 
 /// Width (in digit columns) of each numeric gutter column for the whole model:
@@ -373,6 +490,7 @@ fn stack_rows(
     let mut hunk_starts: Vec<usize> = Vec::new();
     // Row -> (file index, new-side line number) for the optional blame gutter.
     let mut blame_keys: HashMap<usize, (usize, usize)> = HashMap::new();
+    let mut line_rows: Vec<LineRow> = Vec::new();
     // Row -> FoldId for every emitted fold bar, ascending by row (we append top
     // to bottom). The app uses this to find the fold nearest the viewport.
     let mut fold_bars: Vec<(usize, FoldId)> = Vec::new();
@@ -394,7 +512,7 @@ fn stack_rows(
         // text inside `syntax_for_path`.
         let syntax = highlighter.syntax_for_path(&file.path);
 
-        for hunk in &file.hunks {
+        for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
             if file_collapsed {
                 break;
             }
@@ -402,6 +520,11 @@ fn stack_rows(
             // when headers are off) for `{`/`}` navigation.
             hunk_starts.push(out.len());
             push_hunk_header(&mut out, hunk, opts, theme);
+            let pos = |line| LinePos {
+                file: file_idx,
+                hunk: hunk_idx,
+                line,
+            };
 
             // Old- and new-side line counters, seeded from the hunk header.
             // `None` (an unparseable header) renders blank gutters for the whole
@@ -528,6 +651,11 @@ fn stack_rows(
                             blame_keys.insert(out.len(), (file_idx, n));
                         }
                     }
+                    line_rows.push(LineRow {
+                        row: out.len(),
+                        pos: pos(i),
+                        removed: None,
+                    });
                     out.push(Line::from(spans));
                 }
 
@@ -552,6 +680,7 @@ fn stack_rows(
         hunk_starts,
         fold_bars,
         blame_keys,
+        line_rows,
     }
 }
 
@@ -609,6 +738,11 @@ fn file_fold_bar_line(hidden: usize, expanded: bool, theme: &Theme) -> Line<'sta
 /// Column separator between the old (left) and new (right) panes in split view.
 const SEP: u16 = 1;
 
+/// Width of each side's cell in the split layout, given the content width.
+pub fn split_cell_width(width: u16) -> usize {
+    (width.saturating_sub(SEP) / 2).max(1) as usize
+}
+
 /// The split (side-by-side) layout: per file a full-width header, then per hunk
 /// the optional `@@` header and paired old/new rows. Context lines appear on
 /// both sides; a change group (a run of removes then adds) emits
@@ -630,13 +764,14 @@ fn split_rows(
     width: u16,
     paint: Paint,
 ) -> RenderedDiff {
-    let col_w = (width.saturating_sub(SEP) / 2).max(1) as usize;
+    let col_w = split_cell_width(width);
     let gw = gutter_width(model).max(4);
 
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut file_starts: Vec<usize> = Vec::with_capacity(files.len());
     let mut hunk_starts: Vec<usize> = Vec::new();
     let mut blame_keys: HashMap<usize, (usize, usize)> = HashMap::new();
+    let mut line_rows: Vec<LineRow> = Vec::new();
     let mut fold_bars: Vec<(usize, FoldId)> = Vec::new();
     for file_idx in files {
         let file = &model.files[file_idx];
@@ -650,12 +785,17 @@ fn split_rows(
 
         let syntax = highlighter.syntax_for_path(&file.path);
 
-        for hunk in &file.hunks {
+        for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
             if file_collapsed {
                 break;
             }
             hunk_starts.push(out.len());
             push_hunk_header(&mut out, hunk, opts, theme);
+            let pos = |line| LinePos {
+                file: file_idx,
+                hunk: hunk_idx,
+                line,
+            };
 
             // Old- and new-side line counters, seeded from the header. Old
             // advances on context+removes, new on context+adds.
@@ -702,6 +842,11 @@ fn split_rows(
                         if let Some(n) = new_line {
                             blame_keys.insert(out.len(), (file_idx, n));
                         }
+                        line_rows.push(LineRow {
+                            row: out.len(),
+                            pos: pos(i),
+                            removed: None,
+                        });
                         out.push(compose_row(left, right, theme));
                     }
                     old_line = old_line.map(|n| n + 1);
@@ -760,6 +905,12 @@ fn split_rows(
                         }
                         None => blank_cell(col_w),
                     };
+                    let (old, new) = (removes.get(r), adds.get(r));
+                    line_rows.push(LineRow {
+                        row: out.len(),
+                        pos: pos(*new.or(old).expect("a row shows at least one side")),
+                        removed: new.and(old).map(|&line| pos(line)),
+                    });
                     out.push(compose_row(left, right, theme));
                 }
             }
@@ -773,6 +924,7 @@ fn split_rows(
         hunk_starts,
         fold_bars,
         blame_keys,
+        line_rows,
     }
 }
 
@@ -800,6 +952,7 @@ fn vertical_rows(
     let mut file_starts: Vec<usize> = Vec::with_capacity(files.len());
     let mut hunk_starts: Vec<usize> = Vec::new();
     let mut blame_keys: HashMap<usize, (usize, usize)> = HashMap::new();
+    let mut line_rows: Vec<LineRow> = Vec::new();
     let mut fold_bars: Vec<(usize, FoldId)> = Vec::new();
     for file_idx in files {
         let file = &model.files[file_idx];
@@ -812,12 +965,17 @@ fn vertical_rows(
 
         let syntax = highlighter.syntax_for_path(&file.path);
 
-        for hunk in &file.hunks {
+        for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
             if file_collapsed {
                 break;
             }
             hunk_starts.push(out.len());
             push_hunk_header(&mut out, hunk, opts, theme);
+            let pos = |line| LinePos {
+                file: file_idx,
+                hunk: hunk_idx,
+                line,
+            };
 
             let mut old_line = parse_hunk_old_start(&hunk.header);
             let mut new_line = parse_hunk_new_start(&hunk.header);
@@ -850,6 +1008,14 @@ fn vertical_rows(
                 }
                 if !(hidden[i] || opts.context_collapsed && dl.kind == LineKind::Context) {
                     let cell = build_cell(dl, &highlighted[i], old_line, theme, opts, gw, full_w);
+                    // A context line repeats in the new block; comments go there.
+                    if dl.kind == LineKind::Remove {
+                        line_rows.push(LineRow {
+                            row: out.len(),
+                            pos: pos(i),
+                            removed: None,
+                        });
+                    }
                     out.push(Line::from(cell));
                     old_emitted += 1;
                 }
@@ -884,6 +1050,11 @@ fn vertical_rows(
                     if let Some(n) = new_line {
                         blame_keys.insert(out.len(), (file_idx, n));
                     }
+                    line_rows.push(LineRow {
+                        row: out.len(),
+                        pos: pos(i),
+                        removed: None,
+                    });
                     out.push(Line::from(cell));
                 }
                 new_line = new_line.map(|n| n + 1);
@@ -898,6 +1069,7 @@ fn vertical_rows(
         hunk_starts,
         fold_bars,
         blame_keys,
+        line_rows,
     }
 }
 
@@ -2545,16 +2717,42 @@ index 0000000..1111111
         let highlighter = Highlighter::new();
         let theme = Theme::default();
         let folds = HashSet::new();
+        let mut comments = Comments::default();
+        for (file, line, text) in [(0, 1, "why?"), (0, 2, "and why?"), (1, 1, "really?")] {
+            comments.set(
+                &model,
+                LinePos {
+                    file,
+                    hunk: 0,
+                    line,
+                },
+                text,
+            );
+        }
         for mode in [LayoutMode::Stack, LayoutMode::Split, LayoutMode::Vertical] {
             let opts = RenderOptions {
                 mode,
                 ..RenderOptions::default()
             };
-            let mut plain = render_layout(&model, &highlighter, &theme, &opts, &folds, 60);
-            let expected = render_diff(&model, &highlighter, &theme, &opts, &folds, 60);
+            let mut plain =
+                render_layout(&model, &highlighter, &theme, &opts, &folds, &comments, 60);
+            let mut expected = render_diff(&model, &highlighter, &theme, &opts, &folds, 60);
+            let uncommented = expected.lines.len();
+            expected.insert_comments(&comments, &theme, 60);
+            assert_eq!(expected.lines.len(), uncommented + 3, "{mode:?}");
+            assert_eq!(plain.file_starts, expected.file_starts);
             assert_ne!(plain.lines, expected.lines, "{mode:?} layout is plain");
             for file in 0..model.files.len() {
-                let rows = highlight_file(&model, file, &highlighter, &theme, &opts, &folds, 60);
+                let rows = highlight_file(
+                    &model,
+                    file,
+                    &highlighter,
+                    &theme,
+                    &opts,
+                    &folds,
+                    &comments,
+                    60,
+                );
                 let start = plain.file_starts[file];
                 plain.lines.splice(start..start + rows.len(), rows);
             }
@@ -2585,6 +2783,67 @@ index 0000000..1111111
             let numbers: Vec<_> = keys.iter().map(|&(_, key)| key).collect();
             assert_eq!(numbers, [(0, 20), (0, 21), (0, 22)], "{mode:?}");
         }
+    }
+
+    /// Every row index must still point at its row once comments push rows down.
+    #[test]
+    fn comments_show_below_their_line_and_move_what_follows() {
+        let model = crate::diff::parse_unified_diff(
+            "commit 1\n\ndiff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -10,2 +20,3 @@\n ctx\n-old\n+new1\n+new2\n\
+             diff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-was\n+is\n",
+        );
+        let mut comments = Comments::default();
+        let pos = |file, line| LinePos {
+            file,
+            hunk: 0,
+            line,
+        };
+        comments.set(&model, pos(0, 1), "about old");
+        comments.set(&model, pos(0, 2), "about new1");
+        for mode in [LayoutMode::Stack, LayoutMode::Split, LayoutMode::Vertical] {
+            let opts = RenderOptions {
+                mode,
+                ..RenderOptions::default()
+            };
+            let rendered = render_layout(
+                &model,
+                &Highlighter::new(),
+                &Theme::default(),
+                &opts,
+                &HashSet::new(),
+                &comments,
+                60,
+            );
+            let text: Vec<String> = rendered.lines.iter().map(Line::to_string).collect();
+            let row_of = |pos| {
+                rendered
+                    .line_rows
+                    .iter()
+                    .find(|l| l.shows(pos))
+                    .unwrap()
+                    .row
+            };
+            assert!(text[row_of(pos(0, 1))].contains("old"), "{mode:?}");
+            assert!(text[row_of(pos(0, 1)) + 1].contains("about"), "{mode:?}");
+            assert!(text[row_of(pos(0, 2))].contains("new1"), "{mode:?}");
+            assert!(text[row_of(pos(0, 3))].contains("new2"), "{mode:?}");
+            assert!(text[row_of(pos(1, 1))].contains("is"), "{mode:?}");
+            assert!(text[rendered.file_starts[1]].contains('g'), "{mode:?}");
+            assert!(
+                text[rendered.hunk_starts[1]].starts_with("@@ -1"),
+                "{mode:?}"
+            );
+            for (row, (_, number)) in rendered.blame_keys {
+                assert!(text[row].contains(&number.to_string()), "{mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn comment_text_wraps_at_spaces_and_inside_long_words() {
+        assert_eq!(wrap_words("one two three", 7), ["one two", "three"]);
+        assert_eq!(wrap_words("a abcdefghij", 4), ["a", "abcd", "efgh", "ij"]);
+        assert_eq!(wrap_words("日本語", 4), ["日本", "語"]);
     }
 
     #[test]

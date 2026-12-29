@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Line comments: `a` or a click puts a cursor on a line, `Enter` writes a comment
+  that shows below it, and `x` deletes it. Quitting prints all comments as plain
+  text with their file, line number, and code; `y` copies them, and
+  `--comments <FILE>` saves them instead.
+
+### Changed
+
+- Pasting into a prompt inserts the text. A line break in it used to end the
+  prompt, and what followed ran as commands.
+
 ## [0.4.0] - 2026-12-29
 
 ### Added
