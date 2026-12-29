@@ -283,7 +283,16 @@ mod tests {
         fs::create_dir(&cwd).unwrap();
         let argv = ["printf", "%s|", "a b", "`id`", "it's"].map(OsString::from);
         let script = write_script(dir.path(), &cwd, &argv).unwrap();
-        let output = Command::new(script).output().unwrap();
+        // Another test may be starting a program. Until that runs, it holds a copy of
+        // the handle that wrote the script, and Linux runs no file open for writing.
+        let output = loop {
+            match Command::new(&script).output() {
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::yield_now();
+                }
+                output => break output.unwrap(),
+            }
+        };
         assert_eq!(String::from_utf8_lossy(&output.stdout), "a b|`id`|it's|");
     }
 
