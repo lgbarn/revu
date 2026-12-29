@@ -9,8 +9,11 @@
 //! unit-testable, and the renderer ([`crate::render`]) consumes the result.
 
 use std::collections::HashSet;
+use std::time::Instant;
 
-use crate::diff::{DiffLine, Hunk, LineKind};
+use similar::{capture_diff_slices_deadline, Algorithm, DiffOp};
+
+use crate::diff::{DiffLine, FileDiff, Hunk, LineKind};
 
 /// Lines of unchanged context kept visible on each side of a change. A context
 /// run is only foldable when collapsing it actually hides lines beyond these
@@ -19,7 +22,8 @@ pub const FOLD_MARGIN: usize = 3;
 
 /// Stable identity of a fold: the `file`-th file's `index`-th fold (0-based, in
 /// top-to-bottom order across that file's hunks). Stable as long as the diff
-/// model is, so the app can remember which folds the user expanded.
+/// model is, so the app can remember which folds the user expanded. When the
+/// diff is refreshed, [`stay_open`] finds them again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FoldId {
     pub file: usize,
@@ -65,6 +69,61 @@ pub fn file_folds(hunks: &[Hunk], file: usize) -> Vec<(usize, Fold)> {
             folds.into_iter().map(move |fold| (hunk, fold))
         })
         .collect()
+}
+
+/// The folds that stay open when a file is refreshed. Its index and its diff are
+/// given as they were `before` and as they are `after`.
+///
+/// A [`FoldId`] is a position, and a change above moves it on to other lines. So
+/// this goes by the lines: a fold stays open if any of them was in an opened one.
+/// To tell which lines are the same, it compares the new version of the file with
+/// the previous one. That is quick unless a large file changed all over, so there
+/// is a `deadline`, and folds that it did not get to are closed.
+pub fn stay_open(
+    opened: &HashSet<FoldId>,
+    before: (usize, &FileDiff),
+    after: (usize, &FileDiff),
+    deadline: Instant,
+) -> HashSet<FoldId> {
+    let mut open = HashSet::new();
+    if is_expanded(opened, file_fold_id(before.0)) {
+        open.insert(file_fold_id(after.0));
+    }
+    let (was, was_in) = new_version(before);
+    let (is, is_in) = new_version(after);
+    for op in capture_diff_slices_deadline(Algorithm::Myers, &was, &is, Some(deadline)) {
+        let DiffOp::Equal {
+            old_index,
+            new_index,
+            len,
+        } = op
+        else {
+            continue;
+        };
+        let was_in = &was_in[old_index..old_index + len];
+        for (was, is) in was_in.iter().zip(&is_in[new_index..]) {
+            if was.is_some_and(|id| is_expanded(opened, id)) {
+                open.extend(is);
+            }
+        }
+    }
+    open
+}
+
+/// The lines of the new version of a file, and the fold that each of them is in.
+fn new_version((index, file): (usize, &FileDiff)) -> (Vec<&str>, Vec<Option<FoldId>>) {
+    let mut version = Vec::new();
+    let mut next = 0;
+    for hunk in &file.hunks {
+        let mut folds = vec![None; hunk.lines.len()];
+        for fold in compute_hunk_folds(&hunk.lines, index, &mut next) {
+            folds[fold.start..fold.end].fill(Some(fold.id));
+        }
+        let lines = hunk.lines.iter().zip(folds);
+        let lines = lines.filter(|(line, _)| line.kind != LineKind::Remove);
+        version.extend(lines.map(|(line, fold)| (line.content.as_str(), fold)));
+    }
+    version.into_iter().unzip()
 }
 
 /// Whether `path` names a generated/vendored file whose diff is noise to a

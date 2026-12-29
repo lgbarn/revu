@@ -29,7 +29,7 @@ revu is a single Rust binary: a terminal diff/review tool. Data flows
 | `app.rs` | Terminal setup + the interactive review loop (`run_loop`): keys, mouse, search prompt, help, theme selector, background live refresh, open-in-editor, sending comments. Hottest file. |
 | `render.rs` | Pure `DiffModel` -> ratatui buffer rendering; `stack` (unified), `split` (side-by-side), and `vertical` (old above new) layouts. `render_layout` lays out the whole diff uncolored; `highlight_file` colors only the files on screen. |
 | `diff.rs` | Pure unified-diff parser (ANSI-aware, including combined merge diffs and file status/mode headers); text in, `DiffModel` out. |
-| `fold.rs` | Collapsible "N unchanged lines" fold computation. |
+| `fold.rs` | Collapsible "N unchanged lines" fold computation, and which folds stay open on a refresh. |
 | `expand.rs` | The unchanged lines that a pull request's diff leaves out: counts them, and puts them in once the file is loaded. |
 | `worddiff.rs` | Intra-line word-level emphasis on modified lines. |
 | `highlight.rs` | syntect syntax highlighting (pure-Rust fancy-regex engine) with `two-face`'s syntax definitions. |
