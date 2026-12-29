@@ -2,8 +2,9 @@
 //!
 //! Precedence (lowest to highest): built-in defaults < global
 //! `~/.config/revu/config.toml` < repo-local `.revu/config.toml` < CLI flags.
-//! The TOML keys are `theme`, `mode`, `vcs`, `line_numbers`, `wrap_lines`, `hunk_headers`, `transparent_background`,
-//! `live`, `live_interval_ms`, and `[custom_theme]`.
+//! The TOML keys are `theme`, `mode`, `vcs`, `line_numbers`, `wrap_lines`,
+//! `hunk_headers`, `transparent_background`, `live`, `live_interval_ms`, and
+//! `[custom_theme]`.
 //!
 //! The merge core ([`resolve`]) is pure — it takes the layer texts as strings —
 //! so precedence is unit-tested without touching the filesystem.
