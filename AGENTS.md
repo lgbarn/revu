@@ -47,7 +47,7 @@ revu is a single Rust binary: a terminal diff/review tool. Data flows
 | `osc.rs` | OSC 52 clipboard copy of selected lines and comments. |
 | `theme.rs` | Theme catalog, custom-theme parsing, terminal light/dark detection. |
 | `config.rs` | Layered config (global + repo-local TOML) + CLI overrides. |
-| `state.rs` | View-state (`state.json`) persistence across runs. |
+| `state.rs` | View-state (`state.json`) persistence across runs, for what no config file sets. |
 | `pager.rs` | `pager`/`patch` entrypoints; stdin/tty + plain-text pager fallback. |
 | `vcs/mod.rs` | `VcsAdapter` trait + `DiffOptions`. |
 | `vcs/git.rs` | Git implementation (shells out via argv, never a shell). `patch_args` pins the output format so the user's git config cannot change it. |

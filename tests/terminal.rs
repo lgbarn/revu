@@ -455,6 +455,36 @@ fn display_toggles_are_remembered_next_time() {
 }
 
 #[test]
+fn config_wins_over_the_remembered_view() {
+    let sandbox = Sandbox::with_changes();
+    let start = || sandbox.revu(&["diff", "--mode", "stack"]);
+    let mut revu = start();
+    revu.wait_for("[LN HDR]");
+    revu.press("nw");
+    revu.wait_for("[WRAP HDR]");
+    revu.quit();
+
+    // This repository sets line numbers, so they are on every time, also after `n`.
+    let config = sandbox.work().join(".revu/config.toml");
+    fs::create_dir(config.parent().unwrap()).expect("create directory");
+    fs::write(&config, "line_numbers = true\n").expect("write config");
+    let mut revu = start();
+    revu.wait_for("[LN WRAP HDR]");
+    revu.press("n");
+    revu.wait_for("[WRAP HDR]");
+    revu.quit();
+    let revu = start();
+    revu.wait_for("[LN WRAP HDR]");
+    revu.quit();
+
+    // Where nothing sets them, they are still off, as `n` left them at first.
+    fs::remove_file(&config).expect("remove config");
+    let revu = start();
+    revu.wait_for("[WRAP HDR]");
+    revu.quit();
+}
+
+#[test]
 fn live_refresh_picks_up_an_edit() {
     let sandbox = Sandbox::with_changes();
     let config = sandbox.root.path().join("home/revu/config.toml");

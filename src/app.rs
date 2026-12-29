@@ -26,7 +26,7 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use crate::agent;
 use crate::comments::{self, count_label, printable, Anchor, Comment, Comments, LinePos};
-use crate::config::{Config, ConfigOverrides};
+use crate::config::{Config, ConfigOverrides, SetInFile};
 use crate::diff::{
     parse_unified_diff_colored, reveal_invisible, DiffLine, DiffModel, FileDiff, FileStatus,
     LineKind,
@@ -160,20 +160,23 @@ fn initial_live_enabled(
     configured && has_reload && (policy.default_on || (explicit_override && policy.toggleable))
 }
 
+/// Start with the view the last review ended with, except for what a config file
+/// or a flag sets.
 fn apply_saved_view_state(
     opts: &mut RenderOptions,
     wrap: &mut bool,
     state: Option<ViewState>,
+    set_in_file: SetInFile,
     overrides: &ConfigOverrides,
 ) {
     let Some(state) = state else { return };
-    if overrides.line_numbers.is_none() {
+    if !set_in_file.line_numbers && overrides.line_numbers.is_none() {
         opts.line_numbers = state.line_numbers;
     }
-    if overrides.hunk_headers.is_none() {
+    if !set_in_file.hunk_headers && overrides.hunk_headers.is_none() {
         opts.hunk_headers = state.hunk_headers;
     }
-    if overrides.wrap_lines.is_none() {
+    if !set_in_file.wrap_lines && overrides.wrap_lines.is_none() {
         *wrap = state.wrap_lines;
     }
     opts.context_collapsed = state.context_collapsed;
@@ -197,8 +200,8 @@ pub fn review_text(
     apply_context(&mut model, &context);
 
     // Resolve config first (this can fail cleanly on malformed TOML, before the
-    // terminal is touched). It seeds the initial toggles; a saved state.json
-    // then overrides them if one exists (last-session-wins precedence).
+    // terminal is touched). It seeds the initial toggles; a saved state.json then
+    // decides the ones that neither a config file nor a flag sets.
     let config = Config::load(overrides)?;
 
     // Resolve the active theme from config + the detected terminal background.
@@ -222,7 +225,13 @@ pub fn review_text(
         mode: LayoutMode::Stack,
     };
     let mut wrap = config.wrap_lines;
-    apply_saved_view_state(&mut opts, &mut wrap, ViewState::load(), overrides);
+    apply_saved_view_state(
+        &mut opts,
+        &mut wrap,
+        ViewState::load(),
+        config.set_in_file,
+        overrides,
+    );
 
     // When the diff arrives on a pipe (e.g. git's pager), stdin is not the
     // terminal, so crossterm has nothing to read key events from. Reopen the
@@ -254,6 +263,7 @@ pub fn review_text(
         overrides.live.is_some(),
         config.live_interval_ms,
         config.transparent_background,
+        config.set_in_file,
         Arc::clone(&termination_signal),
     );
     restore_review_terminal();
@@ -792,6 +802,7 @@ fn run_loop(
     live_explicit: bool,
     live_interval_ms: u64,
     transparent_background: bool,
+    set_in_file: SetInFile,
     termination_signal: Arc<AtomicUsize>,
 ) -> Result<()> {
     let mut file_count = model.files.len();
@@ -1902,7 +1913,7 @@ fn run_loop(
         hunk_headers: opts.hunk_headers,
         context_collapsed: opts.context_collapsed,
     }
-    .save();
+    .save(set_in_file);
     Ok(())
 }
 
@@ -3416,7 +3427,13 @@ index 5555555..6666666 100644
         };
         opts.line_numbers = false;
         opts.hunk_headers = false;
-        apply_saved_view_state(&mut opts, &mut wrap, Some(state), &overrides);
+        apply_saved_view_state(
+            &mut opts,
+            &mut wrap,
+            Some(state),
+            SetInFile::default(),
+            &overrides,
+        );
         assert!(!opts.line_numbers);
         assert!(!opts.hunk_headers);
         assert!(wrap);
@@ -3424,7 +3441,39 @@ index 5555555..6666666 100644
     }
 
     #[test]
-    fn saved_state_wins_when_cli_flags_are_absent() {
+    fn settings_from_a_config_file_win_over_saved_state() {
+        let state = ViewState {
+            line_numbers: false,
+            wrap_lines: true,
+            hunk_headers: false,
+            context_collapsed: true,
+        };
+        let start = |line_numbers, wrap_lines, hunk_headers| {
+            let set_in_file = SetInFile {
+                line_numbers,
+                wrap_lines,
+                hunk_headers,
+            };
+            // The configuration says the opposite of the saved state.
+            let mut opts = RenderOptions {
+                line_numbers: true,
+                hunk_headers: true,
+                ..RenderOptions::default()
+            };
+            let mut wrap = false;
+            let flags = ConfigOverrides::default();
+            apply_saved_view_state(&mut opts, &mut wrap, Some(state), set_in_file, &flags);
+            assert!(opts.context_collapsed, "no config key sets this");
+            (opts.line_numbers, wrap, opts.hunk_headers)
+        };
+        assert_eq!(start(false, false, false), (false, true, false));
+        assert_eq!(start(true, false, false), (true, true, false));
+        assert_eq!(start(false, true, false), (false, false, false));
+        assert_eq!(start(false, false, true), (false, true, true));
+    }
+
+    #[test]
+    fn saved_state_wins_over_the_built_in_defaults() {
         let mut opts = RenderOptions::default();
         let mut wrap = false;
         let state = ViewState {
@@ -3437,6 +3486,7 @@ index 5555555..6666666 100644
             &mut opts,
             &mut wrap,
             Some(state),
+            SetInFile::default(),
             &ConfigOverrides::default(),
         );
         assert!(!opts.line_numbers);

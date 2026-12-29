@@ -388,14 +388,20 @@ live_interval_ms = 1000         # how often to look for changes; at least 250
 When you quit, revu saves four settings of the view in `state.json`, next to your
 `config.toml`: line numbers, wrapping, hunk headers, and whether unchanged lines are
 hidden (`c`). The next review starts with them, also when they came from a flag such
-as `--wrap`, and **they win over `config.toml`**. To go back to what your
-configuration says, delete the file:
+as `--wrap`.
+
+**`config.toml` wins**, yours and the repository's. When one of them sets
+`line_numbers`, `wrap_lines`, or `hunk_headers`, every review starts that way, and a key
+or a flag changes it for one review only. Leave a setting out to have revu remember it.
+
+To forget the saved view, delete the file:
 
 ```sh
 rm ~/.config/revu/state.json
 ```
 
-The layout, the theme, and live refresh start as configured each time.
+The layout, the theme, and live refresh are not saved: they start as configured each
+time.
 
 ### Themes
 
