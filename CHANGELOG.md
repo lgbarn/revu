@@ -45,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   visible rows. A 150-file, 150,000-line diff opens in about 1 second, was 12.
 - `o` / `Enter` toggles the first fold on screen, not one scrolled off above.
 - `q` in the help overlay closes help instead of quitting.
+- **Breaking:** the environment variable that overrides `$PAGER` for non-diff
+  text is now `REVU_TEXT_PAGER`. The old name is no longer read.
 - `--mode` rejects unknown values, and revu reports an error when its output is
   not a terminal.
 
@@ -143,8 +145,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Initial release: a fast, memory-safe terminal diff and code-review tool, a
-  behavioral-equivalence port of [hunk](https://github.com/modem-dev/hunk) in
+- Initial release: a fast, memory-safe terminal diff and code-review tool in
   pure Rust.
 - Review the working tree, staged changes, a commit, a stash, a patch file, or
   two arbitrary files; drop-in `git` pager and `difftool` integration.

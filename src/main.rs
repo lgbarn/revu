@@ -1,5 +1,4 @@
-//! revu — a fast, memory-safe terminal diff and code-review tool (a Rust port
-//! of hunk).
+//! revu — a fast, memory-safe terminal diff and code-review tool.
 //!
 //! `main` parses the CLI (`cli`) and dispatches each subcommand to an
 //! `app::run_*` entry point, which loads the diff, parses it (`diff`), and

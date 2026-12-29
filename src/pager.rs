@@ -132,15 +132,15 @@ pub fn looks_like_diff(text: &str) -> bool {
     })
 }
 
-/// Resolve the plain-text pager command: `$HUNK_TEXT_PAGER`, else `$PAGER`,
+/// Resolve the plain-text pager command: `$REVU_TEXT_PAGER`, else `$PAGER`,
 /// else `less -R`. The spec is split on whitespace into a program plus its base
 /// args. Pure — the env values are passed in, so it never reads the environment
 /// and can be tested deterministically (mirrors `app::editor_command`).
 ///
 /// ponytail: whitespace split, not full shell-word parsing. Covers `less -R`
 /// and bare program names; quoted args in $PAGER are a later refinement.
-fn pager_command(hunk_text_pager: Option<&str>, pager: Option<&str>) -> (String, Vec<String>) {
-    let spec = hunk_text_pager
+fn pager_command(revu_text_pager: Option<&str>, pager: Option<&str>) -> (String, Vec<String>) {
+    let spec = revu_text_pager
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| pager.map(str::trim).filter(|s| !s.is_empty()))
@@ -152,12 +152,12 @@ fn pager_command(hunk_text_pager: Option<&str>, pager: Option<&str>) -> (String,
 }
 
 /// Spawn a plain-text pager and feed it the captured bytes. Uses an argument
-/// vector (no shell string), trying `$HUNK_TEXT_PAGER`, then `$PAGER`, then
+/// vector (no shell string), trying `$REVU_TEXT_PAGER`, then `$PAGER`, then
 /// `less -R`.
 fn spawn_text_pager(bytes: &[u8]) -> Result<()> {
-    let hunk = std::env::var("HUNK_TEXT_PAGER").ok();
+    let revu_pager = std::env::var("REVU_TEXT_PAGER").ok();
     let pager = std::env::var("PAGER").ok();
-    let (program, args) = pager_command(hunk.as_deref(), pager.as_deref());
+    let (program, args) = pager_command(revu_pager.as_deref(), pager.as_deref());
 
     let mut child = Command::new(&program)
         .args(&args)
@@ -212,7 +212,7 @@ mod tests {
     }
 
     #[test]
-    fn pager_command_prefers_hunk_text_pager() {
+    fn pager_command_prefers_revu_text_pager() {
         let (prog, args) = pager_command(Some("bat -p"), Some("less -R"));
         assert_eq!(prog, "bat");
         assert_eq!(args, vec!["-p"]);
@@ -220,7 +220,7 @@ mod tests {
 
     #[test]
     fn pager_command_falls_back_to_pager_then_less() {
-        // HUNK_TEXT_PAGER unset/blank -> use PAGER.
+        // REVU_TEXT_PAGER unset/blank -> use PAGER.
         let (prog, args) = pager_command(None, Some("more"));
         assert_eq!((prog.as_str(), args.as_slice()), ("more", &[][..]));
         // Blank values are ignored (treated as unset).

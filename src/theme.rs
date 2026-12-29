@@ -458,8 +458,7 @@ pub fn resolve_theme(cfg: &Config, terminal_is_dark: bool) -> Result<Theme> {
 
 /// Apply a custom theme's UI color overrides onto `theme`. EVERY value is hex-
 /// parsed (so invalid hex anywhere is rejected), then known keys are mapped onto
-/// the palette. Unknown UI keys are tolerated (a hunk config may carry keys revu
-/// doesn't model) but still validated.
+/// the palette. Unknown UI keys are tolerated but still validated.
 fn apply_ui_overrides(theme: &mut Theme, colors: &BTreeMap<String, String>) -> Result<()> {
     for (key, value) in colors {
         let color = parse_hex(value).map_err(|e| anyhow!("custom_theme color {key:?}: {e}"))?;

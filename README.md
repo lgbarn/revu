@@ -4,10 +4,8 @@
 [![Release](https://img.shields.io/github/v/release/lgbarn/revu)](https://github.com/lgbarn/revu/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 
-A fast, memory-safe **terminal diff and code-review tool** in Rust — a
-behavioral-equivalence port of [hunk](https://github.com/modem-dev/hunk), built
-to escape the npm supply chain and ship as a single static binary with no
-runtime.
+A fast, memory-safe **terminal diff and code-review tool** in Rust, shipped as a
+single static binary with no runtime.
 
 ```sh
 revu diff            # review your working-tree changes
@@ -16,9 +14,8 @@ git show | less?     # no — point git's pager at revu instead (see below)
 
 ## Why revu
 
-hunk is an excellent review-first terminal diff viewer, but it runs on Node/Bun
-with a large transitive npm dependency tree and pings the npm registry on
-startup. revu gives you the same day-to-day reviewing experience with:
+revu is a review-first terminal diff viewer that is easy to install, audit, and
+trust:
 
 - **No npm, no runtime** — one static binary per platform, nothing to install
   alongside it.
@@ -52,8 +49,7 @@ startup. revu gives you the same day-to-day reviewing experience with:
 - **12 built-in themes** + custom TOML themes + automatic light/dark detection,
   switchable live from a theme picker.
 - **Configurable** via `~/.config/revu/config.toml` and a repo-local
-  `.revu/config.toml`, using the same key names as hunk (copy your config over
-  verbatim). View toggles persist between runs.
+  `.revu/config.toml`. View toggles persist between runs.
 - **Good terminal citizen**: clean `Ctrl-Z` suspend/resume, `Ctrl-C` exit, and
   open-in-`$EDITOR` at the line you are reading.
 
@@ -199,9 +195,8 @@ Themes: `github-light`, `github-dark`, `catppuccin-mocha`, `dracula`, `nord`,
 
 `transparent_background = true` drops the add/remove row tints so the terminal's
 own background shows through (the `+`/`-` foreground colors and the change-bar
-still mark changes). The `vcs` (string) key is accepted for hunk-config
-compatibility but **not yet applied** — only `git` is supported today, so setting
-it has no effect yet.
+still mark changes). The `vcs` (string) key is accepted but **not yet applied**
+— only `git` is supported today, so setting it has no effect yet.
 
 ## Status
 

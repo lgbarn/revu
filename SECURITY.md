@@ -36,7 +36,7 @@ The security-relevant surfaces are:
   arbitrary files). Parsing is pure and must never panic or execute input; a
   crash on malformed input is a valid report.
 - **Invoking external programs** — `git`, `$EDITOR`/`$VISUAL`, and
-  `$PAGER`/`$HUNK_TEXT_PAGER`. revu builds these as argument vectors (never a
+  `$PAGER`/`$REVU_TEXT_PAGER`. revu builds these as argument vectors (never a
   shell string) and separates user-supplied paths with `--`. A path that escapes
   argument boundaries or reaches a shell is a valid report.
 - **Reading repo-local configuration** (`.revu/config.toml`) from a possibly

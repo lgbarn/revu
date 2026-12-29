@@ -2,9 +2,9 @@
 //!
 //! Precedence (lowest to highest): built-in defaults < global
 //! `~/.config/revu/config.toml` < repo-local `.revu/config.toml` < CLI flags.
-//! The TOML key names mirror hunk's exactly (`theme`, `mode`, `vcs`,
-//! `line_numbers`, `wrap_lines`, `hunk_headers`, `transparent_background`,
-//! `[custom_theme]`) so an existing hunk config copies over verbatim.
+//! The TOML keys are `theme`, `mode`, `vcs`, `line_numbers`, `wrap_lines`,
+//! `hunk_headers`, `transparent_background`, `live`, `live_interval_ms`, and
+//! `[custom_theme]`.
 //!
 //! The merge core ([`resolve`]) is pure — it takes the layer texts as strings —
 //! so precedence is unit-tested without touching the filesystem.
@@ -91,12 +91,11 @@ pub struct CustomTheme {
 }
 
 /// One TOML layer, every field optional so "unset" cleanly defers to the layer
-/// below it. Keys are the exact hunk names.
+/// below it.
 //
-// Unknown keys are intentionally tolerated (serde's default): a hunk config has
-// keys revu doesn't model (`watch`, `exclude_untracked`, `agent_notes`, ...), and
-// the AC requires such a config to copy over verbatim, so extra keys are ignored
-// rather than rejected.
+// Unknown keys are intentionally tolerated (serde's default): a config may
+// carry keys this version of revu doesn't model, so extra keys are ignored rather
+// than rejected.
 #[derive(Debug, Default, Deserialize)]
 struct PartialConfig {
     theme: Option<String>,
@@ -105,7 +104,7 @@ struct PartialConfig {
     line_numbers: Option<bool>,
     wrap_lines: Option<bool>,
     hunk_headers: Option<bool>,
-    // hunk also accepts the camelCase spelling.
+    // The camelCase spelling is accepted too.
     #[serde(alias = "transparentBackground")]
     transparent_background: Option<bool>,
     custom_theme: Option<CustomTheme>,
@@ -375,8 +374,8 @@ mod tests {
     }
 
     #[test]
-    fn hunk_key_names_accepted_unchanged() {
-        // A representative hunk-style config using every key verbatim.
+    fn config_keys_are_parsed() {
+        // A representative config covering the display and custom-theme keys.
         let toml = "\
 theme = \"auto\"
 mode = \"auto\"
@@ -434,8 +433,8 @@ keyword = \"#ff00ff\"
     }
 
     #[test]
-    fn unknown_hunk_keys_are_tolerated() {
-        // A hunk config has keys revu doesn't model; it must copy over verbatim.
+    fn unknown_keys_are_tolerated() {
+        // A config may have keys revu doesn't model.
         // Unknown keys are ignored, and the keys we DO model still apply.
         let cfg = resolve(
             Some(
@@ -444,7 +443,7 @@ keyword = \"#ff00ff\"
             None,
             &ConfigOverrides::default(),
         )
-        .expect("a verbatim hunk config should load, ignoring unmodeled keys");
+        .expect("a config with unmodeled keys should load, ignoring them");
         assert!(!cfg.line_numbers);
     }
 

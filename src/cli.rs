@@ -8,11 +8,7 @@ use clap::{Args, Parser, Subcommand};
 use crate::config::ConfigOverrides;
 
 #[derive(Parser)]
-#[command(
-    name = "revu",
-    version,
-    about = "Terminal diff/review tool (a Rust port of hunk)"
-)]
+#[command(name = "revu", version, about = "Terminal diff/review tool")]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
