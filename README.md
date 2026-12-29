@@ -208,9 +208,10 @@ and PRs welcome. See [CHANGELOG.md](CHANGELOG.md) for the release history and
 
 Pushing a `v*` tag triggers the release workflow, which:
 
-1. creates the GitHub Release,
-2. builds and uploads static binaries for all four targets, and
-3. regenerates the Homebrew formula (from `packaging/homebrew/revu.rb`) with the
+1. runs every CI check on the tagged commit and stops there if one fails,
+2. creates the GitHub Release,
+3. builds and uploads static binaries for all four targets, and
+4. regenerates the Homebrew formula (from `packaging/homebrew/revu.rb`) with the
    new version + checksums and pushes it to the tap — so `brew upgrade` just
    works, no manual formula edits.
 
@@ -219,7 +220,7 @@ Pushing a `v*` tag triggers the release workflow, which:
 git tag -a vX.Y.Z -m "revu vX.Y.Z" && git push origin vX.Y.Z
 ```
 
-**One-time setup for the auto-tap-update** (step 3): the release runs in this
+**One-time setup for the auto-tap-update** (step 4): the release runs in this
 repo and the default token can't write to the separate tap repo, so add a
 cross-repo token once:
 
