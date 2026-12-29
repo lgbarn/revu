@@ -183,6 +183,20 @@ impl GitAdapter {
         Ok(!out.stdout.is_empty())
     }
 
+    /// The URL of the remote that this branch uses, else of `origin`, else of the
+    /// first one.
+    pub fn remote_url(&self) -> Option<String> {
+        let branch = self.line(&["symbolic-ref", "-q", "--short", "HEAD"]);
+        let used = branch
+            .and_then(|branch| self.line(&["config", &format!("branch.{branch}.remote")]))
+            // `.` is this repository itself.
+            .filter(|remote| remote != ".");
+        let url = |remote: String| self.line(&["remote", "get-url", "--", &remote]);
+        used.and_then(url)
+            .or_else(|| url("origin".to_string()))
+            .or_else(|| self.line(&["remote"]).and_then(url))
+    }
+
     /// The commit where `HEAD` left the default branch: the remote's, else a
     /// local `main` or `master`.
     pub fn branch_base(&self) -> Option<String> {

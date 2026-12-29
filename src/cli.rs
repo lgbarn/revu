@@ -31,9 +31,10 @@ pub struct DiffArgs {
     #[arg(long)]
     pub exclude_untracked: bool,
 
-    /// Review a GitHub pull request by number, via your already-authenticated
-    /// `gh`; revu makes no network call itself. Ignores the other arguments.
-    #[arg(long, value_name = "N")]
+    /// Review a pull or merge request by number, via your already-authenticated
+    /// `gh` or `glab`; revu makes no network call itself. Ignores the other
+    /// arguments.
+    #[arg(long, visible_alias = "mr", value_name = "N")]
     pub pr: Option<u64>,
 
     /// Revisions to compare (`main`, `main...HEAD`, `v1 v2`), then paths to
@@ -161,9 +162,13 @@ pub enum Command {
         display: DisplayFlags,
     },
 
-    /// Review a GitHub pull request, via your `gh` CLI
+    /// Review a pull request or merge request, on GitHub or GitLab
+    ///
+    /// `revu pr` and `revu mr` do the same. The git remote tells which host it is.
+    /// Uses your `gh` or `glab` CLI.
+    #[command(visible_alias = "mr")]
     Pr {
-        /// Its number (default: the current branch's pull request)
+        /// Its number (default: the one of the current branch)
         number: Option<u64>,
         #[command(flatten)]
         display: DisplayFlags,
@@ -201,8 +206,8 @@ pub enum Command {
         place: Option<String>,
         /// The note; read from stdin when left out
         text: Vec<String>,
-        /// The pull request it is about (default: the review that is open)
-        #[arg(long, value_name = "N", conflicts_with = "diff")]
+        /// The pull or merge request it is about (default: the review that is open)
+        #[arg(long, visible_alias = "mr", value_name = "N", conflicts_with = "diff")]
         pr: Option<u64>,
         /// The revisions it is about, such as `main...HEAD`
         #[arg(long, value_name = "REVISIONS")]

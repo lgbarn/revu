@@ -29,7 +29,7 @@ use crate::comments::{self, count_label, printable, Anchor, Comments, LinePos};
 use crate::config::{Config, ConfigOverrides};
 use crate::diff::{parse_unified_diff_colored, DiffModel, FileDiff, FileStatus, LineKind};
 use crate::fold::{file_fold_id, fold_at_cursor, FoldId};
-use crate::github::{self, PullRequest, Verdict};
+use crate::forge::{Forge, PullRequest, Verdict};
 use crate::highlight::Highlighter;
 use crate::live::DiffSource;
 use crate::osc;
@@ -897,7 +897,7 @@ fn run_loop(
             findings: comments.findings(),
             reviewed_count: model.files.iter().filter(|file| file.reviewed).count(),
             agent_waiting,
-            send_menu,
+            send_menu: context.pr.as_ref().map(|pr| pr.forge).zip(send_menu),
             blame_on,
             blame_cache: &blame_cache,
             blame_keys: &blame_keys,
@@ -1149,7 +1149,7 @@ fn run_loop(
                     KeyCode::Up | KeyCode::Char('k') => send_menu = Some(choice.saturating_sub(1)),
                     KeyCode::Enter => {
                         send_menu = None;
-                        notice = Some(match SEND_CHOICES[choice].1 {
+                        notice = Some(match SEND_CHOICES[choice] {
                             None => send_to_agent(comments, model, agent_waiting),
                             Some(verdict) => submit_review(pr, verdict, comments, model),
                         });
@@ -1587,15 +1587,22 @@ fn run_loop(
 const AGENT_POLL: Duration = Duration::from_millis(250);
 
 /// Where a pull request's comments can go. `None` is the agent.
-const SEND_CHOICES: [(&str, Option<Verdict>); 4] = [
-    ("To your coding agent", None),
-    ("To GitHub as comments", Some(Verdict::Comment)),
-    ("To GitHub, and approve", Some(Verdict::Approve)),
-    (
-        "To GitHub, and request changes",
-        Some(Verdict::RequestChanges),
-    ),
+const SEND_CHOICES: [Option<Verdict>; 4] = [
+    None,
+    Some(Verdict::Comment),
+    Some(Verdict::Approve),
+    Some(Verdict::RequestChanges),
 ];
+
+fn send_choice_label(choice: Option<Verdict>, forge: Forge) -> String {
+    let host = forge.name();
+    match choice {
+        None => "To your coding agent".to_string(),
+        Some(Verdict::Comment) => format!("To {host} as comments"),
+        Some(Verdict::Approve) => format!("To {host}, and approve"),
+        Some(Verdict::RequestChanges) => format!("To {host}, and request changes"),
+    }
+}
 
 /// Send the comments written so far to the agent. Without one waiting, they also
 /// go to the clipboard, ready to paste into any agent. Returns the message for
@@ -1618,7 +1625,7 @@ fn send_to_agent(comments: &mut Comments, model: &DiffModel, waiting: bool) -> S
     format!(" copied {count}: paste them to your agent, or tell it to run `revu ask` ")
 }
 
-/// Submit the comments to GitHub. They leave the review once GitHub has them.
+/// Submit the comments as a review. They leave revu once the host has them.
 fn submit_review(
     pr: &PullRequest,
     verdict: Verdict,
@@ -1626,17 +1633,20 @@ fn submit_review(
     model: &DiffModel,
 ) -> String {
     let unread = comments.undelivered();
-    match github::submit(pr, verdict, &unread) {
-        Ok(()) => {
+    match pr.submit(verdict, &unread, model) {
+        Ok(caveat) => {
             let ids: Vec<u64> = unread.iter().map(|comment| comment.id).collect();
             comments.remove_ids(model, &ids);
             let count = count_label(unread.len());
+            let label = pr.label();
+            if let Some(caveat) = caveat {
+                let caveat = printable(&caveat);
+                return format!(" submitted {count} to {label}, but {caveat} ");
+            }
             match verdict {
-                Verdict::Comment => format!(" submitted {count} to PR {} ", pr.number),
-                Verdict::Approve => format!(" approved PR {} with {count} ", pr.number),
-                Verdict::RequestChanges => {
-                    format!(" requested changes on PR {} with {count} ", pr.number)
-                }
+                Verdict::Comment => format!(" submitted {count} to {label} "),
+                Verdict::Approve => format!(" approved {label} with {count} "),
+                Verdict::RequestChanges => format!(" requested changes on {label} with {count} "),
             }
         }
         Err(error) => {
@@ -2004,7 +2014,7 @@ struct ReviewFrame<'a> {
     /// Whether an agent waits for this review.
     agent_waiting: bool,
     /// The highlighted choice of the open send menu.
-    send_menu: Option<usize>,
+    send_menu: Option<(Forge, usize)>,
     /// Whether the blame gutter is shown (stack layout only).
     blame_on: bool,
     /// Per-file `git blame`, indexed by file then new-side line (0-based).
@@ -2156,8 +2166,8 @@ fn draw_review(frame: &mut Frame, v: &ReviewFrame) {
     if v.show_help {
         render_help(frame, area, &v.theme.name, v.help_scroll);
     }
-    if let Some(choice) = v.send_menu {
-        render_send_menu(frame, area, choice, v.comment_count);
+    if let Some((forge, choice)) = v.send_menu {
+        render_send_menu(frame, area, forge, choice, v.comment_count);
     }
     if v.show_theme_selector {
         render_theme_selector(frame, area, v.catalog, v.theme_cursor, &v.theme.name);
@@ -2842,7 +2852,7 @@ const HELP: &[&str] = &[
     "  . / ,   next / previous comment",
     "      f / x   on your agent's finding: have it fixed / dismiss it",
     "  F   hide / show your agent's findings",
-    "  S   send the comments to your agent, or a PR review to GitHub",
+    "  S   send the comments to your agent, or a review to GitHub or GitLab",
     "  y   copy all comments (OSC52); quitting sends or prints them",
     "  R   mark the file reviewed (folds it) / not reviewed",
     "",
@@ -2898,12 +2908,19 @@ fn render_theme_selector(
 }
 
 /// The menu for where a pull request's comments go.
-fn render_send_menu(frame: &mut Frame, area: Rect, choice: usize, comment_count: usize) {
+fn render_send_menu(
+    frame: &mut Frame,
+    area: Rect,
+    forge: Forge,
+    choice: usize,
+    comment_count: usize,
+) {
     let mut lines = vec![
         Line::from(format!("  Send {}", count_label(comment_count))),
         Line::from(""),
     ];
-    for (index, (name, _)) in SEND_CHOICES.iter().enumerate() {
+    for (index, &target) in SEND_CHOICES.iter().enumerate() {
+        let name = send_choice_label(target, forge);
         let style = if index == choice {
             Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
         } else {

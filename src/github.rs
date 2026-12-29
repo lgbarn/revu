@@ -1,68 +1,13 @@
-//! Pull requests, through the user's `gh`: fetching the diff and submitting the
-//! comments as a review. revu makes no network call of its own.
+//! GitHub's side of `forge.rs`: pull requests, through the user's `gh`.
 
-use std::io::Write;
-use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, Mutex};
-
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
 use crate::comments::Comment;
+use crate::forge::{Forge, Verdict, Version};
 
-#[derive(Debug, Clone)]
-pub struct PullRequest {
-    pub number: u64,
-    /// The commit the diff on screen was made from, when `gh` could tell.
-    pub head: Arc<Mutex<Option<String>>>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Verdict {
-    Comment,
-    Approve,
-    RequestChanges,
-}
-
-impl Verdict {
-    fn event(self) -> &'static str {
-        match self {
-            Verdict::Comment => "COMMENT",
-            Verdict::Approve => "APPROVE",
-            Verdict::RequestChanges => "REQUEST_CHANGES",
-        }
-    }
-}
-
-/// Run `gh` with `input` on its stdin. An argument vector, never a shell.
 fn gh(args: &[&str], input: &str) -> Result<String> {
-    let run = || -> std::io::Result<Output> {
-        let mut child = Command::new("gh")
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        // `gh` may exit without reading; its own error says more than EPIPE.
-        let _ = child
-            .stdin
-            .take()
-            .expect("piped")
-            .write_all(input.as_bytes());
-        child.wait_with_output()
-    };
-    let output =
-        run().context("could not run `gh` — install the GitHub CLI and ensure it is on PATH")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        let command = args[..args.len().min(3)].join(" ");
-        if detail.is_empty() {
-            bail!("`gh {command}` failed ({})", output.status);
-        }
-        bail!("`gh {command}` failed: {detail}");
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Forge::GitHub.run(args, input)
 }
 
 /// The number of the current branch's pull request.
@@ -74,20 +19,27 @@ pub fn current_number() -> Result<u64> {
         .context("`gh pr view` printed no pull request number")
 }
 
-/// A pull request's diff and the commit it ends at.
-pub fn fetch(number: u64) -> Result<(String, Option<String>)> {
+pub fn version(number: u64) -> Result<Version> {
     let number = number.to_string();
-    let head = std::thread::spawn({
-        let number = number.clone();
-        move || {
-            let text = gh(&["pr", "view", &number, "--json", "headRefOid"], "").ok()?;
-            let value: Value = serde_json::from_str(&text).ok()?;
-            value["headRefOid"].as_str().map(str::to_string)
-        }
-    });
-    let text = gh(&["pr", "diff", &number], "");
-    let head = head.join().unwrap_or(None);
-    Ok((text?, head))
+    let text = gh(&["pr", "view", &number, "--json", "headRefOid"], "")?;
+    let value: Value = serde_json::from_str(&text).context("`gh pr view` printed no JSON")?;
+    let head = value["headRefOid"].as_str();
+    Ok(Version {
+        head: head.context("`gh pr view` printed no commit")?.to_string(),
+        gitlab: None,
+    })
+}
+
+pub fn diff(number: u64) -> Result<String> {
+    gh(&["pr", "diff", &number.to_string()], "")
+}
+
+fn event(verdict: Verdict) -> &'static str {
+    match verdict {
+        Verdict::Comment => "COMMENT",
+        Verdict::Approve => "APPROVE",
+        Verdict::RequestChanges => "REQUEST_CHANGES",
+    }
 }
 
 /// The review as GitHub's "create a review" call takes it.
@@ -124,7 +76,7 @@ fn payload(verdict: Verdict, head: Option<&str>, comments: &[Comment]) -> Value 
         body.push("See the comments on the changes.".to_string());
     }
     let mut review = json!({
-        "event": verdict.event(),
+        "event": event(verdict),
         "body": body.join("\n\n"),
         "comments": inline,
     });
@@ -134,24 +86,15 @@ fn payload(verdict: Verdict, head: Option<&str>, comments: &[Comment]) -> Value 
     review
 }
 
-/// Submit a review. Refuses when the pull request changed since it was loaded:
-/// the comments would land on other lines, or approve unseen code.
-pub fn submit(pr: &PullRequest, verdict: Verdict, comments: &[Comment]) -> Result<()> {
-    if comments.is_empty() && verdict != Verdict::Approve {
-        bail!("write a comment first");
-    }
-    let number = pr.number.to_string();
-    let head = pr.head.lock().expect("no panic while held").clone();
-    if let Some(head) = &head {
-        let text = gh(&["pr", "view", &number, "--json", "headRefOid"], "")?;
-        if !text.contains(head.as_str()) {
-            bail!("the pull request has new commits; press r to load them");
-        }
-    } else if verdict == Verdict::Approve {
-        bail!("cannot tell which commit this is; press r to reload");
-    }
+pub fn submit(
+    number: u64,
+    version: Option<&Version>,
+    verdict: Verdict,
+    comments: &[Comment],
+) -> Result<()> {
     let path = format!("repos/{{owner}}/{{repo}}/pulls/{number}/reviews");
-    let review = payload(verdict, head.as_deref(), comments).to_string();
+    let head = version.map(|version| version.head.as_str());
+    let review = payload(verdict, head, comments).to_string();
     gh(&["api", "--method", "POST", &path, "--input", "-"], &review)?;
     Ok(())
 }

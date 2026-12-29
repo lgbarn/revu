@@ -20,7 +20,8 @@ the git directory.
 1. Run `revu ask`. It opens the changes for the user, waits, and prints their
    comments when they finish. Comments they already sent are printed at once.
    - To choose the changes, pass what `git diff` takes (`revu ask main...HEAD`), or
-     `--pr 12` for a pull request.
+     `--pr 12` for a pull request on GitHub or a merge
+     request on GitLab. revu finds out which from the git remote.
    - People read slowly. Use the longest timeout your shell tool allows, or run it
      in the background. If it is cut off, run it again; no comment is lost.
    - If it cannot open a window, it prints what to tell the user and what to run.

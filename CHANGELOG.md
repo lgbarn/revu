@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `revu pr [N]` reviews a pull request, by default the current branch's. `S`
   submits the comments to GitHub, with an approval or a request for changes if
   wanted, through `gh`.
+- GitLab merge requests, with the same commands and keys, through `glab`. The git
+  remote tells which host it is, also at a company's own address. `revu mr` and
+  `--mr` are the same as `revu pr` and `--pr`, on both hosts.
 - Blame for commits and revision ranges.
 
 ### Changed

@@ -1070,3 +1070,95 @@ fn the_agent_reviews_first_and_the_user_decides() {
     assert!(output.contains(thread), "{output}");
     assert!(!output.contains("Lost line."), "{output}");
 }
+
+/// A company's own GitLab: its address says nothing about what runs there.
+fn with_company_gitlab() -> Sandbox {
+    let sandbox = Sandbox::with_changes();
+    let url = "git@git.example.com:team/app.git";
+    sandbox.git(&["remote", "add", "origin", url]);
+    let glab = r#"echo "$@" >> ../glab-args
+case "$*" in
+"api projects/:fullpath") echo "{}";;
+"mr view "*) echo "{\"iid\": 7, \"project_id\": 3, \"diff_refs\": {\"base_sha\": \"b\", \"start_sha\": \"s\", \"head_sha\": \"$(cat ../head)\"}}";;
+"mr diff "*) git diff;;
+*GET*/draft_notes) echo "[]";;
+*POST*/draft_notes*--input*) cat >> ../sent; echo >> ../sent
+  case "$*" in *bulk_publish*) ;; *) echo '{"id": 5, "author_id": 9, "position": {"new_path": "x"}}';; esac;;
+*GET*/reviewers) echo '[{"user": {"id": 9}, "state": "requested_changes"}]';;
+*/approve*) cat >> ../sent; [ ! -e ../no-approval ] || { echo "401 Unauthorized" >&2; exit 1; };;
+*) echo "unexpected: $*" >&2; exit 1;;
+esac"#;
+    sandbox.script("glab", glab);
+    sandbox.script("gh", "echo no >&2; exit 1");
+    fs::write(sandbox.root.path().join("head"), "abc123").expect("write head");
+    sandbox
+}
+
+#[test]
+fn the_same_commands_review_on_a_companys_gitlab() {
+    let sandbox = with_company_gitlab();
+    // Either word works on either host.
+    for command in ["pr", "mr"] {
+        let revu = sandbox.revu(&[command, "--mode", "stack"]);
+        revu.wait_for("file 1/2");
+        revu.quit();
+    }
+    let mut revu = sandbox.revu(&["pr", "--mode", "stack"]);
+    revu.wait_for("file 1/2");
+    revu.press("aj\rwhy?\r");
+    revu.wait_for("┃ why?");
+    revu.press("S");
+    revu.wait_for("To GitLab, and request changes");
+
+    fs::write(sandbox.root.path().join("head"), "def456").expect("write head");
+    revu.press("\r");
+    revu.wait_for("the merge request has new commits");
+    assert!(!sandbox.root.path().join("sent").exists());
+    revu.press("r");
+    revu.wait_for("file 1/2");
+    revu.press("Sjj\r");
+    revu.wait_for("requested changes on MR 7 with 1 comment");
+    let sent = sandbox.read("sent");
+    for part in [
+        r#""note":"why?""#,
+        r#""new_line":5"#,
+        r#""head_sha":"def456""#,
+        r#""reviewer_state":"requested_changes""#,
+    ] {
+        assert!(sent.contains(part), "no {part} in {sent}");
+    }
+    let calls = sandbox.read("glab-args");
+    let publish = "projects/3/merge_requests/7/draft_notes/bulk_publish";
+    assert!(calls.contains(publish), "{calls}");
+
+    // Comments that arrived are not kept, even if the approval was refused.
+    fs::write(sandbox.root.path().join("no-approval"), "").expect("write marker");
+    revu.press("aj\rfine\r");
+    revu.wait_for("┃ fine");
+    revu.press("Sj\r");
+    revu.wait_for("submitted 1 comment to MR 7, but not approved");
+    revu.wait_gone("┃ fine");
+    revu.quit();
+}
+
+#[test]
+fn an_unknown_host_says_how_to_sign_in() {
+    let sandbox = with_company_gitlab();
+    sandbox.script("glab", "echo no such host >&2; exit 1");
+    let output = sandbox.piped(REVU, &["pr"], "");
+    let error = String::from_utf8_lossy(&output.stderr).into_owned();
+    let login = "glab auth login --hostname git.example.com";
+    assert!(
+        error.contains("cannot tell what runs at git.example.com"),
+        "{error}"
+    );
+    assert!(error.contains(login), "{error}");
+
+    // The repository's own files give it away.
+    sandbox.write(".gitlab-ci.yml", "");
+    let output = sandbox.piped(REVU, &["pr"], "");
+    let error = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(error.contains("no such host"), "{error}");
+    assert!(error.contains(&format!("run `{login}`")), "{error}");
+    assert!(!error.contains("GitHub"), "{error}");
+}

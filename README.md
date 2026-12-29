@@ -50,8 +50,8 @@ trust:
 - **Comments** on a line, a range, or the whole change, kept between sessions
   (see [Comments](#comments)).
 - **Reviewed marks**: `R` folds a file away until it changes again.
-- **Pull requests**: `revu pr` reviews one, and `S` submits your comments, an
-  approval, or a request for changes, through your `gh`.
+- **Pull and merge requests**, on GitHub and GitLab with the same commands: `revu pr`
+  reviews one, and `S` submits your comments, an approval, or a request for changes.
 - **Search, blame, and reload**: in-diff search (`/`), an optional `git blame`
   gutter (`B`, unified layout), and reload-from-source (`r`).
 - **12 built-in themes** + custom TOML themes + automatic light/dark detection,
@@ -98,8 +98,8 @@ revu diff main...HEAD         # what this branch changed, as in a pull request
 revu diff v1.0 v1.1           # between two revisions
 revu diff -- src/             # scope to a path
 revu diff old.txt new.txt     # compare two arbitrary files
-revu pr                       # this branch's GitHub PR (via your gh CLI)
-revu pr 123                   # GitHub PR #123
+revu pr                       # this branch's pull or merge request
+revu pr 123                   # number 123 (`revu mr` does the same)
 revu show                     # review HEAD
 revu show <commit>            # review a specific commit
 revu stash show               # review the latest stash
@@ -192,12 +192,23 @@ Why was this check dropped?
   one session.
 - A comment on a line that is folded away is hidden with it, but still exported.
 
-### Pull requests
+### Pull and merge requests
 
-`revu pr` opens the current branch's PR. Press `S` to choose where your comments
-go: to your agent, or to GitHub as plain comments, with an approval, or with a
-request for changes. Nothing is posted until you choose. If the PR got new commits
-since you opened it, revu refuses; press `r` to load them.
+`revu pr` opens the current branch's pull request, or merge request on GitLab.
+`revu mr` is the same command, so either word works on either host. Press `S` to
+choose where your comments go: to your agent, or to the host as plain comments, with
+an approval, or with a request for changes. Nothing is posted until you choose. If
+new commits arrived since you opened it, revu refuses; press `r` to load them.
+
+revu looks at the git remote to know the host, also when your company runs its own.
+It works through that host's command line tool, where you sign in once:
+
+| Host | Tool | Sign in |
+| --- | --- | --- |
+| GitHub | [`gh`](https://cli.github.com) | `gh auth login` |
+| GitLab 16.4 or newer | [`glab`](https://docs.gitlab.com/cli/) | `glab auth login --hostname <your GitLab>` |
+
+If the tool is missing or not signed in, revu prints the command to run.
 
 ### Options
 
@@ -217,7 +228,7 @@ Global (work anywhere):
 | --- | --- |
 | `--staged` (alias `--cached`) | Review only staged changes |
 | `--exclude-untracked` | Omit untracked files from the working-tree review |
-| `--pr <N>` | The same as `revu pr <N>` (no in-process network; needs the `gh` CLI) |
+| `--pr <N>` (alias `--mr`) | The same as `revu pr <N>` (no in-process network; needs `gh` or `glab`) |
 
 Display flags — override the config file, and are accepted by `diff`, `pr`, `show`,
 `stash show`, `difftool`, `pager`, and `patch`:
@@ -253,7 +264,7 @@ the CLI flag wins when both are set.
 | `v` | comment on a range of lines | `A` | comment on the whole change |
 | `.` / `,` | next / previous comment | `F` | hide / show the agent's findings |
 | `f` | have the finding at the cursor fixed | | |
-| `S` | send comments (agent or GitHub) | `R` | mark the file reviewed / not |
+| `S` | send comments (agent, GitHub, GitLab) | `R` | mark the file reviewed / not |
 | `o` / `Enter` | toggle first fold on screen | `O` / `C` | expand / collapse all folds |
 | mouse wheel | scroll | drag | select lines; release copies (OSC52) |
 | click a file | jump to it | click a fold | toggle it |

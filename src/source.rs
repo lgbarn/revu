@@ -2,7 +2,7 @@
 //! a stash, two files, or a pull request. Loads it and says how to load it again.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::{bail, Result};
 use clap::Parser;
@@ -10,7 +10,7 @@ use clap::Parser;
 use crate::app::{review_text, ReloadFn, ReviewContext};
 use crate::cli::{Cli, Command, DiffArgs};
 use crate::config::ConfigOverrides;
-use crate::github;
+use crate::forge::PullRequest;
 use crate::live::DiffSource;
 use crate::vcs::git::GitAdapter;
 use crate::vcs::{DiffOptions, VcsAdapter};
@@ -183,16 +183,12 @@ pub fn load_diff(what: DiffArgs) -> Result<Loaded> {
     Loaded::new(fetch, source, context)
 }
 
-/// Review a GitHub PR by delegating the fetch to the user's `gh`: revu itself
-/// makes no network call.
+/// Review a pull or merge request by delegating the fetch to the user's `gh` or
+/// `glab`: revu itself makes no network call.
 fn load_pr(number: u64) -> Result<Loaded> {
-    let head = Arc::new(Mutex::new(None));
-    let fetched_head = Arc::clone(&head);
-    let fetch: ReloadFn = Arc::new(move || {
-        let (text, commit) = github::fetch(number)?;
-        *fetched_head.lock().expect("no panic while held") = commit;
-        Ok(text)
-    });
+    let pr = PullRequest::new(number)?;
+    let fetched = pr.clone();
+    let fetch: ReloadFn = Arc::new(move || fetched.fetch());
     let context = ReviewContext {
         repo_root: GitAdapter::new().repo_root().ok(),
         saved: Some(ReviewTarget {
@@ -200,7 +196,7 @@ fn load_pr(number: u64) -> Result<Loaded> {
             args: vec!["diff".into(), "--pr".into(), number.to_string()],
             partial: false,
         }),
-        pr: Some(github::PullRequest { number, head }),
+        pr: Some(pr),
         ..ReviewContext::default()
     };
     // Re-fetchable for `r`, but never auto-polled (it hits the network).

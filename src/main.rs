@@ -12,7 +12,9 @@ mod comments;
 mod config;
 mod diff;
 mod fold;
+mod forge;
 mod github;
+mod gitlab;
 mod highlight;
 mod live;
 mod open_window;
@@ -51,7 +53,7 @@ fn run() -> anyhow::Result<()> {
             source::load_diff(what)?.review(&display.into_overrides())
         }
         Command::Pr { number, display } => {
-            let pr = Some(number.map_or_else(github::current_number, Ok)?);
+            let pr = Some(number.map_or_else(forge::current_number, Ok)?);
             let what = DiffArgs {
                 pr,
                 ..DiffArgs::default()

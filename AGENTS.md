@@ -35,7 +35,8 @@ revu is a single Rust binary: a terminal diff/review tool. Data flows
 | `store.rs` | Saved reviews in `<git dir>/revu/`, and the lock files by which the reviewer's revu and an agent's `revu ask` notice each other. No server. |
 | `agent.rs` | The commands a coding agent runs. `skill.md` is the skill `revu setup` installs; keep it in step with them. |
 | `open_window.rs` | Opens revu in a new pane or window for `revu ask`. |
-| `github.rs` | `gh` calls: fetching a PR and submitting a review. |
+| `forge.rs` | Pull and merge requests: finds the host from the git remote, runs `gh` or `glab`, refuses to submit when the request changed. |
+| `github.rs` / `gitlab.rs` | What differs per host: fetching the diff and submitting a review. |
 | `search.rs` | In-diff text search over the rendered lines. |
 | `blame.rs` | `git blame --porcelain` parsing for the blame gutter. |
 | `live.rs` | Which diff sources can be reloaded, and which refresh live by default. |
