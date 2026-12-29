@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- A diff can no longer make revu show other code than it contains. Control
+  characters such as a backspace reached the terminal, which obeyed them, so one
+  piece of code could cover another. They are now shown as `<U+0008>`, as are lone
+  carriage returns, Unicode line separators, and more kinds of invisible characters,
+  also in file names, hunk headers, and what an agent reads.
+- A file marked as reviewed with `R` loses the mark when a binary file's contents,
+  a file mode, or a rename changes. Files marked before this version have to be
+  marked again.
+
 ## [0.5.1] - 2026-12-29
 
 ### Security

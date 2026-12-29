@@ -1025,6 +1025,21 @@ fn a_range_of_lines_takes_one_comment() {
     assert!(screen.contains(expected), "{screen}");
 }
 
+/// A terminal obeys a backspace, so a line could show other code than it holds.
+#[test]
+fn a_diff_cannot_disguise_its_code() {
+    let sandbox = Sandbox::with_changes();
+    let covered = format!("steal(key);{}check(key);", "\x08".repeat(11));
+    let text = format!("{covered}\nx();\rCOVER\u{9b}2J\n");
+    sandbox.write("a\x08me.txt", &text);
+    sandbox.git(&["add", "."]);
+    let revu = sandbox.revu(&["diff", "HEAD", "--mode", "stack", "--", "a\x08me.txt"]);
+    let screen = revu.wait_for("steal(key);<U+0008>");
+    assert!(screen.contains("x();<U+000D>COVER<U+009B>2J"), "{screen}");
+    assert!(screen.contains("a<U+0008>me.txt"), "{screen}");
+    revu.quit();
+}
+
 #[test]
 fn reviewed_files_fold_until_they_change() {
     let sandbox = Sandbox::with_changes();

@@ -69,6 +69,9 @@ pub struct FileMeta {
     pub old_path: Option<String>,
     pub old_mode: Option<String>,
     pub new_mode: Option<String>,
+    /// Git's ids of the old and new contents, which are all that tells one version
+    /// of a binary file from another.
+    pub index: Option<String>,
 }
 
 /// All changes to one file.
@@ -331,13 +334,14 @@ fn build_model<I: Iterator<Item = (String, bool)>>(lines: I) -> DiffModel {
 }
 
 /// Record a git extended header line (`new file mode`, `rename from`, ...).
-/// Lines with no file-level meaning for a reader (`index`, `similarity`) are
-/// ignored.
+/// Lines with no file-level meaning (`similarity`) are ignored.
 fn parse_extended_header(line: &str, meta: &mut FileMeta) {
     if line.starts_with("new file mode ") {
         meta.status = FileStatus::Added;
     } else if line.starts_with("deleted file mode ") {
         meta.status = FileStatus::Deleted;
+    } else if let Some(ids) = line.strip_prefix("index ") {
+        meta.index = Some(ids.to_string());
     } else if let Some(mode) = line.strip_prefix("old mode ") {
         meta.old_mode = Some(mode.to_string());
     } else if let Some(mode) = line.strip_prefix("new mode ") {
@@ -394,51 +398,36 @@ fn parse_range_count(range: &str, prefix: char) -> Option<usize> {
     }
 }
 
-/// Strip ANSI SGR (`ESC [ ... m`) escape sequences from `line`, returning the
+/// Strip ANSI SGR (`ESC [ ... m`) color sequences from `line`, returning the
 /// clean text and the numeric SGR parameters encountered (e.g. `[1, 36]` for
-/// bold cyan). Non-SGR CSI sequences and lone escapes are dropped without
-/// contributing codes. A small hand-rolled scanner — no regex crate needed.
+/// bold cyan). `ESC [ ... K`, which some tools print after a color, goes too.
 ///
-/// ponytail: only CSI (`ESC [`) sequences are handled; other escape forms
-/// (OSC, etc.) do not appear in `git diff` color output, so they are out of
-/// scope. Final bytes other than `m` are treated as non-SGR and ignored.
+/// Any other escape sequence stays: it is not coloring but part of the text, and
+/// dropping it could hide something. [`reveal_invisible`] makes it harmless.
 pub(crate) fn strip_sgr(line: &str) -> (String, Vec<u16>) {
     let mut clean = String::with_capacity(line.len());
     let mut codes: Vec<u16> = Vec::new();
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\x1b' {
-            clean.push(c);
-            continue;
-        }
-        // ESC: only a following `[` (CSI) is a recognized sequence.
-        if chars.peek() != Some(&'[') {
-            continue;
-        }
-        chars.next(); // consume '['
-        let mut params = String::new();
-        let mut final_byte = None;
-        // CSI parameter/intermediate bytes run until a final byte (`@`..=`~`).
-        while let Some(&nc) = chars.peek() {
-            chars.next();
-            if ('@'..='~').contains(&nc) {
-                final_byte = Some(nc);
-                break;
-            }
-            params.push(nc);
-        }
-        if final_byte == Some('m') {
-            for p in params.split(';') {
-                if let Ok(n) = p.parse::<u16>() {
-                    codes.push(n);
+    let mut rest = line;
+    while let Some(at) = rest.find("\x1b[") {
+        let (before, sequence) = rest.split_at(at);
+        clean.push_str(before);
+        let body = &sequence[2..];
+        let end = body.find(|c: char| !(c.is_ascii_digit() || matches!(c, ';' | ':')));
+        let last = end.map(|end| (end, body.as_bytes()[end]));
+        match last {
+            Some((end, last @ (b'm' | b'K'))) => {
+                if last == b'm' {
+                    codes.extend(body[..end].split(';').filter_map(|p| p.parse::<u16>().ok()));
                 }
+                rest = &body[end + 1..];
             }
-        } else if final_byte.is_none() {
-            // Malformed/unterminated CSI: discard ESC + `[` but preserve the
-            // printable tail rather than silently swallowing user content.
-            clean.push_str(&params);
+            _ => {
+                clean.push_str("\x1b[");
+                rest = body;
+            }
         }
     }
+    clean.push_str(rest);
     (clean, codes)
 }
 
@@ -465,38 +454,77 @@ fn codes_indicate_move(codes: &[u16]) -> bool {
     false
 }
 
-/// Whether `c` is invisible and can make text read differently from what it is:
-/// direction controls ("Trojan Source"), zero-width characters, and tags, which
-/// people cannot see but a coding agent reads. Joiners are left alone because
-/// emoji and several scripts need them.
-fn is_deceptive(c: char) -> bool {
-    matches!(c,
-        '\u{61c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
-        | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
+/// Whether `c`, which follows `before`, can make text look different from what it
+/// is. Reviewers approve what they see, so nothing may move the cursor, hide, or
+/// end a line unseen:
+///
+/// - Control characters: a terminal obeys them, so a backspace lets one piece of
+///   code cover another. JavaScript and others end a line at a lone `\r`.
+/// - Line and paragraph separators, which end a line in some languages.
+/// - Direction controls ("Trojan Source") and characters with no width or ink,
+///   which people cannot see but a compiler or a coding agent reads.
+///
+/// Joiners and variation selectors are fine where emoji and scripts use them.
+fn is_deceptive(before: Option<char>, c: char) -> bool {
+    let selector = |c| matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}');
+    let joiner = |c| matches!(c, '\u{200c}' | '\u{200d}');
+    match c {
+        '\t' => false,
+        _ if c.is_control() => true,
+        '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' => true,
+        '\u{180b}'..='\u{180f}' | '\u{200b}' | '\u{200e}' | '\u{200f}' => true,
+        '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' => true,
+        '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' => true,
+        '\u{e0000}'..='\u{e007f}' => true,
+        // `1️⃣` and the like have one after an ASCII character.
+        '\u{fe0e}' | '\u{fe0f}'
+            if before.is_some_and(|b| b.is_ascii_digit() || matches!(b, '#' | '*')) =>
+        {
+            false
+        }
+        _ if selector(c) => before.is_none_or(|b| b.is_ascii() || selector(b)),
+        _ if joiner(c) => before.is_none_or(|b| b.is_ascii() || joiner(b)),
+        _ => false,
+    }
 }
 
-/// Spell out deceptive characters as `<U+202E>`, so that neither a reviewer nor
-/// an agent misses them. Run it before anything computes positions in a line.
+/// `text` with every deceptive character spelled out, as in `<U+202E>`.
+pub fn revealed(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    let mut before = None;
+    for c in text.chars() {
+        if is_deceptive(before, c) {
+            shown.push_str(&format!("<U+{:04X}>", c as u32));
+        } else {
+            shown.push(c);
+        }
+        before = Some(c);
+    }
+    shown
+}
+
+/// Spell out deceptive characters, so that neither a reviewer nor an agent misses
+/// them. Paths stay as they are, because files are found by them; whoever shows
+/// one calls [`revealed`]. Run this before anything computes positions in a line.
 pub fn reveal_invisible(model: &mut DiffModel) {
     let reveal = |text: &mut String| {
-        if !text.contains(is_deceptive) {
-            return;
+        // The line ending of a file with Windows line endings.
+        if text.ends_with('\r') {
+            text.pop();
         }
-        let mut shown = String::with_capacity(text.len() + 8);
-        for c in text.chars() {
-            if is_deceptive(c) {
-                shown.push_str(&format!("<U+{:04X}>", c as u32));
-            } else {
-                shown.push(c);
-            }
+        if !text.bytes().all(|b| matches!(b, b'\t' | b' '..=b'~')) {
+            *text = revealed(text);
         }
-        *text = shown;
     };
     model.preamble.iter_mut().for_each(reveal);
     for file in &mut model.files {
         file.preamble.iter_mut().for_each(reveal);
-        let lines = file.hunks.iter_mut().flat_map(|hunk| &mut hunk.lines);
-        lines.for_each(|line| reveal(&mut line.content));
+        for hunk in &mut file.hunks {
+            reveal(&mut hunk.header);
+            hunk.lines
+                .iter_mut()
+                .for_each(|line| reveal(&mut line.content));
+        }
     }
 }
 
@@ -619,6 +647,40 @@ fn unquote_c_path_bytes(body: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whatever_hides_or_moves_text_is_revealed() {
+        for (text, shown) in [
+            ("bad()\x08\x08ok", "bad()<U+0008><U+0008>ok"),
+            ("// a\rb()", "// a<U+000D>b()"),
+            ("// a\u{2028}b()", "// a<U+2028>b()"),
+            ("\0\u{9b}2J\x7f", "<U+0000><U+009B>2J<U+007F>"),
+            ("a\u{3164}=1", "a<U+3164>=1"),
+            ("us\u{200d}er", "us<U+200D>er"),
+            ("``\u{fe00}\u{e0101}", "``<U+FE00><U+E0101>"),
+        ] {
+            assert_eq!(revealed(text), shown);
+        }
+        for ordinary in [
+            "\tlet x = 1;",
+            "h\u{e9}llo \u{4f60}\u{597d} \u{645}\u{631}\u{62d}\u{628}\u{627}",
+            "1\u{fe0f}\u{20e3} \u{2764}\u{fe0f}\u{200d}\u{1f525}",
+            "\u{915}\u{94d}\u{200d}\u{937}",
+        ] {
+            assert_eq!(revealed(ordinary), ordinary);
+        }
+    }
+
+    #[test]
+    fn a_windows_line_ending_is_not_shown() {
+        let mut model = parse_unified_diff_colored(
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +1 @@ f\x08\n\x1b[32m+a\r\x1b[m\n",
+        );
+        reveal_invisible(&mut model);
+        let hunk = &model.files[0].hunks[0];
+        assert_eq!(hunk.lines[0].content, "a");
+        assert_eq!(hunk.header, "@@ -0,0 +1 @@ f<U+0008>");
+    }
 
     #[test]
     fn deceptive_characters_are_spelled_out_and_emoji_survive() {
@@ -846,12 +908,12 @@ diff --git a/x b/x
         assert_eq!(clean, "+normal");
         assert!(codes.is_empty());
 
-        let (clean, codes) = strip_sgr("before\x1b[1~after");
-        assert_eq!(clean, "beforeafter");
-        assert!(codes.is_empty());
-
-        let (clean, _) = strip_sgr("before\x1b[31");
-        assert_eq!(clean, "before31");
+        let (clean, _) = strip_sgr("\x1b[31m\x1b[Kold\x1b[m\x1b[K");
+        assert_eq!(clean, "old");
+        // Not a color, so it stays, for `reveal_invisible` to show.
+        for text in ["before\x1b[1~after", "before\x1b[31", "a\x1b]0;t\x07"] {
+            assert_eq!(strip_sgr(text), (text.to_string(), Vec::new()));
+        }
     }
 
     #[test]
