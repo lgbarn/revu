@@ -12,7 +12,7 @@ use crate::tui::text::{Line, Span};
 
 use crate::comments::{Comment, Comments, LinePos};
 use crate::diff::{
-    contents_note, shown_path, DiffLine, DiffModel, FileDiff, FileKind, FileStatus, LineKind,
+    contents_note, file_note, shown_path, DiffLine, DiffModel, FileDiff, FileStatus, LineKind,
 };
 use crate::expand::{self, Gap};
 use crate::fold::{compute_hunk_folds, file_fold_id, gap_id, is_expanded, is_generated, FoldId};
@@ -1520,34 +1520,6 @@ fn push_file_header(out: &mut Vec<Line<'static>>, file: &FileDiff, theme: &Theme
         let style = Style::default().fg(color);
         out.push(Line::styled(format!("  {note}"), style));
     }
-}
-
-/// What happened to the file as a whole, e.g. `(renamed, mode 100644 → 100755)`.
-/// `None` for an ordinary edit.
-fn file_note(file: &FileDiff) -> Option<String> {
-    let mut notes: Vec<String> = Vec::new();
-    match file.meta.status {
-        // The path that a link leads to would pass for the text of a file.
-        FileStatus::Modified if file.meta.kind == FileKind::SymbolicLink => {
-            notes.push("symbolic link".to_string());
-        }
-        FileStatus::Modified => {}
-        FileStatus::Added => notes.push(
-            match file.meta.kind {
-                FileKind::File => "new file",
-                FileKind::SymbolicLink => "new symbolic link",
-                FileKind::Repository => "new repository",
-            }
-            .to_string(),
-        ),
-        FileStatus::Deleted => notes.push("deleted".to_string()),
-        FileStatus::Renamed => notes.push("renamed".to_string()),
-        FileStatus::Copied => notes.push("copied".to_string()),
-    }
-    if let (Some(old), Some(new)) = (&file.meta.old_mode, &file.meta.new_mode) {
-        notes.push(format!("mode {old} → {new}"));
-    }
-    (!notes.is_empty()).then(|| format!("({})", notes.join(", ")))
 }
 
 #[cfg(test)]

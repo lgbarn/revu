@@ -455,9 +455,9 @@ pub fn parse_unified_diff_colored(text: &str) -> DiffModel {
     }))
 }
 
-/// A diff without the colors that git puts around each line, given
-/// `--ws-error-highlight=none`. Only [`MARK`] is left of them. Color codes inside a
-/// line stay, because they are part of the file.
+/// A diff without the colors that git puts around each line, given what `patch_args`
+/// in `vcs/git.rs` asks for. Only [`MARK`] is left of them. Color codes inside a line
+/// stay, because they are part of the file.
 pub fn without_git_colors(diff: &str) -> String {
     let mut plain = String::with_capacity(diff.len());
     for line in diff.split_inclusive('\n') {
@@ -472,7 +472,10 @@ pub fn without_git_colors(diff: &str) -> String {
         if codes_indicate_move(&codes) && rest.starts_with(['+', '-']) {
             plain.push(MARK);
         }
-        if rest.starts_with([' ', '+', '-', '\\']) {
+        // Nothing colors the `---` and `+++` of a header, so without a color in front,
+        // these are not lines of a file but its name, where a tab can follow the last code.
+        let is_changed = rest.starts_with(['+', '-']) && !codes.is_empty();
+        if is_changed || rest.starts_with([' ', '\\']) {
             plain.push_str(rest.strip_suffix("\x1b[m").unwrap_or(rest));
         } else {
             plain.push_str(&strip_sgr(rest).0);
@@ -748,6 +751,34 @@ fn parse_hunk_counts(header: &str) -> Option<Vec<usize>> {
         .map(count)
         .collect::<Option<_>>()?;
     (counts.len() == versions).then_some(counts)
+}
+
+/// What happened to the file as a whole, e.g. `(renamed, mode 100644 → 100755)`.
+/// `None` for an ordinary edit.
+pub fn file_note(file: &FileDiff) -> Option<String> {
+    let mut notes: Vec<String> = Vec::new();
+    match file.meta.status {
+        // The path that a link leads to would pass for the text of a file.
+        FileStatus::Modified if file.meta.kind == FileKind::SymbolicLink => {
+            notes.push("symbolic link".to_string());
+        }
+        FileStatus::Modified => {}
+        FileStatus::Added => notes.push(
+            match file.meta.kind {
+                FileKind::File => "new file",
+                FileKind::SymbolicLink => "new symbolic link",
+                FileKind::Repository => "new repository",
+            }
+            .to_string(),
+        ),
+        FileStatus::Deleted => notes.push("deleted".to_string()),
+        FileStatus::Renamed => notes.push("renamed".to_string()),
+        FileStatus::Copied => notes.push("copied".to_string()),
+    }
+    if let (Some(old), Some(new)) = (&file.meta.old_mode, &file.meta.new_mode) {
+        notes.push(format!("mode {old} → {new}"));
+    }
+    (!notes.is_empty()).then(|| format!("({})", notes.join(", ")))
 }
 
 /// What to tell the reviewer when the diff does not have a file's contents. The
@@ -1181,6 +1212,11 @@ Binary files a/img.png and b/img.png differ
             ),
             ("\u{1b}[1;35m-a\u{1b}[m", "\u{1}-a"),
             ("\u{1b}[36m+\u{1b}[m\n", "\u{1}+\n"),
+            ("+++ b/x y\u{1b}[m\t\n", "+++ b/x y\t\n"),
+            (
+                "\u{1b}[31m--- a/x\u{1b}[m\t\u{1b}[m\n",
+                "--- a/x\u{1b}[m\t\n",
+            ),
         ] {
             assert_eq!(without_git_colors(colored), plain);
         }

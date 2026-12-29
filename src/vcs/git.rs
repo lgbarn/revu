@@ -30,9 +30,10 @@ pub struct GitAdapter {
 /// change it: an external diff tool replaces the patch entirely, and
 /// `diff.noprefix` / `diff.mnemonicPrefix` / `diff.relative` alter the paths.
 ///
-/// - `color.ui=always` and `--color-moved=zebra` mark moved blocks with fixed
-///   colors, which [`without_git_colors`] reads and strips. It needs lines without
-///   other colors in them, hence `--ws-error-highlight=none`.
+/// - `color.diff=always` and `--color-moved=zebra` mark moved blocks with fixed
+///   colors, which [`without_git_colors`] reads and strips. It needs a color on each
+///   changed line, none on a header, and no other colors inside of a line, hence
+///   `color.diff.meta` and `--ws-error-highlight=none`.
 /// - `--no-textconv` shows the file itself. With a converter, the repository picks
 ///   (in `.gitattributes`) which of the user's own ones prints something else.
 /// - `--unified=100000` loads the whole file as context. The renderer folds
@@ -40,7 +41,7 @@ pub struct GitAdapter {
 fn patch_args(command: &[&str]) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
     for setting in [
-        "color.ui=always",
+        "color.diff=always",
         "core.quotepath=true",
         "color.diff.meta=normal",
         "color.diff.old=red",
@@ -1248,6 +1249,7 @@ mod tests {
         let new = "\u{1b}[36mone\u{1b}[m  \ntwo\u{1b}[m\u{1b}[32m\t \n\u{1b}[m";
         fs::write(root.join("a.js"), new).unwrap();
         git(root, &["config", "color.diff.meta", "yellow"]);
+        git(root, &["config", "color.diff", "never"]);
         let adapter = GitAdapter::in_dir(root);
         let check = |diff: String| {
             let model = crate::diff::parse_unified_diff_colored(&diff);
@@ -1265,6 +1267,68 @@ mod tests {
         git(root, &["add", "a.js"]);
         git(root, &["commit", "-q", "-m", "add"]);
         check(adapter.revision_show("HEAD").unwrap());
+    }
+
+    #[test]
+    fn a_name_is_read_right_whatever_is_in_it() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        git(root, &["config", "user.email", "test@example.com"]);
+        git(root, &["config", "user.name", "Test"]);
+        let names = [
+            "a b.txt",
+            " a",
+            "a ",
+            "b/c d/e f",
+            "é ü",
+            #[cfg(unix)]
+            "tab\t in",
+            #[cfg(unix)]
+            "a \"b\"",
+            #[cfg(unix)]
+            "\u{1b}[36m c\u{1b}[m",
+        ];
+        fs::create_dir_all(root.join("b/c d")).unwrap();
+        for name in names {
+            fs::write(root.join(name), format!("1\n2\n3\n4\n{name}\n")).unwrap();
+        }
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "-m", "init"]);
+        for name in names {
+            fs::write(root.join(name), format!("1\n2\n3\n4\n5\n{name}\n")).unwrap();
+        }
+        let adapter = GitAdapter::in_dir(root);
+        let check = |diff: String, old: Option<&str>, start: &str| {
+            let model = crate::diff::parse_unified_diff_colored(&diff);
+            assert_eq!(model.files.len(), names.len());
+            for name in names {
+                let path = format!("{start}{name}");
+                let file = model.files.iter().find(|file| file.path == path);
+                let file = file.unwrap_or_else(|| panic!("no {path:?} in {diff}"));
+                assert_eq!(file.path_bytes, path.as_bytes());
+                assert_eq!(file.meta.old_path, old.map(|old| format!("{old}{name}")));
+                assert_eq!(file.hunks.len(), 1);
+            }
+        };
+        check(adapter.diff(&DiffOptions::default()).unwrap(), None, "");
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "-m", "change"]);
+        check(adapter.revision_show("HEAD").unwrap(), None, "");
+        fs::create_dir(root.join("new dir")).unwrap();
+        for name in names.iter().map(|name| name.split('/').next().unwrap()) {
+            git(root, &["mv", name, "new dir/"]);
+        }
+        for name in names {
+            let path = root.join("new dir").join(name);
+            fs::write(path, format!("1\n2\n3\n4\n6\n{name}\n")).unwrap();
+        }
+        git(root, &["config", "diff.renames", "true"]);
+        let all = DiffOptions {
+            revs: vec!["HEAD".to_string()],
+            ..DiffOptions::default()
+        };
+        check(adapter.diff(&all).unwrap(), Some(""), "new dir/");
     }
 
     #[test]

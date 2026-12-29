@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file names. When you compare two folders, a file has its own name, also if it is the
   only one that differs.
 - The diff of a merge says when the mode of a file changed.
+- Moved code is marked also when `color.diff` is off in your git config.
 - `revu difftool --help` says what its last argument is for.
 
 ### Security
@@ -60,6 +61,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ignore them. Your own `diff.ignoreSubmodules` still counts.
 - A new folder that is a git repository of its own shows, and so do a new link to a
   folder and the contents of a new file named `-`. Git leaves all three out of a diff.
+- `revu changes` tells an agent when a file has a new mode, is a link, or was renamed.
+  The agent used to get only the name of such a file.
 - Without hunk headers, `⋮` marks where a patch leaves lines out. Two distant changes
   could look like one, and a repository's `.revu/config.toml` can hide the headers.
 - `live_interval_ms` is at most a minute. A repository could make it so long that the
