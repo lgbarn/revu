@@ -14,7 +14,7 @@ use anyhow::{bail, Context, Result};
 use crate::app::{apply_context, build_model};
 use crate::cli::DiffArgs;
 use crate::comments::{count_label, printable, Comment, Comments, LinePos, Reply, Stage};
-use crate::diff::{binary_note, DiffLine, DiffModel, Hunk, LineKind};
+use crate::diff::{contents_note, file_note, DiffLine, DiffModel, Hunk, LineKind};
 use crate::fold::{is_generated, FOLD_MARGIN};
 use crate::open_window;
 use crate::render::{parse_hunk_new_start, parse_hunk_old_start};
@@ -268,7 +268,10 @@ fn numbered_diff(model: &DiffModel) -> String {
     let mut text = String::new();
     for file in &model.files {
         text.push_str(&format!("\n== {}\n", printable(&file.path)));
-        if let Some(note) = binary_note(file) {
+        let old = file.meta.old_path.as_deref();
+        let old = old.map(|old| format!("(the old name is {})", printable(old)));
+        let contents = contents_note(file).map(str::to_string);
+        for note in [file_note(file), old, contents].into_iter().flatten() {
             text.push_str(&format!("{note}\n"));
         }
         if is_generated(&file.path) {
@@ -488,6 +491,18 @@ diff --git a/a.rs b/a.rs
         let expected = "\n== a.rs\n    10  fn one() {\n   -11 -    old();\n    \
                         11 +    new();\n    12 +    extra();\n    13  }\n";
         assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn an_agent_learns_what_happened_to_a_file_as_a_whole() {
+        let diff = "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n\
+                    diff --git a/a.rs b/b.rs\nrename from a.rs\nrename to b.rs\n\
+                    diff --git a/c b/c\nnew file mode 120000\n\
+                    --- /dev/null\n+++ b/c\n@@ -0,0 +1 @@\n+../x\n";
+        let expected = "\n== run.sh\n(mode 100644 → 100755)\n\
+                        \n== b.rs\n(renamed)\n(the old name is a.rs)\n\
+                        \n== c\n(new symbolic link)\n     1 +../x\n";
+        assert_eq!(numbered_diff(&parse_unified_diff(diff)), expected);
     }
 
     #[test]

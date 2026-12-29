@@ -13,7 +13,7 @@ pub mod widgets {
     pub use ratatui_widgets::block::Block;
     pub use ratatui_widgets::borders::Borders;
     pub use ratatui_widgets::clear::Clear;
-    pub use ratatui_widgets::paragraph::{Paragraph, Wrap};
+    pub use ratatui_widgets::paragraph::Paragraph;
 }
 
 use crossterm::execute;

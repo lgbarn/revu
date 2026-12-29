@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-29
+
 ### Changed
 
 - `line_numbers`, `wrap_lines`, and `hunk_headers` in `config.toml` apply to every
@@ -18,9 +20,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Tabs show. revu used to drop them, so Go code and Makefiles had no indentation, and a
+  line that moved out of an `if` looked the same as before.
 - Folds that you opened stay open on a live refresh. An edit that added or removed a
   fold above one used to close it, and could open another one instead.
+- In the split and vertical layouts, `w`, `Left` / `Right`, search, and copying reach
+  the end of long lines. These layouts used to drop what did not fit.
+- A search scrolls sideways when its match is out of view.
+- A file with a space in its name shows all of it when the file is empty, binary, or
+  only changed its mode. It used to show the last word.
+- Symbolic links are labeled as such, and so are new repositories in the repository.
+- Text between the files of a diff shows, such as the commits in `git log -p --oneline`,
+  a submodule's log, and `Only in ...` from `diff -r`. A patch without file names shows
+  too, instead of "No changes to review".
+- The prefixes of git's `diff.mnemonicPrefix` (`i/`, `w/`, and the like) are taken off
+  file names. When you compare two folders, a file has its own name, also if it is the
+  only one that differs.
+- The diff of a merge says when the mode of a file changed.
+- Moved code is marked also when `color.diff` is off in your git config.
 - `revu difftool --help` says what its last argument is for.
+
+### Security
+
+- New code can no longer pass for code that only moved. A file with color codes in it
+  could do that. Color codes in a file now show, as in `<U+001B>[36m`: they used to
+  vanish, and two different strings could look the same.
+- A change in a patch file shows under the name of the file that `git apply` would
+  change. A crafted patch could show a change to `main.rs` as one to another file. If a
+  patch has several names for a file, the title shows them all.
+- Nothing in a patch file goes unseen. revu left out what it did not understand, and a
+  patch with the binary contents of a source file came without a warning. A made-up
+  `\ No newline` line could push the line after it out of the diff.
+- When a file that git calls binary is replaced by a link, its removed text shows. The
+  text of the link used to show in its place.
+- A line that goes past the edge of the window is marked there with `›`. It used to
+  end without a sign, so a change could hide code behind a long run of spaces.
+- Colors in a repository's `.revu/config.toml` no longer count. A branch that you
+  check out could bring some that made its code invisible. Set `theme`,
+  `transparent_background`, and `[custom_theme]` in your own
+  `~/.config/revu/config.toml`.
+- Changes to a submodule show, also when the repository's `.gitmodules` tells git to
+  ignore them. Your own `diff.ignoreSubmodules` still counts.
+- A new folder that is a git repository of its own shows, and so do a new link to a
+  folder and the contents of a new file named `-`. Git leaves all three out of a diff.
+- `revu changes` tells an agent when a file has a new mode, is a link, or was renamed.
+  The agent used to get only the name of such a file.
+- Without hunk headers, `⋮` marks where a patch leaves lines out. Two distant changes
+  could look like one, and a repository's `.revu/config.toml` can hide the headers.
+- `live_interval_ms` is at most a minute. A repository could make it so long that the
+  status bar said `LIVE` while the view never changed.
+- An accent is no longer left out where the color changes just before it, as after the
+  opening quote of a string. Two different strings could look the same.
 
 ## [0.6.0] - 2026-12-29
 
@@ -323,7 +373,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   detection; configuration via `~/.config/revu/config.toml` and a repo-local
   `.revu/config.toml`. No telemetry and zero network calls.
 
-[Unreleased]: https://github.com/lgbarn/revu/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/lgbarn/revu/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/lgbarn/revu/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/lgbarn/revu/compare/v0.5.2...v0.6.0
 [0.5.2]: https://github.com/lgbarn/revu/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/lgbarn/revu/compare/v0.5.0...v0.5.1

@@ -20,11 +20,12 @@ use crate::tui::crossterm::execute;
 use crate::tui::layout::{Constraint, Layout, Rect};
 use crate::tui::style::{Color, Modifier, Style};
 use crate::tui::text::{Line, Span};
-use crate::tui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use crate::tui::widgets::{Block, Borders, Clear, Paragraph};
 use crate::tui::{DefaultTerminal, Frame};
 use anyhow::{anyhow, bail, Context, Result};
 
 use crate::agent;
+use crate::cells::{self, Fit};
 use crate::comments::{self, count_label, printable, Anchor, Comment, Comments, LinePos};
 use crate::config::{Config, ConfigOverrides, SetInFile};
 use crate::diff::{
@@ -39,8 +40,8 @@ use crate::live::DiffSource;
 use crate::osc;
 use crate::overview::{self, Overview};
 use crate::render::{
-    comment_rows, file_at_offset, file_summaries, highlight_file, render_layout, split_cell_width,
-    FileSummary, LayoutMode, LineRow, RenderOptions,
+    comment_rows, file_at_offset, file_summaries, highlight_file, render_layout, separator_at,
+    split_cell_width, FileSummary, LayoutMode, LineRow, RenderOptions,
 };
 use crate::search::{Match, Search};
 use crate::source::{BlameSide, ReviewTarget};
@@ -109,8 +110,11 @@ pub fn apply_context(model: &mut DiffModel, context: &ReviewContext) {
     }
     if model.files.len() == 1 {
         if let Some(path) = &context.editor_target {
-            model.files[0].path = path.to_string_lossy().into_owned();
-            model.files[0].path_bytes = path_bytes(path);
+            let file = &mut model.files[0];
+            file.path = path.to_string_lossy().into_owned();
+            file.path_bytes = path_bytes(path);
+            // `git difftool` compares temporary files, whose names say nothing.
+            file.meta.old_path = None;
         }
     }
 }
@@ -701,21 +705,17 @@ struct VisualRows {
 }
 
 impl VisualRows {
-    fn build(lines: &[Line<'static>], width: u16, wrap: bool) -> Self {
+    fn build(lines: &[Line<'static>], line_rows: &[LineRow], width: u16, wrap: bool) -> Self {
         let width = width.max(1);
         let mut starts = Vec::with_capacity(lines.len());
         let mut total = 0;
-        for line in lines {
+        for (row, line) in lines.iter().enumerate() {
             starts.push(total);
-            let height = if wrap {
-                Paragraph::new(line.clone())
-                    .wrap(Wrap { trim: false })
-                    .line_count(width)
-                    .max(1)
+            total += if wrap {
+                cells::wrapped_height(line, separator_at(line_rows, row), width)
             } else {
                 1
             };
-            total += height;
         }
         Self {
             starts,
@@ -874,12 +874,14 @@ fn run_loop(
     // Which files' rows in `lines` are syntax-colored. A render lays everything
     // out plain; files are colored as they come on screen.
     let mut painted: Vec<bool> = Vec::new();
-    // Widest rendered line, which bounds horizontal scrolling.
-    let mut widest_line: usize = 0;
+    // The widest text in a whole row, and in a cell of the split layout. They bound
+    // horizontal scrolling.
+    let mut widest_row: usize = 0;
+    let mut widest_cell: usize = 0;
     // Where to return after a live refresh: a file and the rows below its start.
     let mut keep_place: Option<(String, usize)> = None;
-    // Offset when `/` was pressed: searches run forward from it, Esc returns.
-    let mut search_origin: usize = 0;
+    // Offsets when `/` was pressed: searches run forward from there, Esc returns.
+    let mut search_origin: (usize, usize) = (0, 0);
     // Sidebar starts visible. The active file is DERIVED from the scroll offset
     // every frame (see `file_at_offset`), so plain scrolling moves through files
     // and the sidebar/status follow automatically — there is no separately-held
@@ -891,15 +893,16 @@ fn run_loop(
     let mut cur_width: u16 = 0;
     let mut needs_render = true;
     // Horizontal scroll offset (columns) for the left/right arrows when not
-    // wrapping. ponytail: a fixed cap and step, not the measured longest line —
-    // far cheaper and indistinguishable in use; revisit if a diff needs more.
-    let mut h_offset: u16 = 0;
-    const H_STEP: u16 = 8;
+    // wrapping.
+    let mut h_offset: usize = 0;
+    const H_STEP: usize = 8;
     // Active search over the rendered lines (matches + cursor), or `None`. While
     // `search_input` is `Some`, the user is live-typing a query in the prompt;
     // each keystroke recomputes `search` so highlights and the counter update.
     let mut search: Option<Search> = None;
     let mut search_input: Option<String> = None;
+    // Scroll the current match into view on the next frame.
+    let mut reveal_match = false;
     // Mouse drag-selection (line granularity): `drag_anchor` is the line the
     // press started on; `selection` is the inclusive line range to highlight;
     // `notice` is the transient "copied N lines" status after release.
@@ -990,11 +993,15 @@ fn run_loop(
             blame_keys = r.blame_keys;
             line_rows = r.line_rows;
             painted = vec![false; file_starts.len()];
-            widest_line = line_texts
-                .iter()
-                .map(|line| Span::raw(line).width())
-                .max()
-                .unwrap_or(0);
+            (widest_row, widest_cell) = (0, 0);
+            for (row, text) in line_texts.iter().enumerate() {
+                let separator = separator_at(&line_rows, row);
+                let widest = match separator {
+                    Some(_) => &mut widest_cell,
+                    None => &mut widest_row,
+                };
+                *widest = (*widest).max(cells::widest_cell(text, separator));
+            }
             cur_mode = Some(eff_mode);
             cur_width = main_width;
             needs_render = false;
@@ -1011,7 +1018,7 @@ fn run_loop(
             || visual_rows.width != main_width
             || visual_rows.wrap != wrap
         {
-            visual_rows = VisualRows::build(&lines, main_width, wrap);
+            visual_rows = VisualRows::build(&lines, &line_rows, main_width, wrap);
         }
 
         // After a live refresh, stay on the same file even if files above it
@@ -1041,6 +1048,24 @@ fn run_loop(
         let jump_max = last_jump.map_or(max_offset, |&row| {
             max_offset.max(visual_rows.visual_start(row))
         });
+        let has_blame_rows = eff_mode == LayoutMode::Stack && !blame_keys.is_empty();
+        let content_width = diff_content_width(main_width, blame_on, wrap, has_blame_rows);
+        let h_max = widest_row
+            .saturating_sub(content_width.into())
+            .max(widest_cell.saturating_sub(split_cell_width(main_width)));
+        if std::mem::take(&mut reveal_match) {
+            if let Some(found) = search.as_ref().and_then(Search::current_match) {
+                offset = visual_rows.visual_start(found.line).min(max_offset);
+                h_offset = if wrap {
+                    0
+                } else {
+                    let text = &line_texts[found.line];
+                    let separator = separator_at(&line_rows, found.line);
+                    let found = found.start..found.end;
+                    cells::scroll_to(text, separator, found, content_width).min(h_max)
+                };
+            }
+        }
         offset = offset.min(jump_max);
         if let Some(pos) = cursor {
             // A resize must not push the line being commented on out of view.
@@ -1132,13 +1157,12 @@ fn run_loop(
             }
         } else if let Some(pos) = cursor {
             if let Some(line) = line_rows.iter().find(|line| line.shows(pos)) {
-                let cell = split_cell_width(main_width);
-                let columns = match line.removed {
-                    None => 0..usize::MAX,
-                    Some(removed) if removed == pos => 0..cell,
-                    Some(_) => cell + 1..usize::MAX,
+                let covered = match (line.removed, line.separator) {
+                    (Some(removed), Some(separator)) if removed == pos => 0..separator,
+                    (Some(_), Some(separator)) => separator + 1..usize::MAX,
+                    _ => 0..usize::MAX,
                 };
-                cursor_cells.push((line.row, columns));
+                cursor_cells.push((line.row, covered));
             }
         }
         let (search_matches, search_current): (&[Match], Option<Match>) = match &search {
@@ -1147,6 +1171,7 @@ fn run_loop(
         };
         let view = ReviewFrame {
             lines: &lines,
+            line_rows: &line_rows,
             summaries: &summaries,
             opts: &opts,
             theme: &theme,
@@ -1188,11 +1213,6 @@ fn run_loop(
         })?;
 
         let page = view_h.saturating_sub(2).max(1);
-        let has_blame_rows = eff_mode == LayoutMode::Stack && !blame_keys.is_empty();
-        let content_width = diff_content_width(main_width, blame_on, wrap, has_blame_rows);
-        let h_max = widest_line
-            .saturating_sub(content_width as usize)
-            .min(u16::MAX as usize) as u16;
 
         // Live auto-refresh, gated on its interval so we never spawn git more
         // than once per interval. Compare-before-rebuild: only rebuild when the
@@ -1387,8 +1407,8 @@ fn run_loop(
             } else if let Some(input) = search_input.as_mut() {
                 input.push_str(&printable(text));
                 let mut s = Search::new(input.clone(), &line_texts);
-                s.seek(visual_rows.logical_at(search_origin).0);
-                jump_to_match(&s, &visual_rows, &mut offset, &mut h_offset, max_offset);
+                s.seek(visual_rows.logical_at(search_origin.0).0);
+                reveal_match = true;
                 search = Some(s);
             }
             continue;
@@ -1492,7 +1512,7 @@ fn run_loop(
                     KeyCode::Esc => {
                         search_input = None;
                         search = None;
-                        offset = search_origin;
+                        (offset, h_offset) = search_origin;
                     }
                     KeyCode::Enter => {
                         search_input = None;
@@ -1514,8 +1534,8 @@ fn run_loop(
                 if recompute {
                     let q = search_input.clone().unwrap_or_default();
                     let mut s = Search::new(q, &line_texts);
-                    s.seek(visual_rows.logical_at(search_origin).0);
-                    jump_to_match(&s, &visual_rows, &mut offset, &mut h_offset, max_offset);
+                    s.seek(visual_rows.logical_at(search_origin.0).0);
+                    reveal_match = true;
                     search = Some(s);
                 }
                 continue;
@@ -1786,14 +1806,14 @@ fn run_loop(
                 KeyCode::Char('/') => {
                     search_input = Some(String::new());
                     search = None;
-                    search_origin = offset;
+                    search_origin = (offset, h_offset);
                 }
                 // `n`/`N` step matches while a search is active; otherwise `n`
                 // keeps its normal job of toggling the line-number gutter.
                 KeyCode::Char('N') => {
                     if let Some(s) = search.as_mut().filter(|s| !s.is_empty()) {
                         s.prev();
-                        jump_to_match(s, &visual_rows, &mut offset, &mut h_offset, max_offset);
+                        reveal_match = true;
                     }
                 }
                 // Display toggles: flip the option and re-render the lines.
@@ -1802,7 +1822,7 @@ fn run_loop(
                 KeyCode::Char('n') => {
                     if let Some(s) = search.as_mut().filter(|s| !s.is_empty()) {
                         s.next();
-                        jump_to_match(s, &visual_rows, &mut offset, &mut h_offset, max_offset);
+                        reveal_match = true;
                     } else {
                         opts.line_numbers = !opts.line_numbers;
                         needs_render = true;
@@ -1811,7 +1831,7 @@ fn run_loop(
                 KeyCode::Char('w') => {
                     let logical = visual_rows.logical_at(offset).0;
                     wrap = !wrap;
-                    visual_rows = VisualRows::build(&lines, main_width, wrap);
+                    visual_rows = VisualRows::build(&lines, &line_rows, main_width, wrap);
                     offset = visual_rows.visual_start(logical);
                 }
                 KeyCode::Char('H') => {
@@ -2310,6 +2330,7 @@ fn suspend_and_resume(terminal: &mut DefaultTerminal) {
 /// and the snapshot test render through the exact same code path.
 struct ReviewFrame<'a> {
     lines: &'a [Line<'static>],
+    line_rows: &'a [LineRow],
     summaries: &'a [FileSummary],
     opts: &'a RenderOptions,
     /// Active theme — drives the status-bar and sidebar chrome colors.
@@ -2318,7 +2339,7 @@ struct ReviewFrame<'a> {
     selected_file: usize,
     offset: usize,
     /// Horizontal scroll offset in columns (0 unless the user arrowed sideways).
-    h_offset: u16,
+    h_offset: usize,
     /// Total rendered row count, with wrapped lines as several rows.
     total: usize,
     visual_rows: &'a VisualRows,
@@ -2345,7 +2366,7 @@ struct ReviewFrame<'a> {
     notice: Option<String>,
     /// Most recent automatic/manual reload error, cleared on recovery.
     reload_notice: Option<String>,
-    /// The comment cursor: its rows and the columns to reverse in each.
+    /// The comment cursor: its rows and the characters to reverse in each.
     cursor: Vec<(usize, Range<usize>)>,
     comment_count: usize,
     /// The agent's unanswered findings, and whether they are hidden.
@@ -2447,23 +2468,40 @@ fn draw_review(frame: &mut Frame, v: &ReviewFrame) {
             }
         }
     }
-    for (row, columns) in &v.cursor {
+    for (row, covered) in &v.cursor {
         if on_screen.contains(row) {
             let line = &mut display_lines[row - logical_start];
-            *line = reverse_columns(line, columns);
+            let range = Match {
+                line: *row,
+                start: covered.start,
+                end: covered.end,
+            };
+            *line = highlight_line(line, &[range], Some(range));
         }
     }
-    let local_offset = if v.wrap {
-        intra_line.min(u16::MAX as usize) as u16
-    } else {
-        0
+    let mark = Style::default().fg(v.theme.status_fg).bg(v.theme.status_bg);
+    // The rows of the window that each line takes.
+    let in_view = |row| {
+        let below = v.visual_rows.visual_start(row).saturating_sub(v.offset);
+        below.min(main.height.into()) as u16
     };
-    let mut paragraph = Paragraph::new(display_lines).scroll((local_offset, v.h_offset));
-    if v.wrap {
-        // `trim: false` keeps leading indentation when wrapping.
-        paragraph = paragraph.wrap(Wrap { trim: false });
+    for (line, row) in display_lines.iter().zip(on_screen) {
+        let (top, end) = (in_view(row), in_view(row + 1));
+        let area = Rect {
+            y: main.y + top,
+            height: end - top,
+            ..main
+        };
+        let fit = if !v.wrap {
+            Fit::Cut(v.h_offset)
+        } else if row == logical_start {
+            Fit::Wrapped(intra_line)
+        } else {
+            Fit::Wrapped(0)
+        };
+        let separator = separator_at(v.line_rows, row);
+        cells::draw(line, separator, fit, area, mark, frame.buffer_mut());
     }
-    frame.render_widget(paragraph, main);
 
     let max_off = v.total.saturating_sub(main.height as usize);
     // The chip goes first, where a narrow pane cannot cut it off, but not in the
@@ -2610,7 +2648,7 @@ fn scroll_offset(
 /// isn't one (or wrapping is on, where horizontal scrolling is meaningless).
 /// Pure so it is unit-testable. Right advances by `step` up to `max`; left backs
 /// off toward 0.
-fn h_scroll_offset(key: KeyCode, h: u16, step: u16, max: u16, wrap: bool) -> Option<u16> {
+fn h_scroll_offset(key: KeyCode, h: usize, step: usize, max: usize, wrap: bool) -> Option<usize> {
     if wrap {
         return None;
     }
@@ -2805,22 +2843,6 @@ fn blame_gutter_lines(
         .collect()
 }
 
-/// After the search cursor moves, scroll so the current match sits at the
-/// viewport top (clamped) and reset the horizontal offset so the match isn't
-/// scrolled off-screen to the left. No-op when the search matched nothing.
-fn jump_to_match(
-    search: &Search,
-    visual_rows: &VisualRows,
-    offset: &mut usize,
-    h_offset: &mut u16,
-    max_offset: usize,
-) {
-    if let Some(m) = search.current_match() {
-        *offset = visual_rows.visual_start(m.line).min(max_offset);
-        *h_offset = 0;
-    }
-}
-
 /// Flatten a rendered line to its plain text (span contents concatenated), so
 /// the search module can scan it without knowing about styling.
 fn line_plain_text(line: &Line<'static>) -> String {
@@ -2896,32 +2918,6 @@ fn highlight_line(
         spans.push(Span::styled(buf, s));
     }
     Line::from(spans)
-}
-
-/// Reverse the part of a line that covers `columns`.
-fn reverse_columns(line: &Line<'static>, columns: &Range<usize>) -> Line<'static> {
-    let mut column = 0;
-    let mut covered = 0..0;
-    for (index, ch) in line
-        .spans
-        .iter()
-        .flat_map(|s| s.content.chars())
-        .enumerate()
-    {
-        if column < columns.start {
-            covered.start = index + 1;
-        }
-        if column < columns.end {
-            covered.end = index + 1;
-        }
-        column += Span::raw(ch.to_string()).width();
-    }
-    let range = Match {
-        line: 0,
-        start: covered.start,
-        end: covered.end,
-    };
-    highlight_line(line, &[range], Some(range))
 }
 
 /// Truncate a path to `max` columns, keeping the tail (the filename is the most
@@ -3175,7 +3171,7 @@ const HELP: &[&str] = &[
     "  Space / PgDn  page down",
     "  PgUp          page up",
     "  d / u         half page down / up",
-    "  Left / Right  scroll horizontally",
+    "  Left / Right  scroll horizontally   (‹ and › mark where a line goes on)",
     "  g / Home      jump to top",
     "  G / End       jump to bottom",
     "",
@@ -3550,14 +3546,14 @@ index 5555555..6666666 100644
     #[test]
     fn visual_rows_count_wrap_and_reach_past_u16() {
         let lines = vec![Line::from("abcdefghij"), Line::from("x")];
-        let wrapped = VisualRows::build(&lines, 5, true);
+        let wrapped = VisualRows::build(&lines, &[], 5, true);
         assert_eq!(wrapped.starts, vec![0, 2]);
         assert_eq!(wrapped.total, 3);
         assert_eq!(wrapped.logical_at(1), (0, 1));
         assert_eq!(wrapped.logical_at(2), (1, 0));
 
         let large = vec![Line::from("x"); 70_000];
-        let rows = VisualRows::build(&large, 80, false);
+        let rows = VisualRows::build(&large, &[], 80, false);
         assert_eq!(rows.visual_start(65_536), 65_536);
         assert_eq!(rows.logical_at(69_999), (69_999, 0));
     }
@@ -3577,9 +3573,10 @@ index 5555555..6666666 100644
         let offset = rendered.file_starts[selected_file];
         let blame_empty: HashMap<usize, Vec<crate::blame::BlameLine>> = HashMap::new();
         let blame_keys_empty: HashMap<usize, (usize, usize)> = HashMap::new();
-        let visual_rows = VisualRows::build(&rendered.lines, 80, false);
+        let visual_rows = VisualRows::build(&rendered.lines, &rendered.line_rows, 80, false);
         let view = ReviewFrame {
             lines: &rendered.lines,
+            line_rows: &rendered.line_rows,
             summaries: &summaries,
             opts: &opts,
             theme: &theme,
@@ -3652,9 +3649,10 @@ index 5555555..6666666 100644
             blame_cache.insert(f, blines.clone());
         }
         let summaries = file_summaries(&model);
-        let visual_rows = VisualRows::build(&rendered.lines, 80, false);
+        let visual_rows = VisualRows::build(&rendered.lines, &rendered.line_rows, 80, false);
         let view = ReviewFrame {
             lines: &rendered.lines,
+            line_rows: &rendered.line_rows,
             summaries: &summaries,
             opts: &opts,
             theme: &theme,
@@ -3996,9 +3994,11 @@ index 5555555..6666666 100644
         let summaries = file_summaries(&model);
         let blame_empty: HashMap<usize, Vec<crate::blame::BlameLine>> = HashMap::new();
         let blame_keys_empty: HashMap<usize, (usize, usize)> = HashMap::new();
-        let visual_rows = VisualRows::build(&rendered.lines, main_width, false);
+        let visual_rows =
+            VisualRows::build(&rendered.lines, &rendered.line_rows, main_width, false);
         let view = ReviewFrame {
             lines: &rendered.lines,
+            line_rows: &rendered.line_rows,
             summaries: &summaries,
             opts: &opts,
             theme: &theme,

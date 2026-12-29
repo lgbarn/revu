@@ -5,7 +5,7 @@
 //! `~/.config/revu/config.toml` < repo-local `.revu/config.toml` < CLI flags.
 //! The TOML keys are `theme`, `mode`, `vcs`, `line_numbers`, `wrap_lines`,
 //! `hunk_headers`, `transparent_background`, `live`, `live_interval_ms`, and
-//! `[custom_theme]`.
+//! `[custom_theme]`. The repo-local file may be a stranger's, so it cannot set colors.
 //!
 //! The merge core ([`resolve`]) is pure — it takes the layer texts as strings —
 //! so precedence is unit-tested without touching the filesystem.
@@ -25,6 +25,8 @@ use crate::vcs::VcsAdapter;
 /// truth for the `live_interval_ms` default.
 pub const DEFAULT_LIVE_INTERVAL_MS: u64 = 1000;
 pub const MIN_LIVE_INTERVAL_MS: u64 = 250;
+/// Longer than this is not live, whatever the status bar says.
+pub const MAX_LIVE_INTERVAL_MS: u64 = 60_000;
 
 /// Fully-resolved configuration the rest of the app consumes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,13 +160,19 @@ pub fn resolve(
 ) -> Result<Config> {
     let mut cfg = Config::default();
 
-    for (text, source) in [(global_toml, "global"), (repo_toml, "repo-local")] {
-        if let Some(text) = text {
-            let partial: PartialConfig =
-                toml::from_str(text).with_context(|| format!("malformed {source} config TOML"))?;
-            apply_partial(&mut cfg, partial);
-        }
-    }
+    let parse = |text: Option<&str>, source| -> Result<PartialConfig> {
+        toml::from_str(text.unwrap_or_default())
+            .with_context(|| format!("malformed {source} config TOML"))
+    };
+    apply_partial(&mut cfg, parse(global_toml, "global")?);
+    // With the colors of a stranger, code could look like the background.
+    let repo = PartialConfig {
+        theme: None,
+        transparent_background: None,
+        custom_theme: None,
+        ..parse(repo_toml, "repo-local")?
+    };
+    apply_partial(&mut cfg, repo);
 
     // CLI overrides win over every file layer.
     if let Some(v) = &overrides.theme {
@@ -192,6 +200,7 @@ pub fn resolve(
     if cfg.live_interval_ms < MIN_LIVE_INTERVAL_MS {
         bail!("live_interval_ms must be at least {MIN_LIVE_INTERVAL_MS}");
     }
+    cfg.live_interval_ms = cfg.live_interval_ms.min(MAX_LIVE_INTERVAL_MS);
 
     Ok(cfg)
 }
@@ -358,6 +367,13 @@ mod tests {
     }
 
     #[test]
+    fn a_long_live_interval_is_shortened() {
+        let repo = format!("live_interval_ms = {}\n", i64::MAX);
+        let cfg = resolve(None, Some(&repo), &ConfigOverrides::default()).unwrap();
+        assert_eq!(cfg.live_interval_ms, MAX_LIVE_INTERVAL_MS);
+    }
+
+    #[test]
     fn default_mode_is_stack() {
         // revu defaults to the unified (stack) layout; "auto"/"split" remain
         // selectable via config or `--mode`.
@@ -384,6 +400,35 @@ mod tests {
         // repo flips line_numbers back on; wrap_lines (global-only) stays false.
         assert!(cfg.line_numbers);
         assert!(!cfg.wrap_lines);
+    }
+
+    /// A branch can bring its own file, and must not get to paint code invisible.
+    #[test]
+    fn a_repository_cannot_set_colors() {
+        let colors = |theme, added| {
+            format!(
+                "theme = \"{theme}\"\ntransparent_background = true\n\
+                 [custom_theme]\nadded = \"{added}\"\n"
+            )
+        };
+        let repo = format!("wrap_lines = true\n{}", colors("dracula", "#000000"));
+        let cfg = resolve(None, Some(&repo), &ConfigOverrides::default()).unwrap();
+        let expected = Config {
+            wrap_lines: true,
+            set_in_file: SetInFile {
+                wrap_lines: true,
+                ..SetInFile::default()
+            },
+            ..Config::default()
+        };
+        assert_eq!(cfg, expected);
+
+        // The reader's own stay in place.
+        let own = colors("nord", "#00ff00");
+        let with_repo = resolve(Some(&own), Some(&repo), &ConfigOverrides::default()).unwrap();
+        let without = resolve(Some(&own), None, &ConfigOverrides::default()).unwrap();
+        assert_eq!(with_repo.theme, "nord");
+        assert_eq!(with_repo.custom_theme, without.custom_theme);
     }
 
     #[test]
@@ -422,12 +467,12 @@ mod tests {
 
     #[test]
     fn cli_theme_suppresses_custom_base_but_keeps_overrides() {
-        let repo = "theme = \"dark\"\n[custom_theme]\nbase = \"dracula\"\nadded = \"#010203\"\n";
+        let own = "theme = \"dark\"\n[custom_theme]\nbase = \"dracula\"\nadded = \"#010203\"\n";
         let overrides = ConfigOverrides {
             theme: Some("nord".to_string()),
             ..ConfigOverrides::default()
         };
-        let cfg = resolve(None, Some(repo), &overrides).unwrap();
+        let cfg = resolve(Some(own), None, &overrides).unwrap();
         assert_eq!(cfg.theme, "nord");
         let custom = cfg.custom_theme.expect("custom overlay preserved");
         assert_eq!(custom.base, None);
@@ -458,7 +503,7 @@ removed = \"#ff0000\"
 [custom_theme.syntax]
 keyword = \"#ff00ff\"
 ";
-        let cfg = resolve(None, Some(toml), &ConfigOverrides::default()).unwrap();
+        let cfg = resolve(Some(toml), None, &ConfigOverrides::default()).unwrap();
         assert_eq!(cfg.vcs.as_deref(), Some("git"));
         assert!(!cfg.line_numbers);
         assert!(cfg.wrap_lines);

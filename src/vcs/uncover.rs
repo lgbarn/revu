@@ -2,12 +2,12 @@
 //! says `-diff`, or when the file has a NUL byte near its start. The author of a
 //! change controls both, and git then prints one line in place of the code.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-use crate::diff::{parse_unified_diff_colored, strip_sgr, FileDiff};
+use crate::diff::{parse_unified_diff_colored, FileDiff, BINARY_FILES, MARK};
 
 /// Largest version of a file that is looked into. Beyond it, the reviewer reads
-/// that the contents are hidden (see [`crate::diff::binary_note`]).
+/// that the contents are hidden (see [`crate::diff::contents_note`]).
 const FILE_MAX: u64 = 2 * 1024 * 1024;
 /// Most that is looked into at once.
 const TOTAL_MAX: u64 = 16 * 1024 * 1024;
@@ -18,8 +18,8 @@ pub fn candidates(
     patch: &str,
     sizes: impl FnOnce(&[FileDiff]) -> Vec<Option<u64>>,
 ) -> Vec<FileDiff> {
-    // Whatever a file contains, its lines begin with a sign or a color.
-    if !patch.lines().any(is_binary_line) {
+    // Whatever a file contains, its lines begin with a sign.
+    if !patch.lines().any(|line| line.starts_with(BINARY_FILES)) {
         return Vec::new();
     }
     let mut files = parse_unified_diff_colored(patch).files;
@@ -38,60 +38,54 @@ pub fn candidates(
 
 /// `patch`, with the lines of those files that `as_text` shows to be text after
 /// all. `as_text` is the output of the same command with `--text`. The `Binary
-/// files` line stays, so that the reviewer learns of it.
+/// files` line stays, so that the reviewer learns of it. Its [`MARK`] tells that the
+/// text is from here: in a patch from elsewhere, what follows such a line can be a
+/// change of its own.
 pub fn splice(patch: &str, as_text: &str) -> String {
-    let bodies: HashMap<String, &str> = sections(as_text)
+    // Both have the same header above the changes. Its first line alone would not do,
+    // because a file that turns into a link has two sections.
+    let bodies: HashMap<&str, &str> = sections(as_text)
         .into_iter()
-        .filter(|(_, section)| is_text(section))
-        .filter_map(|(header, section)| Some((header?, &section[body_start(section)?..])))
+        .filter(|section| is_text(section))
+        .filter_map(|section| split_before(section, "--- "))
         .collect();
-    let mut done = HashSet::new();
     let mut whole = String::with_capacity(patch.len() + as_text.len());
-    for (header, section) in sections(patch) {
-        whole.push_str(section);
-        let Some(header) = header.filter(|_| section.lines().any(is_binary_line)) else {
-            continue;
-        };
-        if let Some(body) = bodies.get(&header) {
-            if done.insert(header) {
+    for section in sections(patch) {
+        let hidden = split_before(section, BINARY_FILES)
+            .and_then(|(header, line)| Some((header, line, bodies.get(header)?)));
+        match hidden {
+            Some((header, line, body)) => {
+                whole.push_str(header);
+                whole.push(MARK);
+                whole.push_str(line);
                 whole.push_str(body);
             }
+            None => whole.push_str(section),
         }
     }
     whole
 }
 
-fn is_binary_line(line: &str) -> bool {
-    line.starts_with("Binary files ")
-}
-
-/// Cut a patch before the header of each file. The first part has no header.
-fn sections(patch: &str) -> Vec<(Option<String>, &str)> {
+/// Cut a patch before the header of each file.
+fn sections(patch: &str) -> Vec<&str> {
     let mut sections = Vec::new();
-    let (mut start, mut at, mut header) = (0, 0, None);
+    let (mut start, mut at) = (0, 0);
     for line in patch.split_inclusive('\n') {
         // Lines of a file never begin like this: a sign comes first.
-        let (plain, _) = strip_sgr(line.trim_end_matches('\n'));
-        if plain.starts_with("diff --") {
-            sections.push((header.replace(plain), &patch[start..at]));
+        if line.starts_with("diff --") {
+            sections.push(&patch[start..at]);
             start = at;
         }
         at += line.len();
     }
-    sections.push((header, &patch[start..]));
+    sections.push(&patch[start..]);
     sections
 }
 
-/// Where the `---` line of a section starts.
-fn body_start(section: &str) -> Option<usize> {
-    let mut at = 0;
-    for line in section.split_inclusive('\n') {
-        if strip_sgr(line).0.starts_with("--- ") {
-            return Some(at);
-        }
-        at += line.len();
-    }
-    None
+/// Cut a section before the line that starts with `start`, and is not its first.
+fn split_before<'a>(section: &'a str, start: &str) -> Option<(&'a str, &'a str)> {
+    let at = section.find(&format!("\n{start}"))?;
+    Some(section.split_at(at + 1))
 }
 
 /// Whether a person could read this. Images and programs are full of control
@@ -114,7 +108,7 @@ fn is_text(section: &str) -> bool {
 mod tests {
     use super::*;
 
-    const HIDDEN: &str = "\u{1b}[1mdiff --git a/a.rs b/a.rs\u{1b}[m\nindex 1..2\n\
+    const HIDDEN: &str = "diff --git a/a.rs b/a.rs\nindex 1..2\n\
                           Binary files a/a.rs and b/a.rs differ\n";
 
     fn as_text(line: &str) -> String {
@@ -135,6 +129,22 @@ mod tests {
         assert_eq!(a.hunks[0].lines[0].content, "let secret = 1;\0");
         assert_eq!(b.hunks[0].lines.len(), 1);
         assert_eq!(splice(&patch, &as_text("P\u{fffd}\0\u{1}a\0b")), patch);
+    }
+
+    #[test]
+    fn a_file_that_turns_into_a_link_keeps_its_own_text() {
+        let file = "diff --git a/a b/a\ndeleted file mode 100644\nindex 1..0\n";
+        let link = "diff --git a/a b/a\nnew file mode 120000\nindex 0..2\n\
+                    --- /dev/null\n+++ b/a\n@@ -0,0 +1 @@\n+b\n";
+        let text = "--- a/a\n+++ /dev/null\n@@ -1 +0,0 @@\n-check();\n";
+        let patch = format!("{file}Binary files a/a and /dev/null differ\n{link}");
+        let whole = splice(&patch, &format!("{file}{text}{link}"));
+        let files = parse_unified_diff_colored(&whole).files;
+        let first = |file: &FileDiff| file.hunks[0].lines[0].content.clone();
+        assert_eq!(
+            files.iter().map(first).collect::<Vec<_>>(),
+            ["check();", "b"]
+        );
     }
 
     #[test]

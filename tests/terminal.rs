@@ -666,6 +666,19 @@ fn difftool_compares_two_files_outside_a_repository() {
     let screen = revu.wait_for("file 1/1");
     assert!(screen.contains("-before"), "{screen}");
     assert!(screen.contains("+after"), "{screen}");
+    assert!(screen.contains("── right.txt"), "{screen}");
+    revu.quit();
+}
+
+#[test]
+fn a_file_in_two_folders_has_its_own_name() {
+    let sandbox = Sandbox::new();
+    for (folder, text) in [("v1", "before\n"), ("v2", "after\n")] {
+        fs::create_dir(sandbox.work().join(folder)).expect("create folder");
+        sandbox.write(&format!("{folder}/x.txt"), text);
+    }
+    let revu = sandbox.revu(&["diff", "v1", "v2"]);
+    revu.wait_for("── v1/x.txt → v2/x.txt");
     revu.quit();
 }
 
@@ -1105,6 +1118,38 @@ fn a_diff_cannot_disguise_its_code() {
     assert!(screen.contains("x();<U+000D>COVER<U+009B>2J"), "{screen}");
     assert!(screen.contains("a<U+0008>me.txt"), "{screen}");
     revu.quit();
+}
+
+/// Neither can a long line keep code out of sight, in any layout.
+#[test]
+fn a_line_longer_than_the_window_is_marked_and_can_be_read() {
+    let sandbox = Sandbox::with_changes();
+    let line = format!("check(key);{}steal(key);", " ".repeat(130));
+    let alpha = sandbox.read("work/alpha.txt");
+    sandbox.write("alpha.txt", &format!("{line}\n{alpha}"));
+    for mode in ["stack", "split", "vertical"] {
+        let mut revu = sandbox.revu(&["diff", "--mode", mode, "--no-wrap", "--", "alpha.txt"]);
+        let long_row = |screen: String, text| {
+            let row = screen.lines().find(|row| row.contains(text));
+            row.expect("long line").to_string()
+        };
+        let row = long_row(revu.wait_for("check(key);"), "check(key);");
+        assert!(row.ends_with('›') && !row.contains("steal"), "{row}");
+
+        revu.press(&"\x1b[C".repeat(15));
+        let row = long_row(revu.wait_for("steal(key);"), "steal(key);");
+        assert!(row.contains('‹') && !row.contains('›'), "{row}");
+        revu.press(&"\x1b[D".repeat(15));
+        revu.wait_for("check(key);");
+
+        revu.press("/steal\r");
+        revu.wait_for("steal(key);");
+        revu.press("w");
+        let screen = revu.wait_for("check(key);");
+        assert!(screen.contains("steal(key);"), "{screen}");
+        assert!(!screen.contains('›'), "{screen}");
+        revu.quit();
+    }
 }
 
 #[test]

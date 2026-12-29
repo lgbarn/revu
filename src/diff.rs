@@ -1,6 +1,8 @@
 //! A pure unified-diff parser. No I/O: text in, [`DiffModel`] out, so it can be
 //! tested exhaustively without git or a terminal.
 
+use std::iter::Peekable;
+
 /// The role a single rendered line plays in a hunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LineKind {
@@ -62,12 +64,34 @@ impl FileStatus {
     }
 }
 
+/// What a path is, which git tells with its mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileKind {
+    #[default]
+    File,
+    SymbolicLink,
+    /// A git repository of its own, such as a submodule. The diff names its commits
+    /// at most.
+    Repository,
+}
+
+impl FileKind {
+    fn from_mode(mode: &str) -> Self {
+        match mode {
+            "120000" => Self::SymbolicLink,
+            "160000" => Self::Repository,
+            _ => Self::File,
+        }
+    }
+}
+
 /// File-level facts from git's extended headers. A pure rename or a mode change
 /// has no hunks, so without these it would render as an unexplained empty file.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FileMeta {
     pub status: FileStatus,
-    /// The path before a rename or copy.
+    pub kind: FileKind,
+    /// The path before a rename or copy, or other names that a patch has for the file.
     pub old_path: Option<String>,
     pub old_mode: Option<String>,
     pub new_mode: Option<String>,
@@ -98,10 +122,278 @@ pub struct FileDiff {
     pub left_out: bool,
 }
 
-#[derive(Debug, Clone)]
+impl FileDiff {
+    fn new(path: ParsedPath, preamble: Vec<String>) -> Self {
+        Self {
+            path: path.display,
+            path_bytes: path.bytes,
+            binary: false,
+            meta: FileMeta::default(),
+            hunks: Vec::new(),
+            preamble,
+            reviewed: false,
+            left_out: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedPath {
     display: String,
     bytes: Vec<u8>,
+}
+
+impl ParsedPath {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            display: String::from_utf8_lossy(&bytes).into_owned(),
+            bytes,
+        }
+    }
+
+    /// Read a name as git writes it: in quotes if it has special characters.
+    fn read(text: &str) -> Self {
+        Self::new(match text.strip_prefix('"') {
+            Some(body) => unquote_c_path_bytes(body).0,
+            None => text.as_bytes().to_vec(),
+        })
+    }
+
+    /// The name without `prefix`, if it starts with that.
+    fn without(&self, prefix: &[u8]) -> Option<Self> {
+        let rest = self.bytes.strip_prefix(prefix)?;
+        (!rest.is_empty()).then(|| Self::new(rest.to_vec()))
+    }
+
+    /// The first folder with its slash. Nothing if there is none.
+    fn first_folder(&self) -> &[u8] {
+        let slash = self.bytes.iter().position(|b| *b == b'/');
+        &self.bytes[..slash.map_or(0, |slash| slash + 1)]
+    }
+
+    /// The name below its first folder.
+    fn below(&self) -> Self {
+        self.without(self.first_folder())
+            .unwrap_or_else(|| self.clone())
+    }
+}
+
+/// The names in the header of a file, from the lines above its first hunk.
+#[derive(Default)]
+struct Header {
+    /// The name in `diff --git a/x b/x`. `None` if the two sides differ, because then
+    /// other lines tell the names.
+    first: Option<ParsedPath>,
+    /// The two sides of that line, as they stand there.
+    sides: Option<[ParsedPath; 2]>,
+    /// What stands for the old and the new version in front of the names after `---`
+    /// and `+++`: `a/` and `b/`, or nothing with `diff.noprefix`. `None` if the first
+    /// line does not tell.
+    prefixes: Option<[Vec<u8>; 2]>,
+    /// The names of the old and the new version, from the other lines.
+    names: [Option<ParsedPath>; 2],
+    /// Names in those lines that git would not go by.
+    odd: Vec<ParsedPath>,
+    /// This is the combined diff of a merge.
+    merged: bool,
+}
+
+impl Header {
+    /// Start the file that `line` announces, if it is a line of git that does so.
+    /// `prefixed` is false once git takes nothing off the names (see [`build_model`]).
+    fn start(line: &str, prefixed: bool) -> Option<(Self, ParsedPath)> {
+        let nothing = [Vec::new(), Vec::new()];
+        let mut header = Self {
+            prefixes: (!prefixed).then_some(nothing.clone()),
+            ..Self::default()
+        };
+        let merged = line
+            .strip_prefix("diff --cc ")
+            .or_else(|| line.strip_prefix("diff --combined "));
+        if let Some(name) = merged {
+            let name = ParsedPath::read(name);
+            header.first = Some(name.clone());
+            header.merged = true;
+            return Some((header, name));
+        }
+        let names = line.strip_prefix("diff --git ")?;
+        let Some(sides) = split_names(names) else {
+            return Some((header, ParsedPath::new(names.as_bytes().to_vec())));
+        };
+        let [old, new] = &sides;
+        let mut name = new.clone();
+        if old == new {
+            header.prefixes = Some(nothing);
+            header.first = Some(name.clone());
+        } else if prefixed && old.below() == new.below() {
+            header.prefixes = Some(sides.each_ref().map(|name| name.first_folder().to_vec()));
+            name = new.below();
+            header.first = Some(name.clone());
+        } else if prefixed {
+            name = without_letter(new);
+        }
+        header.sides = Some(sides);
+        Some((header, name))
+    }
+
+    /// Record what a line below the first one says about `file`, and tell whether it is
+    /// one that belongs there.
+    fn read(&mut self, line: &str, file: &mut FileDiff) -> bool {
+        let meta = &mut file.meta;
+        let after = |starts: [&str; 2]| starts.iter().find_map(|start| line.strip_prefix(start));
+        if let Some(name) = line.strip_prefix("--- ") {
+            self.read_name(0, name, file);
+        } else if let Some(name) = line.strip_prefix("+++ ") {
+            self.read_name(1, name, file);
+        } else if let Some(name) = after(["rename from ", "copy from "]) {
+            let renamed = line.starts_with("rename");
+            meta.status = [FileStatus::Copied, FileStatus::Renamed][usize::from(renamed)];
+            self.name_file(0, ParsedPath::read(name), file);
+        } else if let Some(name) = after(["rename to ", "copy to "]) {
+            self.name_file(1, ParsedPath::read(name), file);
+        } else if let Some(mode) = after(["new file mode ", "deleted file mode "]) {
+            let version = usize::from(line.starts_with("new"));
+            meta.status = [FileStatus::Deleted, FileStatus::Added][version];
+            meta.kind = FileKind::from_mode(mode);
+            // Git goes by the first line then.
+            if let Some(name) = self.first.clone() {
+                self.name_file(version, name, file);
+            }
+        } else if let Some(ids) = line.strip_prefix("index ") {
+            meta.index = Some(ids.to_string());
+            // The mode is here if it stays the same.
+            if let Some((_, mode)) = ids.split_once(' ') {
+                meta.kind = FileKind::from_mode(mode);
+            }
+        } else if let Some(mode) = line.strip_prefix("old mode ") {
+            meta.old_mode = Some(mode.to_string());
+        } else if let Some(mode) = line.strip_prefix("new mode ") {
+            meta.new_mode = Some(mode.to_string());
+        } else if let Some((old, new)) = line
+            .strip_prefix("mode ")
+            .and_then(|modes| modes.split_once("..").filter(|_| self.merged))
+        {
+            // The old one lists the mode in each parent.
+            meta.old_mode = Some(old.to_string());
+            meta.new_mode = Some(new.to_string());
+        } else if line.starts_with(BINARY_FILES) || line == BINARY_PATCH {
+            file.binary = true;
+        } else {
+            let others = ["similarity index ", "dissimilarity index "];
+            return others.iter().any(|start| line.starts_with(start));
+        }
+        true
+    }
+
+    /// Read the name after `---`, for the old `version` of the file, or the one after
+    /// `+++`, for the new one.
+    fn read_name(&mut self, version: usize, name: &str, file: &mut FileDiff) {
+        // GNU diff puts the time after a tab.
+        let raw = ParsedPath::read(name.split(['\t', '\r']).next().unwrap_or(name));
+        if raw.bytes == b"/dev/null" {
+            file.meta.status = [FileStatus::Added, FileStatus::Deleted][version];
+            return;
+        }
+        // `rename to` and the like have the name without a prefix.
+        let is_known = |name: &ParsedPath| self.names[version].as_ref() == Some(name);
+        if is_known(&raw) || (self.prefixes.is_none() && is_known(&raw.below())) {
+            return;
+        }
+        let name = match &self.prefixes {
+            Some(prefixes) => match raw.without(&prefixes[version]) {
+                Some(name) => name,
+                None => {
+                    // `git apply` takes off the first folder, whatever it is, and
+                    // ignores a name without one.
+                    self.odd.push(raw.clone());
+                    let below = raw.below();
+                    if below == raw {
+                        self.name(file);
+                        return;
+                    }
+                    below
+                }
+            },
+            None => without_letter(&raw),
+        };
+        self.name_file(version, name, file);
+    }
+
+    /// Take `name` for the old `version` of the file (0) or for the new one (1).
+    fn name_file(&mut self, version: usize, name: ParsedPath, file: &mut FileDiff) {
+        self.odd.extend(self.names[version].replace(name));
+        self.name(file);
+    }
+
+    /// Name `file` by the lines so far. They count for more than the first one. If not
+    /// all of them agree, the reader learns of each name, because it depends on the
+    /// program and its options which file it changes.
+    fn name(&self, file: &mut FileDiff) {
+        let [old, new] = &self.names;
+        if let Some(name) = new.as_ref().or(old.as_ref()) {
+            set_file_path(file, name.clone());
+        }
+        // `diff --git src/x lib/x` is a file that moved, if the lines below say so. A
+        // space in a name can make it unclear where the second one starts.
+        let line = |from: &ParsedPath, to: &ParsedPath| [&from.bytes[..], b" ", &to.bytes].concat();
+        let moved = match (&self.sides, old, new) {
+            (Some([from, to]), Some(old), Some(new)) => line(from, to) == line(old, new),
+            _ => false,
+        };
+        let first = self.first.iter().filter(|_| !moved);
+        let mut others: Vec<&str> = Vec::new();
+        for other in self.odd.iter().chain(old).chain(first) {
+            if other.bytes != file.path_bytes && !others.contains(&other.display.as_str()) {
+                others.push(&other.display);
+            }
+        }
+        file.meta.old_path = (!others.is_empty()).then(|| others.join(" → "));
+    }
+}
+
+/// `name` without `a/`, `b/`, or one of the other letters that git has for a version.
+fn without_letter(name: &ParsedPath) -> ParsedPath {
+    if name.first_folder().len() == 2 {
+        name.below()
+    } else {
+        name.clone()
+    }
+}
+
+/// Split the two names in a `diff --git` line. Git does not quote a name for a space,
+/// so if there are several, only the same name on both sides tells which one it is.
+fn split_names(names: &str) -> Option<[ParsedPath; 2]> {
+    let at = if let Some(body) = names.strip_prefix('"') {
+        names.len() - unquote_c_path_bytes(body).1.len()
+    } else if names.ends_with('"') {
+        names.find(" \"")?
+    } else {
+        let only = || names.find(' ').filter(|at| !names[at + 1..].contains(' '));
+        same_names(names).or_else(only)?
+    };
+    let new = names.get(at..)?.strip_prefix(' ')?;
+    Some([&names[..at], new].map(ParsedPath::read))
+}
+
+/// Where the space between two names is that are the same below their first folders.
+fn same_names(names: &str) -> Option<usize> {
+    let is_middle = |at: usize| names.as_bytes().get(at) == Some(&b' ');
+    let Some(first) = names.find('/') else {
+        let middle = names.len() / 2;
+        let same = is_middle(middle) && names[..middle] == names[middle + 1..];
+        return same.then_some(middle);
+    };
+    let mut before = first;
+    for (slash, _) in names.match_indices('/').skip(1) {
+        let new = &names[slash + 1..];
+        let at = first + 1 + new.len();
+        // No slash may come between, or that one would end the first folder.
+        if before < at && at < slash && is_middle(at) && names[first + 1..at] == *new {
+            return Some(at);
+        }
+        before = slash;
+    }
+    None
 }
 
 /// The parsed diff: an ordered list of changed files.
@@ -113,7 +405,20 @@ pub struct DiffModel {
     /// plain working-tree diff (which starts at `diff --git`). SGR already
     /// stripped; rendered as a header above the diff.
     pub preamble: Vec<String>,
+    /// Lines after the last file that are not part of a diff.
+    pub epilogue: Vec<String>,
 }
+
+/// Starts the line that git prints in place of the changes to a binary file.
+pub const BINARY_FILES: &str = "Binary files ";
+
+/// What git prints instead in a patch that can be applied.
+const BINARY_PATCH: &str = "GIT binary patch";
+
+/// Starts a line that revu marked in a diff from git: one that git recognized as moved
+/// (see [`without_git_colors`]), or a `Binary files` line with the text of the file
+/// below it (see `vcs/uncover.rs`). Git itself starts no line like this.
+pub const MARK: char = '\u{1}';
 
 /// Parse unified diff text (as produced by `git diff`) into a [`DiffModel`].
 ///
@@ -128,183 +433,157 @@ pub fn parse_unified_diff(text: &str) -> DiffModel {
     build_model(text.lines().map(|line| (line.to_string(), false)))
 }
 
-/// Like [`parse_unified_diff`], but ANSI-aware: it strips SGR escape sequences
-/// from each line to recover clean content/kind, AND inspects the SGR colors to
-/// detect git's `--color-moved` classification, setting [`DiffLine::moved`].
+/// Like [`parse_unified_diff`], but it takes out colors, and reads from them which
+/// lines git's `--color-moved` recognized as moved. See [`codes_indicate_move`].
 ///
-/// On plain (zero-ANSI) input this behaves exactly like [`parse_unified_diff`]
-/// (all `moved = false`), so it is safe to route arbitrary pager/patch stdin
-/// through it. See [`codes_indicate_move`] for the move-color heuristic.
+/// A file can contain color codes too, and its author may want them to go unnoticed.
+/// They stay in a diff that has no colors of its own, and [`reveal_invisible`] shows
+/// them. When another program colored the diff, nobody can tell whose codes they are.
 pub fn parse_unified_diff_colored(text: &str) -> DiffModel {
-    build_model(text.lines().map(|raw| {
-        let (clean, codes) = strip_sgr(raw);
-        (clean, codes_indicate_move(&codes))
+    // Text from a file always comes after a sign, so it cannot start a line.
+    let colored = text.lines().any(|line| line.starts_with("\x1b["));
+    build_model(text.lines().map(|line| {
+        if let Some(marked) = line.strip_prefix(MARK) {
+            return (marked.to_string(), true);
+        }
+        if !colored {
+            return (line.to_string(), false);
+        }
+        let (clean, codes) = strip_sgr(line);
+        let moved = clean.starts_with(['+', '-']) && codes_indicate_move(&codes);
+        (clean, moved)
     }))
 }
 
-/// Shared parser core. Each input item is a `(clean_line, moved)` pair: the
-/// line with any ANSI already stripped, and whether its color marked it moved.
-/// `moved` is only honored on added/removed lines (context/headers are never
-/// moved). Keeping one core means the plain and colored parsers cannot drift.
-fn build_model<I: Iterator<Item = (String, bool)>>(lines: I) -> DiffModel {
+/// A diff without the colors that git puts around each line, given what `patch_args`
+/// in `vcs/git.rs` asks for. Only [`MARK`] is left of them. Color codes inside a line
+/// stay, because they are part of the file.
+pub fn without_git_colors(diff: &str) -> String {
+    let mut plain = String::with_capacity(diff.len());
+    for line in diff.split_inclusive('\n') {
+        let text = line.strip_suffix('\n').unwrap_or(line);
+        let text = text.strip_suffix('\r').unwrap_or(text);
+        let ending = &line[text.len()..];
+        let (mut rest, mut codes) = (text, Vec::new());
+        while let Some((parameters, after)) = split_sgr(rest) {
+            codes.extend(parameters);
+            rest = after;
+        }
+        if codes_indicate_move(&codes) && rest.starts_with(['+', '-']) {
+            plain.push(MARK);
+        }
+        // Nothing colors the `---` and `+++` of a header, so without a color in front,
+        // these are not lines of a file but its name, where a tab can follow the last code.
+        let is_changed = rest.starts_with(['+', '-']) && !codes.is_empty();
+        if is_changed || rest.starts_with([' ', '\\']) {
+            plain.push_str(rest.strip_suffix("\x1b[m").unwrap_or(rest));
+        } else {
+            plain.push_str(&strip_sgr(rest).0);
+        }
+        plain.push_str(ending);
+    }
+    plain
+}
+
+/// Shared parser core. Each input item is a `(clean_line, marked)` pair: the
+/// line with any ANSI already stripped, and whether its color or a [`MARK`] says that
+/// it was moved. On a `Binary files` line, a mark says that the text of the file
+/// follows. Keeping one core means the plain and colored parsers cannot drift.
+///
+/// A patch can come from anyone, and its reviewer must see what `git apply` would
+/// make of it, under the name of the file that it would change. So this takes a line
+/// for what git takes it for, and keeps one that means nothing to git as text.
+fn build_model<I: Iterator<Item = (String, bool)> + Clone>(lines: I) -> DiffModel {
+    let mut lines = lines.peekable();
     let mut files: Vec<FileDiff> = Vec::new();
     let mut cur_file: Option<FileDiff> = None;
     let mut cur_hunk: Option<Hunk> = None;
-    let mut hunk_remaining: Option<(usize, usize)> = None;
-    // Prefix columns per content line: 1 normally, one per parent in the
-    // combined diff (`@@@ ... @@@`) git prints for merges and conflicts.
-    let mut prefix_cols = 1usize;
-    // Metadata lines preceding the first file (the `git show` commit header).
-    let mut preamble: Vec<String> = Vec::new();
-    // Metadata preceding a later file in a multi-commit patch.
-    let mut pending_preamble: Vec<String> = Vec::new();
-    // Old-side path held between a generic `---` / `+++` header pair.
-    let mut pending_old_path: Option<ParsedPath> = None;
+    // How many lines the current hunk still lacks (see `parse_hunk_counts`).
+    let mut missing: Vec<usize> = Vec::new();
+    // Set while a line may describe the file. Below its header, a line such as
+    // `rename to` is only text, and must not give the changes another name.
+    let mut header: Option<Header> = None;
+    // Whether the current file is in the combined diff of a merge.
+    let mut merged = false;
+    // The name in the last `diff --git` line, or in the first of several with nothing
+    // that describes the file below them.
+    let mut first_name: Option<ParsedPath> = None;
+    // Whether names in a git header have a prefix that `git apply` takes off (`-p1`).
+    let mut prefixed = true;
+    // The lines since the last file that are not part of a diff: a commit header, a
+    // submodule, `Only in b: new.js`.
+    let mut text: Vec<String> = Vec::new();
 
-    for (line, moved) in lines {
+    while let Some((line, marked)) = lines.next() {
         // The no-newline marker belongs to the preceding source line even when
-        // that line completed the hunk's declared old/new counts.
-        if line == "\\ No newline at end of file" {
-            if let Some(previous) = cur_hunk.as_mut().and_then(|h| h.lines.last_mut()) {
+        // that line completed the hunk's declared old/new counts. Some programs
+        // translate it, so like git, go by its first two characters. Taken for a
+        // line of the file, it would push the last one out of the hunk.
+        if let Some(hunk) = cur_hunk.as_mut().filter(|_| line.starts_with("\\ ")) {
+            if let Some(previous) = hunk.lines.last_mut() {
                 previous.no_newline = true;
             }
             continue;
         }
 
         // Count-aware hunk termination lets a header-only generic patch start
-        // its next file without mistaking `--- path` for removed content.
-        if hunk_remaining == Some((0, 0)) {
-            flush_hunk(&mut cur_file, &mut cur_hunk);
-            hunk_remaining = None;
+        // its next file without mistaking `--- path` for removed content. In the
+        // combined diff of a merge, git can count wrong (with `-U0`), so there a hunk
+        // ends at the first line without a sign.
+        let is_complete = match missing.len() {
+            0..=2 => missing.iter().all(|count| *count == 0),
+            _ => !line.starts_with([' ', '+', '-']),
+        };
+        if is_complete {
+            flush_hunk(&mut cur_file, &mut cur_hunk, &mut text);
         }
 
-        // Combined hunks have no simple line count, so they end at the first line
-        // that cannot be content (every content line starts with ' ', '+', '-').
-        if prefix_cols > 1 && cur_hunk.is_some() && !line.starts_with([' ', '+', '-', '@']) {
-            flush_hunk(&mut cur_file, &mut cur_hunk);
-        }
-
-        let combined = line
-            .strip_prefix("diff --cc ")
-            .or_else(|| line.strip_prefix("diff --combined "));
-        if let Some(rest) = line.strip_prefix("diff --git ").or(combined) {
-            flush_hunk(&mut cur_file, &mut cur_hunk);
-            hunk_remaining = None;
-            if let Some(f) = cur_file.take() {
-                files.push(f);
+        if let Some((found, name)) = Header::start(&line, prefixed) {
+            flush_hunk(&mut cur_file, &mut cur_hunk, &mut text);
+            files.extend(cur_file.take());
+            merged = found.merged;
+            if !merged {
+                first_name = first_name.or_else(|| found.first.clone());
             }
-            // A combined header names one path, with no `a/`/`b/` prefixes.
-            let path = match combined {
-                Some(rest) => parse_path_token(rest, false)
-                    .unwrap_or_else(|| parsed_path(rest.as_bytes().to_vec(), false)),
-                None => parse_diff_git_path(rest),
-            };
-            cur_file = Some(FileDiff {
-                path: path.display,
-                path_bytes: path.bytes,
-                binary: false,
-                meta: FileMeta::default(),
-                hunks: Vec::new(),
-                preamble: take_trimmed(&mut pending_preamble),
-                reviewed: false,
-                left_out: false,
-            });
-            pending_old_path = None;
-        } else if cur_hunk.is_none()
-            && line.starts_with("commit ")
-            && (cur_file.is_some() || !files.is_empty())
+            header = Some(found);
+            cur_file = Some(FileDiff::new(name, take_trimmed(&mut text)));
+        } else if let Some(counts) =
+            parse_hunk_counts(&line).filter(|counts| merged || counts.len() == 2)
         {
-            if let Some(f) = cur_file.take() {
-                files.push(f);
-            }
-            // Keep an earlier commit that had no diff (a merge in `git log -p`):
-            // its header is still waiting here, already ending in a blank line.
-            pending_preamble.push(line);
-            pending_old_path = None;
-        } else if line.starts_with("Binary files ") {
-            if let Some(f) = cur_file.as_mut() {
-                f.binary = true;
-            }
-        } else if line.starts_with("@@") {
-            flush_hunk(&mut cur_file, &mut cur_hunk);
-            hunk_remaining = parse_hunk_counts(&line);
-            prefix_cols = line.bytes().take_while(|b| *b == b'@').count().max(2) - 1;
+            flush_hunk(&mut cur_file, &mut cur_hunk, &mut text);
+            missing = counts;
             cur_hunk = Some(Hunk {
-                header: line.clone(),
+                header: line,
                 lines: Vec::new(),
             });
-        } else if cur_hunk.is_none() && line.starts_with("--- ") {
-            // A generic patch has no `diff --git` delimiter. If the current
-            // file already owns hunks, this header starts the next file.
-            if cur_file.as_ref().is_some_and(|f| !f.hunks.is_empty()) {
-                files.push(cur_file.take().expect("checked above"));
-            }
-            let git_header = cur_file.is_some();
-            pending_old_path = parse_path_token(&line[4..], git_header);
-            match (cur_file.as_mut(), pending_old_path.as_ref()) {
-                (Some(f), Some(path)) => set_file_path(f, path.clone()),
-                (Some(f), None) => f.meta.status = FileStatus::Added,
-                (None, _) => {}
-            }
-        } else if cur_hunk.is_none() && line.starts_with("+++ ") {
-            let git_header = cur_file.is_some();
-            let new_path = parse_path_token(&line[4..], git_header);
-            if cur_file.is_none() {
-                let status = match (&pending_old_path, &new_path) {
-                    (None, _) => FileStatus::Added,
-                    (_, None) => FileStatus::Deleted,
-                    _ => FileStatus::Modified,
-                };
-                let path = new_path.clone().or_else(|| pending_old_path.clone());
-                if let Some(path) = path {
-                    cur_file = Some(FileDiff {
-                        path: path.display,
-                        path_bytes: path.bytes,
-                        binary: false,
-                        meta: FileMeta {
-                            status,
-                            ..FileMeta::default()
-                        },
-                        hunks: Vec::new(),
-                        preamble: take_trimmed(&mut pending_preamble),
-                        reviewed: false,
-                        left_out: false,
-                    });
-                }
-            } else if let Some(f) = cur_file.as_mut() {
-                match new_path {
-                    Some(path) => set_file_path(f, path),
-                    None => f.meta.status = FileStatus::Deleted,
-                }
-            }
-            pending_old_path = None;
-        } else if cur_hunk.is_none()
-            && (line.starts_with("rename to ") || line.starts_with("copy to "))
+            header = None;
+        } else if line.starts_with("--- ")
+            // Lines of a file can look like this too, but then two of them complete the
+            // hunk. Git does not know the header of a merge.
+            && (cur_hunk.is_none() || missing != [1, 1])
+            && (header.is_none() || merged)
+            && next_starts_with(&lines, &["+++ ", "@@ -"])
         {
-            let rest = line
-                .strip_prefix("rename to ")
-                .or_else(|| line.strip_prefix("copy to "))
-                .expect("prefix checked");
-            if let (Some(f), Some(path)) = (cur_file.as_mut(), parse_path_token(rest, false)) {
-                set_file_path(f, path);
-            }
-        } else if cur_hunk.is_none() && cur_file.is_some() {
-            if let Some(f) = cur_file.as_mut() {
-                parse_extended_header(&line, &mut f.meta);
-            }
+            // A generic patch has no `diff --git` line, so its next file starts here.
+            flush_hunk(&mut cur_file, &mut cur_hunk, &mut text);
+            files.extend(cur_file.take());
+            let (next, _) = lines.next().expect("checked above");
+            let unnamed = ParsedPath::new(b"/dev/null".to_vec());
+            let mut file = FileDiff::new(unnamed, take_trimmed(&mut text));
+            // If it has a name without a folder, git takes nothing off the names in the
+            // rest of the text either (`-p0`).
+            prefixed &= next
+                .split('\t')
+                .next()
+                .is_some_and(|name| name.contains('/'));
+            name_generic_file(&mut file, &line[4..], &next[4..], prefixed);
+            cur_file = Some(file);
+            header = None;
+            merged = false;
+            first_name = None;
         } else if let Some(hunk) = cur_hunk.as_mut() {
-            // Inside a hunk, classify by the first character. The `---`/`+++`
-            // file headers never reach here because they appear before the
-            // first `@@`, when `cur_hunk` is still `None`.
-            let (kind, content) = match line.chars().next() {
-                _ if prefix_cols > 1 => split_combined_line(&line, prefix_cols),
-                Some('+') => (LineKind::Add, line[1..].to_string()),
-                Some('-') => (LineKind::Remove, line[1..].to_string()),
-                Some(' ') => (LineKind::Context, line[1..].to_string()),
-                // e.g. "\ No newline at end of file" — keep as context.
-                _ => (LineKind::Context, line.clone()),
-            };
-            let moved = moved && matches!(kind, LineKind::Add | LineKind::Remove);
+            let (kind, content) = split_signs(&line, &mut missing);
+            let moved = marked && kind != LineKind::Context;
             hunk.lines.push(DiffLine {
                 kind,
                 content,
@@ -313,75 +592,132 @@ fn build_model<I: Iterator<Item = (String, bool)>>(lines: I) -> DiffModel {
                 no_newline: false,
                 loaded: false,
             });
-            if let Some((old, new)) = hunk_remaining.as_mut() {
-                match hunk.lines.last().expect("just pushed").kind {
-                    LineKind::Context => {
-                        *old = old.saturating_sub(1);
-                        *new = new.saturating_sub(1);
-                    }
-                    LineKind::Remove => *old = old.saturating_sub(1),
-                    LineKind::Add => *new = new.saturating_sub(1),
+        } else if let Some(file) = cur_file.as_mut().and_then(|file| {
+            let belongs = header.as_mut()?.read(&line, file);
+            belongs.then_some(file)
+        }) {
+            if line == BINARY_PATCH || line.starts_with(BINARY_FILES) && !marked {
+                // Nothing else belongs to this file.
+                header = None;
+                files.extend(cur_file.take());
+                if line == BINARY_PATCH {
+                    skip_encoded(&mut lines);
+                }
+            } else if !merged && !line.starts_with(BINARY_FILES) {
+                // After a `diff --git` line with nothing below it, git stays with its
+                // name, unless the next header has names in other lines.
+                let unnamed = |header: &Header| header.names == [None, None];
+                let borrows = header.as_ref().is_some_and(unnamed);
+                let name = first_name.take().filter(|_| borrows);
+                if let Some(name) = name.filter(|name| name.bytes != file.path_bytes) {
+                    file.meta.old_path.get_or_insert_with(|| file.path.clone());
+                    set_file_path(file, name);
                 }
             }
-        } else if files.is_empty() && cur_file.is_none() {
-            // Before the first file: leading metadata (the `git show` commit
-            // header). Anything here is preamble, not diff content.
-            preamble.push(line);
-        } else if cur_file.is_none() {
-            pending_preamble.push(line);
+        } else {
+            header = None;
+            if !line.trim().is_empty() || !text.is_empty() {
+                files.extend(cur_file.take());
+                text.push(line);
+            }
         }
     }
 
-    flush_hunk(&mut cur_file, &mut cur_hunk);
-    if let Some(f) = cur_file.take() {
-        files.push(f);
-    }
-    // Drop the blank line(s) git puts between the message and the first diff.
-    while preamble.last().is_some_and(|l| l.trim().is_empty()) {
-        preamble.pop();
-    }
-    DiffModel { files, preamble }
-}
-
-/// Record a git extended header line (`new file mode`, `rename from`, ...).
-/// Lines with no file-level meaning (`similarity`) are ignored.
-fn parse_extended_header(line: &str, meta: &mut FileMeta) {
-    if line.starts_with("new file mode ") {
-        meta.status = FileStatus::Added;
-    } else if line.starts_with("deleted file mode ") {
-        meta.status = FileStatus::Deleted;
-    } else if let Some(ids) = line.strip_prefix("index ") {
-        meta.index = Some(ids.to_string());
-    } else if let Some(mode) = line.strip_prefix("old mode ") {
-        meta.old_mode = Some(mode.to_string());
-    } else if let Some(mode) = line.strip_prefix("new mode ") {
-        meta.new_mode = Some(mode.to_string());
-    } else if let Some(path) = line.strip_prefix("rename from ") {
-        meta.status = FileStatus::Renamed;
-        meta.old_path = parse_path_token(path, false).map(|p| p.display);
-    } else if let Some(path) = line.strip_prefix("copy from ") {
-        meta.status = FileStatus::Copied;
-        meta.old_path = parse_path_token(path, false).map(|p| p.display);
+    flush_hunk(&mut cur_file, &mut cur_hunk, &mut text);
+    files.extend(cur_file.take());
+    // The text above the first file is about the whole diff.
+    let preamble = match files.first_mut() {
+        Some(first) => std::mem::take(&mut first.preamble),
+        None => take_trimmed(&mut text),
+    };
+    DiffModel {
+        files,
+        preamble,
+        epilogue: take_trimmed(&mut text),
     }
 }
 
-/// Split a combined-diff content line into its kind and text. Each of the
-/// leading `cols` columns compares the result with one parent; a line missing
-/// from the result has a `-`, and a line new to any parent has a `+`.
-fn split_combined_line(line: &str, cols: usize) -> (LineKind, String) {
-    let markers = line
+/// Name a file of a generic patch, which has only the lines with `---` and `+++`. In
+/// front, both have what stands for the version: `a/`, or one of two folders that were
+/// compared. If the rest differs, the reader learns of both names.
+fn name_generic_file(file: &mut FileDiff, old: &str, new: &str, prefixed: bool) {
+    let mut header = Header {
+        prefixes: Some([Vec::new(), Vec::new()]),
+        ..Header::default()
+    };
+    header.read_name(0, old, file);
+    header.read_name(1, new, file);
+    let is_quoted = new.starts_with('"');
+    let [Some(old), Some(new)] = &header.names else {
+        return;
+    };
+    if old.below() == new.below() {
+        file.meta.old_path = None;
+        return;
+    }
+    // Git takes the old name if the new one only has something added, as in `x.new`, but
+    // not if that one is in quotes.
+    let is_longer = match (prefixed, old.first_folder()) {
+        (true, b"") => false,
+        (true, _) => new.below().bytes.starts_with(&old.below().bytes),
+        (false, _) => new.bytes.starts_with(&old.bytes),
+    };
+    if is_longer && !is_quoted {
+        header.names.reverse();
+        header.name(file);
+    }
+}
+
+/// Skip what follows [`BINARY_PATCH`]: the new contents and the old ones, each up to an
+/// empty line. They are in base 85, which has no spaces.
+fn skip_encoded(lines: &mut Peekable<impl Iterator<Item = (String, bool)>>) {
+    for _ in 0..2 {
+        let is_size = |line: &str| line.starts_with("literal ") || line.starts_with("delta ");
+        if lines.next_if(|(line, _)| is_size(line)).is_some() {
+            let is_data = |line: &str| !line.is_empty() && !line.contains(' ');
+            while lines.next_if(|(line, _)| is_data(line)).is_some() {}
+            lines.next_if(|(line, _)| line.is_empty());
+        }
+    }
+}
+
+/// Whether each of the next lines starts with its part of `starts`.
+fn next_starts_with(
+    lines: &(impl Iterator<Item = (String, bool)> + Clone),
+    starts: &[&str],
+) -> bool {
+    let mut next = lines.clone();
+    let mut line_starts_with =
+        |start: &&str| next.next().is_some_and(|(line, _)| line.starts_with(start));
+    starts.iter().all(&mut line_starts_with)
+}
+
+/// Split a line of a hunk into its kind and text, and take it off what is `missing`.
+/// It has a sign for each old version: `-` if only that one has the line, and `+` if
+/// that one lacks it.
+fn split_signs(line: &str, missing: &mut [usize]) -> (LineKind, String) {
+    let signs = line
         .bytes()
-        .take(cols)
+        .take(missing.len() - 1)
         .take_while(|b| matches!(b, b' ' | b'+' | b'-'))
         .count();
-    let (prefix, content) = line.split_at(markers);
-    let kind = if prefix.contains('-') {
+    let (signs, content) = line.split_at(signs);
+    let kind = if signs.contains('-') {
         LineKind::Remove
-    } else if prefix.contains('+') {
+    } else if signs.contains('+') {
         LineKind::Add
     } else {
         LineKind::Context
     };
+    for (version, count) in missing.iter_mut().enumerate() {
+        // The new version is the last one, and has no sign.
+        let sign = signs.as_bytes().get(version).unwrap_or(&b' ');
+        let has_line = match kind {
+            LineKind::Remove => *sign == b'-',
+            LineKind::Add | LineKind::Context => *sign != b'+',
+        };
+        *count = count.saturating_sub(usize::from(has_line));
+    }
     (kind, content.to_string())
 }
 
@@ -392,25 +728,62 @@ fn take_trimmed(lines: &mut Vec<String>) -> Vec<String> {
     std::mem::take(lines)
 }
 
-fn parse_hunk_counts(header: &str) -> Option<(usize, usize)> {
-    let mut parts = header.split_whitespace();
-    parts.next().filter(|part| *part == "@@")?;
-    let old = parse_range_count(parts.next()?, '-')?;
-    let new = parse_range_count(parts.next()?, '+')?;
-    Some((old, new))
-}
-
-fn parse_range_count(range: &str, prefix: char) -> Option<usize> {
-    let range = range.strip_prefix(prefix)?;
-    match range.split_once(',') {
-        Some((_, count)) => count.parse().ok(),
-        None => Some(1),
+/// How many lines of each version a hunk has: `@@ -1,2 +1,3 @@` has 2 and 3. The
+/// combined diff of a merge has an old version per parent: `@@@ -1,2 -1,2 +1,4 @@@`.
+/// `None` for any line that git would not take for the header of a hunk.
+fn parse_hunk_counts(header: &str) -> Option<Vec<usize>> {
+    let versions = header.bytes().take_while(|b| *b == b'@').count();
+    if versions < 2 {
+        return None;
     }
+    let (marks, rest) = header.split_at(versions);
+    let (ranges, _) = rest.strip_prefix(' ')?.split_once(&format!(" {marks}"))?;
+    let count = |(version, range): (usize, &str)| {
+        let sign = if version + 1 == versions { '+' } else { '-' };
+        let range = range.strip_prefix(sign)?;
+        let (start, count) = range.split_once(',').unwrap_or((range, "1"));
+        let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+        (digits(start) && digits(count)).then(|| count.parse().ok())?
+    };
+    let counts: Vec<usize> = ranges
+        .split(' ')
+        .enumerate()
+        .map(count)
+        .collect::<Option<_>>()?;
+    (counts.len() == versions).then_some(counts)
 }
 
-/// What to tell the reviewer about a file that git calls binary. The author of a
-/// change can make git say so, to hide code from the diff.
-pub fn binary_note(file: &FileDiff) -> Option<&'static str> {
+/// What happened to the file as a whole, e.g. `(renamed, mode 100644 → 100755)`.
+/// `None` for an ordinary edit.
+pub fn file_note(file: &FileDiff) -> Option<String> {
+    let mut notes: Vec<String> = Vec::new();
+    match file.meta.status {
+        // The path that a link leads to would pass for the text of a file.
+        FileStatus::Modified if file.meta.kind == FileKind::SymbolicLink => {
+            notes.push("symbolic link".to_string());
+        }
+        FileStatus::Modified => {}
+        FileStatus::Added => notes.push(
+            match file.meta.kind {
+                FileKind::File => "new file",
+                FileKind::SymbolicLink => "new symbolic link",
+                FileKind::Repository => "new repository",
+            }
+            .to_string(),
+        ),
+        FileStatus::Deleted => notes.push("deleted".to_string()),
+        FileStatus::Renamed => notes.push("renamed".to_string()),
+        FileStatus::Copied => notes.push("copied".to_string()),
+    }
+    if let (Some(old), Some(new)) = (&file.meta.old_mode, &file.meta.new_mode) {
+        notes.push(format!("mode {old} → {new}"));
+    }
+    (!notes.is_empty()).then(|| format!("({})", notes.join(", ")))
+}
+
+/// What to tell the reviewer when the diff does not have a file's contents. The
+/// author of a change can make git call a file binary, to hide code from the diff.
+pub fn contents_note(file: &FileDiff) -> Option<&'static str> {
     const USUAL: &[&str] = &[
         "7z", "a", "avi", "avif", "bin", "bmp", "br", "bz2", "class", "db", "dll", "doc", "docx",
         "dylib", "eot", "exe", "flac", "gif", "gz", "heic", "icns", "ico", "jar", "jpeg", "jpg",
@@ -418,6 +791,9 @@ pub fn binary_note(file: &FileDiff) -> Option<&'static str> {
         "ppt", "pptx", "psd", "pyc", "so", "sqlite", "sqlite3", "tar", "tgz", "tif", "tiff", "ttf",
         "wasm", "wav", "webm", "webp", "woff", "woff2", "xls", "xlsx", "xz", "zip", "zst",
     ];
+    if file.meta.kind == FileKind::Repository {
+        return Some("(a git repository of its own: its files are not shown here)");
+    }
     if !file.binary {
         return None;
     }
@@ -433,8 +809,8 @@ pub fn binary_note(file: &FileDiff) -> Option<&'static str> {
 }
 
 /// Strip ANSI SGR (`ESC [ ... m`) color sequences from `line`, returning the
-/// clean text and the numeric SGR parameters encountered (e.g. `[1, 36]` for
-/// bold cyan). `ESC [ ... K`, which some tools print after a color, goes too.
+/// clean text and the numeric SGR parameters before it (e.g. `[1, 36]` for bold
+/// cyan). `ESC [ ... K`, which some tools print after a color, goes too.
 ///
 /// Any other escape sequence stays: it is not coloring but part of the text, and
 /// dropping it could hide something. [`reveal_invisible`] makes it harmless.
@@ -445,24 +821,31 @@ pub(crate) fn strip_sgr(line: &str) -> (String, Vec<u16>) {
     while let Some(at) = rest.find("\x1b[") {
         let (before, sequence) = rest.split_at(at);
         clean.push_str(before);
-        let body = &sequence[2..];
-        let end = body.find(|c: char| !(c.is_ascii_digit() || matches!(c, ';' | ':')));
-        let last = end.map(|end| (end, body.as_bytes()[end]));
-        match last {
-            Some((end, last @ (b'm' | b'K'))) => {
-                if last == b'm' {
-                    codes.extend(body[..end].split(';').filter_map(|p| p.parse::<u16>().ok()));
-                }
-                rest = &body[end + 1..];
+        if let Some((parameters, after)) = split_sgr(sequence) {
+            // Further on they can come from a file, and must not make code look moved.
+            if clean.is_empty() {
+                codes.extend(parameters);
             }
-            _ => {
-                clean.push_str("\x1b[");
-                rest = body;
-            }
+            rest = after;
+        } else {
+            clean.push_str("\x1b[");
+            rest = &sequence[2..];
         }
     }
     clean.push_str(rest);
     (clean, codes)
+}
+
+/// Split a color sequence off the start of `text`: its parameters, and what follows.
+fn split_sgr(text: &str) -> Option<(Vec<u16>, &str)> {
+    let body = text.strip_prefix("\x1b[")?;
+    let end = body.find(|c: char| !(c.is_ascii_digit() || matches!(c, ';' | ':')))?;
+    let (parameters, rest) = body.split_at(end);
+    if let Some(rest) = rest.strip_prefix('m') {
+        let parameters = parameters.split(';').filter_map(|p| p.parse().ok());
+        return Some((parameters.collect(), rest));
+    }
+    Some((Vec::new(), rest.strip_prefix('K')?))
 }
 
 /// Decide whether an added/removed line's SGR colors mark it as part of a git
@@ -537,9 +920,14 @@ pub fn revealed(text: &str) -> String {
     shown
 }
 
+/// A path as a reviewer sees it. A tab is normal in code, but not here.
+pub fn shown_path(path: &str) -> String {
+    revealed(path).replace('\t', "<U+0009>")
+}
+
 /// Spell out deceptive characters, so that neither a reviewer nor an agent misses
 /// them. Paths stay as they are, because files are found by them; whoever shows
-/// one calls [`revealed`]. Run this before anything computes positions in a line.
+/// one calls [`shown_path`]. Run this before anything computes positions in a line.
 pub fn reveal_invisible(model: &mut DiffModel) {
     let reveal = |text: &mut String| {
         // The line ending of a file with Windows line endings.
@@ -550,7 +938,8 @@ pub fn reveal_invisible(model: &mut DiffModel) {
             *text = revealed(text);
         }
     };
-    model.preamble.iter_mut().for_each(reveal);
+    let around = model.preamble.iter_mut().chain(&mut model.epilogue);
+    around.for_each(reveal);
     for file in &mut model.files {
         file.preamble.iter_mut().for_each(reveal);
         for hunk in &mut file.hunks {
@@ -562,73 +951,25 @@ pub fn reveal_invisible(model: &mut DiffModel) {
     }
 }
 
-fn flush_hunk(file: &mut Option<FileDiff>, hunk: &mut Option<Hunk>) {
-    if let (Some(f), Some(h)) = (file.as_mut(), hunk.take()) {
-        f.hunks.push(h);
-    }
-}
-
-/// Extract the new-side path from the remainder of a `diff --git a/x b/x` line.
-/// This line is ambiguous for paths with spaces (no delimiter between the two
-/// sides), so it is only an initial guess: [`build_model`] overrides it with the
-/// unambiguous single-path `--- a/x` / `+++ b/x` header lines whenever they are
-/// present (every file with content changes has them). Handles git's C-quoting
-/// for the quoted form `diff --git "a/p" "b/p"`.
-fn parse_diff_git_path(rest: &str) -> ParsedPath {
-    if let Some(inner) = rest.strip_prefix('"') {
-        // Quoted form: the new side is the second quoted token. Find the close
-        // of the first quote (respecting `\"`), then parse the second quote.
-        if let Some(second) = rest[1..].find("\"b/").map(|i| &rest[1 + i..]) {
-            if let Some(path) = parse_path_token(second, true) {
-                return path;
-            }
-        }
-        // Single quoted token fallback (e.g. malformed/rename): decode it.
-        let inner = inner.strip_suffix('"').unwrap_or(inner);
-        return parsed_path(strip_ab_prefix_bytes(unquote_c_path_bytes(inner)), false);
-    }
-    match rest.split(' ').next_back() {
-        Some(b) => parsed_path(b.as_bytes().to_vec(), true),
-        None => parsed_path(rest.as_bytes().to_vec(), false),
-    }
-}
-
-/// Extract a clean file path from a `--- ` / `+++ ` header remainder (the text
-/// after the 4-char prefix). Handles git's C-quoting (paths with spaces, quotes,
-/// or non-ASCII bytes) and strips the `a/`/`b/` prefix. Returns `None` for
-/// `/dev/null` (the add/delete side, which carries no real path).
-fn parse_path_token(rest: &str, strip_git_prefix: bool) -> Option<ParsedPath> {
-    // git diff emits no trailing timestamp, but `diff -u` appends `\t<time>`;
-    // drop it defensively. A literal tab cannot appear unquoted in a real path.
-    let rest = rest.split('\t').next().unwrap_or(rest);
-    let bytes = if let Some(inner) = rest.strip_prefix('"') {
-        unquote_c_path_bytes(inner.strip_suffix('"').unwrap_or(inner))
-    } else {
-        rest.as_bytes().to_vec()
+/// Put a finished hunk into its file. Without one, nobody knows what it changes, so its
+/// lines are only text.
+fn flush_hunk(file: &mut Option<FileDiff>, hunk: &mut Option<Hunk>, text: &mut Vec<String>) {
+    let Some(hunk) = hunk.take() else {
+        return;
     };
-    if bytes == b"/dev/null" {
-        return None;
+    if let Some(file) = file {
+        file.hunks.push(hunk);
+        return;
     }
-    Some(parsed_path(bytes, strip_git_prefix))
-}
-
-fn parsed_path(bytes: Vec<u8>, strip_git_prefix: bool) -> ParsedPath {
-    let bytes = if strip_git_prefix {
-        strip_ab_prefix_bytes(bytes)
-    } else {
-        bytes
-    };
-    ParsedPath {
-        display: String::from_utf8_lossy(&bytes).into_owned(),
-        bytes,
+    text.push(hunk.header);
+    for line in hunk.lines {
+        let sign = match line.kind {
+            LineKind::Context => ' ',
+            LineKind::Add => '+',
+            LineKind::Remove => '-',
+        };
+        text.push(format!("{sign}{}", line.content));
     }
-}
-
-fn strip_ab_prefix_bytes(mut bytes: Vec<u8>) -> Vec<u8> {
-    if bytes.starts_with(b"a/") || bytes.starts_with(b"b/") {
-        bytes.drain(..2);
-    }
-    bytes
 }
 
 fn set_file_path(file: &mut FileDiff, path: ParsedPath) {
@@ -636,15 +977,19 @@ fn set_file_path(file: &mut FileDiff, path: ParsedPath) {
     file.path_bytes = path.bytes;
 }
 
-/// Decode a git C-quoted path body (the text inside the surrounding quotes).
+/// Decode a git C-quoted path, whose opening quote is already gone, and return it with
+/// what follows the closing one.
 /// git escapes `"`, `\`, the control chars (`\a \b \t \n \v \f \r`), and — when
 /// `core.quotepath` is on — high-bit bytes as `\ooo` octal. Bytes are rebuilt
 /// and lossily re-UTF-8'd, so multi-byte chars emitted as octal round-trip.
-fn unquote_c_path_bytes(body: &str) -> Vec<u8> {
+fn unquote_c_path_bytes(body: &str) -> (Vec<u8>, &str) {
     let bytes = body.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
+        if bytes[i] == b'"' {
+            return (out, &body[i + 1..]);
+        }
         if bytes[i] != b'\\' {
             out.push(bytes[i]);
             i += 1;
@@ -675,7 +1020,7 @@ fn unquote_c_path_bytes(body: &str) -> Vec<u8> {
         }
         i += 1;
     }
-    out
+    (out, "")
 }
 
 #[cfg(test)]
@@ -703,6 +1048,7 @@ mod tests {
         ] {
             assert_eq!(revealed(ordinary), ordinary);
         }
+        assert_eq!(shown_path("evil\t.js"), "evil<U+0009>.js");
     }
 
     #[test]
@@ -794,18 +1140,164 @@ Binary files a/img.png and b/img.png differ
 
     #[test]
     fn hidden_changes_are_pointed_out() {
-        let note = |path: &str, rest: &str| {
+        let note = |path: &str, mark: &str, rest: &str| {
             let text = format!(
-                "diff --git a/{path} b/{path}\nindex 1..2\nBinary files a/{path} and b/{path} differ\n{rest}"
+                "diff --git a/{path} b/{path}\nindex 1..2\n{mark}Binary files a/{path} and b/{path} differ\n{rest}"
             );
-            binary_note(&parse_unified_diff(&text).files[0]).unwrap()
+            contents_note(&parse_unified_diff_colored(&text).files[0]).unwrap()
         };
-        assert_eq!(note("img/logo.PNG", ""), "(binary file differs)");
+        assert_eq!(note("img/logo.PNG", "", ""), "(binary file differs)");
         for path in ["src/main.rs", "Makefile", "png", "a.png/run"] {
-            assert!(note(path, "").contains("changes hidden"), "{path}");
+            assert!(note(path, "", "").contains("changes hidden"), "{path}");
         }
         let body = "--- a/a.rs\n+++ b/a.rs\n@@ -0,0 +1 @@\n+x\n";
-        assert!(note("a.rs", body).contains("it is text"));
+        assert!(note("a.rs", "\u{1}", body).contains("it is text"));
+        // In a patch from elsewhere, that is another change to the file.
+        for mark in ["", "\u{1b}[36m"] {
+            assert!(note("a.rs", mark, body).contains("changes hidden"));
+        }
+    }
+
+    /// Kind, content, and whether it was moved, of each changed line.
+    fn changes(model: &DiffModel) -> Vec<(char, &str, bool)> {
+        let hunks = model.files.iter().flat_map(|file| &file.hunks);
+        let lines = hunks.flat_map(|hunk| &hunk.lines);
+        let sign = |line: &DiffLine| match line.kind {
+            LineKind::Add => '+',
+            LineKind::Remove => '-',
+            LineKind::Context => ' ',
+        };
+        lines
+            .map(|line| (sign(line), line.content.as_str(), line.moved))
+            .collect()
+    }
+
+    #[test]
+    fn color_codes_in_a_file_neither_vanish_nor_make_its_code_look_moved() {
+        let header = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1,2 @@\n";
+        let plain = format!("{header} \u{1b}[31ma\u{1b}[m\n+\u{1b}[36mb\u{1b}[Kc\n");
+        let mut model = parse_unified_diff_colored(&plain);
+        reveal_invisible(&mut model);
+        assert_eq!(
+            changes(&model),
+            [
+                (' ', "<U+001B>[31ma<U+001B>[m", false),
+                ('+', "<U+001B>[36mb<U+001B>[Kc", false),
+            ]
+        );
+        // Colored by another program, it is anyone's guess whose codes they are.
+        let colored = format!(
+            "\u{1b}[1m{header} a\u{1b}[m\n\u{1b}[32m+\u{1b}[m\u{1b}[32mb\u{1b}[36mc\u{1b}[m\n"
+        );
+        let model = parse_unified_diff_colored(&colored);
+        assert_eq!(changes(&model), [(' ', "a", false), ('+', "bc", false)]);
+    }
+
+    #[test]
+    fn only_the_colors_of_git_are_taken_out() {
+        for (colored, plain) in [
+            (
+                "\u{1b}[1mdiff --git a/x b/x\u{1b}[m\n",
+                "diff --git a/x b/x\n",
+            ),
+            (
+                "\u{1b}[36m@@ -1 +1 @@\u{1b}[m f\u{1b}[m\n",
+                "@@ -1 +1 @@ f\n",
+            ),
+            (" a\u{1b}[m\r\n", " a\r\n"),
+            ("\u{1b}[32m+a\u{1b}[36mb\u{1b}[m\n", "+a\u{1b}[36mb\n"),
+            (
+                "\u{1b}[32m+\u{1b}[36mb\u{1b}[m\u{1b}[m\n",
+                "+\u{1b}[36mb\u{1b}[m\n",
+            ),
+            ("\u{1b}[1;35m-a\u{1b}[m", "\u{1}-a"),
+            ("\u{1b}[36m+\u{1b}[m\n", "\u{1}+\n"),
+            ("+++ b/x y\u{1b}[m\t\n", "+++ b/x y\t\n"),
+            (
+                "\u{1b}[31m--- a/x\u{1b}[m\t\u{1b}[m\n",
+                "--- a/x\u{1b}[m\t\n",
+            ),
+        ] {
+            assert_eq!(without_git_colors(colored), plain);
+        }
+        let moved = "@@ -1 +1 @@\n\u{1}-\u{1b}[31ma\n\u{1}+b\n+c\n";
+        let model = parse_unified_diff_colored(&format!("--- a/x\n+++ b/x\n{moved}"));
+        assert_eq!(
+            changes(&model),
+            [('-', "\u{1b}[31ma", true), ('+', "b", true)]
+        );
+    }
+
+    #[test]
+    fn a_marker_in_any_language_does_not_push_a_line_out() {
+        let text =
+            "--- a/x\n+++ b/x\n@@ -1 +1,2 @@\n-a\n\\ Kein Zeilenumbruch\n+b\n\\ Keiner\n+c\n";
+        let model = parse_unified_diff(text);
+        assert_eq!(
+            changes(&model),
+            [('-', "a", false), ('+', "b", false), ('+', "c", false)]
+        );
+        let lines = &model.files[0].hunks[0].lines;
+        assert!(lines[0].no_newline && lines[1].no_newline && !lines[2].no_newline);
+    }
+
+    #[test]
+    fn a_binary_patch_is_pointed_out() {
+        let text = "diff --git a/x.rs b/x.rs\nindex 1..2 100644\nGIT binary patch\nliteral 2\n\
+                    JcmZQzVB`P-01f~N\n\ndelta 3\nKcmZQz\n\n-- \n2.43.0\n";
+        let model = parse_unified_diff(text);
+        assert_eq!(model.files.len(), 1);
+        assert!(contents_note(&model.files[0])
+            .unwrap()
+            .contains("changes hidden"));
+        assert_eq!(model.epilogue, ["-- ", "2.43.0"]);
+    }
+
+    #[test]
+    fn text_between_files_is_kept() {
+        let text = "1111111 one\ndiff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+x\n\n\
+                    2222222 two\nSubmodule lib 1..2:\n  > three\n\
+                    diff --git a/run b/run\nold mode 100644\nnew mode 100755\n\n\
+                    3333333 four\n\n    message\n\n\
+                    --- a/y\n+++ b/y\n@@ -1 +0,0 @@\n-y\n\
+                    @@@ -1 -1 +1 @@@\n++z\nBinary files a/z and b/z differ\nOnly in b: new.js\n\n";
+        let model = parse_unified_diff(text);
+        let preambles: Vec<_> = model.files.iter().map(|file| &file.preamble[..]).collect();
+        let submodule = ["2222222 two", "Submodule lib 1..2:", "  > three"];
+        let commit = ["3333333 four", "", "    message"];
+        assert_eq!(model.preamble, ["1111111 one"]);
+        assert_eq!(preambles, [&[] as &[&str], &submodule, &commit]);
+        // Git knows the first line of these only in a merge.
+        let rest = [
+            "@@@ -1 -1 +1 @@@",
+            "++z",
+            "Binary files a/z and b/z differ",
+            "Only in b: new.js",
+        ];
+        assert_eq!(model.epilogue, rest);
+        assert!(model.files.iter().all(|file| !file.binary));
+    }
+
+    #[test]
+    fn a_mode_tells_links_and_repositories_from_files() {
+        let kind = |header: &str| {
+            let text = format!("diff --git a/x b/x\n{header}\n");
+            let file = parse_unified_diff(&text).files.remove(0);
+            (file.meta.kind, contents_note(&file).is_some())
+        };
+        let (link, repository) = (FileKind::SymbolicLink, FileKind::Repository);
+        for (mode, expected) in [
+            ("100755", (FileKind::File, false)),
+            ("120000", (link, false)),
+            ("160000", (repository, true)),
+        ] {
+            assert_eq!(kind(&format!("new file mode {mode}\nindex 0..1")), expected);
+            assert_eq!(
+                kind(&format!("deleted file mode {mode}\nindex 1..0")),
+                expected
+            );
+            assert_eq!(kind(&format!("index 1..2 {mode}")), expected);
+        }
     }
 
     #[test]
@@ -843,9 +1335,145 @@ diff --git a/gone file b/gone file
 ";
         assert_eq!(parse_unified_diff(deleted).files[0].path, "gone file");
 
+        // An empty, binary, or merely executable file has nothing but this line.
+        for (names, path) in [
+            (
+                "a/my dir/my logo.png b/my dir/my logo.png",
+                "my dir/my logo.png",
+            ),
+            ("a/x b/x b/x b/x", "x b/x"),
+            (r#""a/x\"b/\303\251" "b/x\"b/\303\251""#, "x\"b/é"),
+            ("a/x b/x", "x"),
+        ] {
+            let text = format!("diff --git {names}\nnew file mode 100644\nindex 0..1\n");
+            assert_eq!(parse_unified_diff(&text).files[0].path, path);
+        }
+
         let non_utf8 = "diff --git \"a/bad\\377\" \"b/bad\\377\"\n--- \"a/bad\\377\"\n+++ \"b/bad\\377\"\n@@ -1 +1 @@\n-a\n+b\n";
         let file = &parse_unified_diff(non_utf8).files[0];
         assert_eq!(file.path_bytes, b"bad\xff");
+    }
+
+    /// Each file's name, after the other names that the patch has for it.
+    fn titles(patch: &str) -> Vec<String> {
+        let title = |file: FileDiff| match file.meta.old_path {
+            Some(others) => format!("{others} → {}", file.path),
+            None => file.path,
+        };
+        let files = parse_unified_diff(patch).files;
+        files.into_iter().map(title).collect()
+    }
+
+    #[test]
+    fn names_are_read_with_any_prefix() {
+        for (old_prefix, new_prefix) in [("a/", "b/"), ("i/", "w/"), ("", ""), ("old/", "new/")] {
+            for name in ["x", "a b", "b/x", "x b/x", "lib/a", " b"] {
+                let sides = [old_prefix, name, " ", new_prefix, name].concat();
+                let header = format!("diff --git {sides}\nindex 1..2 100644\n");
+                let more = format!("--- {old_prefix}{name}\t\n+++ {new_prefix}{name}\t\n");
+                assert_eq!(titles(&header), [name], "{header}");
+                assert_eq!(titles(&format!("{header}{more}")), [name], "{header}{more}");
+            }
+            for (old, new) in [
+                ("src/x", "lib/x"),
+                ("docs/a b.md", "a/a"),
+                ("a a", "b/x"),
+                ("x", "x.md"),
+            ] {
+                let patch = format!(
+                    "diff --git {old_prefix}{old} {new_prefix}{new}\nsimilarity index 90%\n\
+                     rename from {old}\nrename to {new}\nindex 1..2 100644\n\
+                     --- {old_prefix}{old}\t\n+++ {new_prefix}{new}\t\n"
+                );
+                assert_eq!(titles(&patch), [format!("{old} → {new}")], "{patch}");
+            }
+        }
+    }
+
+    /// Each of these patches is made to look like a change to another file, but
+    /// `git apply` changes `main.rs` with it.
+    #[test]
+    fn a_change_cannot_pose_as_one_to_another_file() {
+        const HUNK: &str = "@@ -1 +1 @@\n-safe\n+evil\n";
+        const MAIN: &str = "--- a/main.rs\n+++ b/main.rs\n";
+        const GIT_MAIN: &str = "diff --git a/main.rs b/main.rs\n";
+        const GIT_OTHER: &str = "diff --git a/x b/x\n";
+        for (patch, expected) in [
+            // Below its changes, nothing names a file any more.
+            (&[GIT_MAIN, MAIN, HUNK, "+++ b/x\n"], &["main.rs"][..]),
+            (&[GIT_MAIN, MAIN, HUNK, "rename to x\n"], &["main.rs"]),
+            // A line that git does not know does not make the next header part of the file.
+            (
+                &["--- a/x\n+++ b/x\n", HUNK, "@@ x @@\n", MAIN, HUNK],
+                &["b/x", "b/main.rs"],
+            ),
+            (
+                &["diff --cc x\n@@@ -1 -1 +1 @@@\n  a\n", MAIN, HUNK],
+                &["x", "b/main.rs"],
+            ),
+            (&["diff --cc x\n", MAIN, HUNK], &["x", "b/main.rs"]),
+            (&[GIT_OTHER, "x\n", MAIN, HUNK], &["x", "b/main.rs"]),
+            // The first line counts for less than the others.
+            (&[GIT_OTHER, MAIN, HUNK], &["x → main.rs"]),
+            (
+                &[GIT_OTHER, "+++ b/main.rs\n--- a/main.rs\n", HUNK],
+                &["x → main.rs"],
+            ),
+            (
+                &[GIT_OTHER, "copy to main.rs\n--- a/x\n", HUNK],
+                &["x → main.rs"],
+            ),
+            (
+                &[GIT_OTHER, "rename from y\nrename to main.rs\n", HUNK],
+                &["y → x → main.rs"],
+            ),
+            // Whatever the first folder is, it goes.
+            (
+                &[GIT_OTHER, "--- docs/main.rs\n+++ docs/main.rs\n", HUNK],
+                &["docs/main.rs → x → main.rs"],
+            ),
+            (
+                &[GIT_MAIN, "new file mode 100644\n+++ docs/main.rs\n"],
+                &["docs/main.rs → main.rs"],
+            ),
+            // It stays once a file above has none.
+            (
+                &[
+                    "--- x\n+++ x\n",
+                    HUNK,
+                    GIT_OTHER,
+                    "--- main.rs\n+++ main.rs\n",
+                    HUNK,
+                ],
+                &["x", "main.rs"],
+            ),
+            // The new name counts, unless it only has something added.
+            (
+                &["--- a/main.rs.md\n+++ b/main.rs\n", HUNK],
+                &["a/main.rs.md → b/main.rs"],
+            ),
+            (
+                &["--- a/main.rs\n+++ b/main.rs.md\n", HUNK],
+                &["b/main.rs.md → a/main.rs"],
+            ),
+            // Without other names, that of an empty header above counts.
+            (
+                &[GIT_MAIN, GIT_OTHER, "index 1..2\n", HUNK],
+                &["main.rs", "x → main.rs"],
+            ),
+            (
+                &[GIT_MAIN, GIT_OTHER, "index 1..2\nGIT binary patch\n"],
+                &["main.rs", "x → main.rs"],
+            ),
+            (
+                &[GIT_OTHER, GIT_MAIN, "deleted file mode 100644\n"],
+                &["x", "main.rs"],
+            ),
+        ] as [(&[&str], &[&str]); 18]
+        {
+            let patch = patch.concat();
+            assert_eq!(titles(&patch), expected, "{patch}");
+        }
     }
 
     #[test]
@@ -1115,6 +1743,40 @@ index 1111111..2222222 100644
         assert_eq!(
             lines(1),
             vec![(LineKind::Remove, "a"), (LineKind::Add, " b")]
+        );
+    }
+
+    /// With `-U0`, git counts a line too few in this merge. It must not vanish.
+    #[test]
+    fn a_merge_that_git_counts_wrong_keeps_all_its_lines() {
+        let model = parse_unified_diff(
+            "diff --cc f\nindex 1,2..3\nmode 100644,100644..100755\n--- a/f\n+++ b/f\n\
+             @@@ -5,0 -6,1 +6,3 @@@\n++<<<<<<< HEAD\n ++ y\n++=======\n+ a\n -a\n\
+             * Unmerged path g\n",
+        );
+        assert_eq!(
+            changes(&model),
+            [
+                ('+', "<<<<<<< HEAD", false),
+                ('+', "+ y", false),
+                ('+', "=======", false),
+                ('+', "a", false),
+                ('-', "a", false),
+            ]
+        );
+        let meta = &model.files[0].meta;
+        assert_eq!(meta.old_mode.as_deref(), Some("100644,100644"));
+        assert_eq!(meta.new_mode.as_deref(), Some("100755"));
+        assert_eq!(model.epilogue, ["* Unmerged path g"]);
+    }
+
+    #[test]
+    fn a_patch_without_a_header_is_shown_as_text() {
+        let text = "@@ -1 +1 @@\n-a\n+b\n+c";
+        let model = parse_unified_diff(text);
+        assert_eq!(
+            (model.files.len(), model.preamble.join("\n")),
+            (0, text.into())
         );
     }
 

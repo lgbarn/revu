@@ -12,7 +12,7 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use super::uncover;
 use super::{DiffOptions, VcsAdapter};
-use crate::diff::FileDiff;
+use crate::diff::{without_git_colors, FileDiff};
 
 /// Talks to git by shelling out via argument vectors. There is no shell
 /// interpolation anywhere: every argument is passed as a discrete vector
@@ -30,8 +30,10 @@ pub struct GitAdapter {
 /// change it: an external diff tool replaces the patch entirely, and
 /// `diff.noprefix` / `diff.mnemonicPrefix` / `diff.relative` alter the paths.
 ///
-/// - `color.ui=always` and `--color-moved=zebra` mark moved blocks with fixed
-///   colors, which `parse_unified_diff_colored` reads and strips.
+/// - `color.diff=always` and `--color-moved=zebra` mark moved blocks with fixed
+///   colors, which [`without_git_colors`] reads and strips. It needs a color on each
+///   changed line, none on a header, and no other colors inside of a line, hence
+///   `color.diff.meta` and `--ws-error-highlight=none`.
 /// - `--no-textconv` shows the file itself. With a converter, the repository picks
 ///   (in `.gitattributes`) which of the user's own ones prints something else.
 /// - `--unified=100000` loads the whole file as context. The renderer folds
@@ -39,8 +41,9 @@ pub struct GitAdapter {
 fn patch_args(command: &[&str]) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
     for setting in [
-        "color.ui=always",
+        "color.diff=always",
         "core.quotepath=true",
+        "color.diff.meta=normal",
         "color.diff.old=red",
         "color.diff.new=green",
         "color.diff.oldMoved=magenta",
@@ -61,6 +64,7 @@ fn patch_args(command: &[&str]) -> Vec<String> {
             "--src-prefix=a/",
             "--dst-prefix=b/",
             "--color-moved=zebra",
+            "--ws-error-highlight=none",
             "--unified=100000",
         ]
         .map(str::to_string),
@@ -96,6 +100,34 @@ fn pathbuf_from_git_line(mut bytes: Vec<u8>) -> Result<PathBuf> {
 #[cfg(windows)]
 fn null_device() -> &'static str {
     "NUL"
+}
+
+/// The patch for a new path that `git diff --no-index` takes for a directory: a link
+/// to one, given its `target`, or a repository of its own.
+fn new_directory(path: &OsStr, target: Option<&Path>) -> String {
+    let path = path.as_encoded_bytes();
+    let path = path.strip_suffix(b"/").unwrap_or(path);
+    // Any path can be written this way, as git does for unusual ones.
+    let escaped: String = path
+        .iter()
+        .map(|&byte| match byte {
+            b'"' | b'\\' => format!("\\{}", byte as char),
+            b' '..=b'~' => char::from(byte).to_string(),
+            _ => format!("\\{byte:03o}"),
+        })
+        .collect();
+    let mode = if target.is_some() { "120000" } else { "160000" };
+    let mut patch = format!("diff --git \"a/{escaped}\" \"b/{escaped}\"\nnew file mode {mode}\n");
+    if let Some(target) = target {
+        let target = target.to_string_lossy();
+        let count = target.split('\n').count();
+        let lines = target.replace('\n', "\n+");
+        patch.push_str(&format!(
+            "--- /dev/null\n+++ \"b/{escaped}\"\n@@ -0,0 +1,{count} @@\n+{lines}\n\
+             \\ No newline at end of file\n"
+        ));
+    }
+    patch
 }
 
 /// The size of a regular file.
@@ -197,9 +229,20 @@ impl GitAdapter {
         pathbuf_from_git_line(out.stdout)
     }
 
+    /// Which changes to submodules to leave out: the user's own setting, else git's
+    /// default. Without this flag the repository chooses, in `.gitmodules`, and it
+    /// could hide them all.
+    fn submodule_flag(&self) -> String {
+        let own = self.line(&["config", "diff.ignoreSubmodules"]);
+        format!(
+            "--ignore-submodules={}",
+            own.as_deref().unwrap_or("untracked")
+        )
+    }
+
     /// Whether anything is uncommitted: staged, unstaged, or untracked.
     pub fn has_changes(&self) -> Result<bool> {
-        let out = self.run(&["status", "--porcelain"])?;
+        let out = self.run(&["status", "--porcelain", &self.submodule_flag()])?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             return Err(anyhow!("git status failed: {}", stderr.trim()));
@@ -211,8 +254,10 @@ impl GitAdapter {
     /// then the revisions, then any path filters. Text files that git calls binary
     /// are in it as text.
     fn patch(&self, command: &[&str], revs: &[&str], paths: &[&str]) -> Result<String> {
+        let submodules = self.submodule_flag();
         let print = |flags: &[&str], paths: &[&str]| {
             let mut args = patch_args(command);
+            args.push(submodules.clone());
             args.extend(flags.iter().chain(revs).map(|arg| arg.to_string()));
             if !paths.is_empty() {
                 args.push("--".into());
@@ -224,7 +269,7 @@ impl GitAdapter {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 bail!("git {} failed: {}", command[0], stderr.trim());
             }
-            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+            Ok(without_git_colors(&String::from_utf8_lossy(&out.stdout)))
         };
         let mut text = print(&[], paths)?;
         let hidden = uncover::candidates(&text, |files| self.sizes(files));
@@ -387,7 +432,7 @@ impl VcsAdapter for GitAdapter {
                 self.untracked_files(&opts.paths)?
             };
             for path in untracked {
-                text.push_str(&rooted.no_index_diff(OsStr::new(null_device()), &path)?);
+                text.push_str(&rooted.new_path_diff(&path)?);
             }
         }
         Ok(text)
@@ -511,6 +556,26 @@ impl GitAdapter {
         }
     }
 
+    /// The diff that adds an untracked path.
+    fn new_path_diff(&self, path: &OsStr) -> Result<String> {
+        let on_disk = self.on_disk(path);
+        // Git would look inside for a file to compare, and print nothing.
+        if on_disk.is_dir() {
+            let target = std::fs::read_link(&on_disk).ok();
+            return Ok(new_directory(path, target.as_deref()));
+        }
+        // On its own, `-` is standard input to git.
+        let path = if path == "-" { OsStr::new("./-") } else { path };
+        self.no_index_diff(OsStr::new(null_device()), path)
+    }
+
+    /// Where a path given to git is.
+    fn on_disk(&self, path: &OsStr) -> PathBuf {
+        self.cwd
+            .as_deref()
+            .map_or(path.into(), |cwd| cwd.join(path))
+    }
+
     /// Diff two paths with `--no-index`. git exits 1 (not 0) when the files
     /// differ, which is the normal, expected case here, so only a status > 1 or
     /// a spawn failure is treated as an error.
@@ -520,13 +585,7 @@ impl GitAdapter {
             if path == null_device() {
                 return Some(0);
             }
-            let path = Path::new(path);
-            file_size(
-                &self
-                    .cwd
-                    .as_deref()
-                    .map_or(path.into(), |cwd| cwd.join(path)),
-            )
+            file_size(&self.on_disk(path))
         };
         let size = || Some(size(left)?.max(size(right)?));
         if !uncover::candidates(&text, |files| vec![size(); files.len()]).is_empty() {
@@ -1039,6 +1098,7 @@ mod tests {
         fs::write(root.join(".gitattributes"), "* -diff\n").unwrap();
         git(root, &["add", "."]);
         git(root, &["commit", "-q", "-m", "hide"]);
+        git(root, &["config", "color.diff.meta", "yellow"]);
         git(root, &["mv", "a[1].rs", "b.rs"]);
         fs::write(root.join("b.rs"), "one\ntwo\n").unwrap();
         fs::write(root.join("logo.png"), b"\x89PNG\0\0\xff\xfe\0\x01").unwrap();
@@ -1072,6 +1132,203 @@ mod tests {
         let show = shown(&adapter.revision_show("HEAD").unwrap());
         assert_eq!(show[1], ("a[1].rs".to_string(), true, lines(&["one"])));
         assert_eq!(show[2], ("logo.png".to_string(), true, lines(&[])));
+    }
+
+    /// Make `dir` a repository of its own with one commit, whose id is returned.
+    fn nested_repo(dir: &Path) -> String {
+        fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-q"]);
+        git(dir, &["config", "user.email", "test@example.com"]);
+        git(dir, &["config", "user.name", "Test"]);
+        fs::write(dir.join("code.js"), "one\n").unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-q", "-m", "one"]);
+        GitAdapter::in_dir(dir).commit_id("HEAD").unwrap()
+    }
+
+    #[test]
+    fn a_repository_cannot_hide_its_submodules() {
+        let dir = fixture_repo();
+        let root = dir.path();
+        let lib = root.join("lib");
+        let link = |id: &str| {
+            let entry = format!("160000,{id},lib");
+            git(root, &["update-index", "--add", "--cacheinfo", &entry]);
+        };
+        let one = nested_repo(&lib);
+        link(&one);
+        fs::write(
+            root.join(".gitmodules"),
+            "[submodule \"lib\"]\n\tpath = lib\n\turl = ./lib\n\tignore = all\n",
+        )
+        .unwrap();
+        git(root, &["add", "*.txt", ".gitmodules"]);
+        git(root, &["commit", "-q", "-m", "one"]);
+        let adapter = GitAdapter::in_dir(root);
+        assert!(!adapter.has_changes().unwrap());
+
+        let shown = |diff: String| {
+            let mut files = contents(&diff);
+            files.retain(|(path, ..)| path == "lib");
+            files.pop().map(|(.., lines)| lines)
+        };
+        let change = |new: &str| {
+            let commits = [one.as_str(), new];
+            Some(commits.map(|id| format!("Subproject commit {id}")).to_vec())
+        };
+        let worktree = || shown(adapter.diff(&DiffOptions::default()).unwrap());
+        fs::write(lib.join("code.js"), "two\n").unwrap();
+        assert_eq!(worktree(), change(&format!("{one}-dirty")));
+        assert!(adapter.has_changes().unwrap());
+
+        git(&lib, &["commit", "-q", "-a", "-m", "two"]);
+        let two = GitAdapter::in_dir(&lib).commit_id("HEAD").unwrap();
+        assert_eq!(worktree(), change(&two));
+        link(&two);
+        git(root, &["commit", "-q", "-m", "two"]);
+        assert_eq!(shown(adapter.revision_show("HEAD").unwrap()), change(&two));
+
+        // What the user chose for all repositories still holds.
+        git(root, &["config", "diff.ignoreSubmodules", "all"]);
+        assert_eq!(shown(adapter.revision_show("HEAD").unwrap()), None);
+    }
+
+    #[test]
+    fn new_paths_that_git_reads_as_something_else_are_shown() {
+        use crate::diff::{FileKind, FileStatus};
+        use std::os::unix::fs::symlink;
+
+        let dir = fixture_repo();
+        let root = dir.path();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-q", "-m", "all"]);
+        nested_repo(&root.join("sub/my \"é\" app"));
+        fs::create_dir(root.join("empty")).unwrap();
+        git(&root.join("empty"), &["init", "-q"]);
+        symlink("sub", root.join("to\nsub")).unwrap();
+        symlink("missing", root.join("to-nothing")).unwrap();
+        fs::create_dir(root.join("odd\nname")).unwrap();
+        symlink("odd\nname", root.join("to-odd")).unwrap();
+        fs::write(root.join("-"), "one\n").unwrap();
+
+        let options = DiffOptions {
+            include_untracked: true,
+            ..DiffOptions::default()
+        };
+        for dir in [root.to_path_buf(), root.join("sub")] {
+            let diff = GitAdapter::in_dir(dir).diff(&options).unwrap();
+            let files = crate::diff::parse_unified_diff_colored(&diff).files;
+            let kinds = files.iter().map(|file| file.meta.kind);
+            let shown: Vec<_> = contents(&diff)
+                .into_iter()
+                .zip(kinds)
+                .map(|((path, _, lines), kind)| (path, kind, lines.join("|")))
+                .collect();
+            let expected = [
+                ("./-", FileKind::File, "one"),
+                ("empty", FileKind::Repository, ""),
+                ("sub/my \"é\" app", FileKind::Repository, ""),
+                ("to\nsub", FileKind::SymbolicLink, "sub"),
+                ("to-nothing", FileKind::SymbolicLink, "missing"),
+                ("to-odd", FileKind::SymbolicLink, "odd|name"),
+            ];
+            let expected =
+                expected.map(|(path, kind, lines)| (path.to_string(), kind, lines.to_string()));
+            assert_eq!(shown, expected);
+            assert!(files
+                .iter()
+                .all(|file| file.meta.status == FileStatus::Added));
+        }
+    }
+
+    #[test]
+    fn color_codes_in_a_file_are_shown_and_do_not_pose_as_those_of_git() {
+        let dir = fixture_repo();
+        let root = dir.path();
+        // Trailing blanks are what git colors inside of a line.
+        let new = "\u{1b}[36mone\u{1b}[m  \ntwo\u{1b}[m\u{1b}[32m\t \n\u{1b}[m";
+        fs::write(root.join("a.js"), new).unwrap();
+        git(root, &["config", "color.diff.meta", "yellow"]);
+        git(root, &["config", "color.diff", "never"]);
+        let adapter = GitAdapter::in_dir(root);
+        let check = |diff: String| {
+            let model = crate::diff::parse_unified_diff_colored(&diff);
+            let file = model.files.iter().find(|file| file.path == "a.js");
+            let lines = &file.expect("a.js is shown").hunks[0].lines;
+            let shown: Vec<_> = lines.iter().map(|line| line.content.as_str()).collect();
+            assert_eq!(shown, new.split('\n').collect::<Vec<_>>());
+            assert!(lines.iter().all(|line| !line.moved));
+        };
+        let untracked = DiffOptions {
+            include_untracked: true,
+            ..DiffOptions::default()
+        };
+        check(adapter.diff(&untracked).unwrap());
+        git(root, &["add", "a.js"]);
+        git(root, &["commit", "-q", "-m", "add"]);
+        check(adapter.revision_show("HEAD").unwrap());
+    }
+
+    #[test]
+    fn a_name_is_read_right_whatever_is_in_it() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        git(root, &["config", "user.email", "test@example.com"]);
+        git(root, &["config", "user.name", "Test"]);
+        let names = [
+            "a b.txt",
+            " a",
+            "a ",
+            "b/c d/e f",
+            "é ü",
+            #[cfg(unix)]
+            "tab\t in",
+            #[cfg(unix)]
+            "a \"b\"",
+            #[cfg(unix)]
+            "\u{1b}[36m c\u{1b}[m",
+        ];
+        fs::create_dir_all(root.join("b/c d")).unwrap();
+        for name in names {
+            fs::write(root.join(name), format!("1\n2\n3\n4\n{name}\n")).unwrap();
+        }
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "-m", "init"]);
+        for name in names {
+            fs::write(root.join(name), format!("1\n2\n3\n4\n5\n{name}\n")).unwrap();
+        }
+        let adapter = GitAdapter::in_dir(root);
+        let check = |diff: String, old: Option<&str>, start: &str| {
+            let model = crate::diff::parse_unified_diff_colored(&diff);
+            assert_eq!(model.files.len(), names.len());
+            for name in names {
+                let path = format!("{start}{name}");
+                let file = model.files.iter().find(|file| file.path == path);
+                let file = file.unwrap_or_else(|| panic!("no {path:?} in {diff}"));
+                assert_eq!(file.path_bytes, path.as_bytes());
+                assert_eq!(file.meta.old_path, old.map(|old| format!("{old}{name}")));
+                assert_eq!(file.hunks.len(), 1);
+            }
+        };
+        check(adapter.diff(&DiffOptions::default()).unwrap(), None, "");
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "-m", "change"]);
+        check(adapter.revision_show("HEAD").unwrap(), None, "");
+        fs::create_dir(root.join("new dir")).unwrap();
+        for name in names.iter().map(|name| name.split('/').next().unwrap()) {
+            git(root, &["mv", name, "new dir/"]);
+        }
+        for name in names {
+            let path = root.join("new dir").join(name);
+            fs::write(path, format!("1\n2\n3\n4\n6\n{name}\n")).unwrap();
+        }
+        git(root, &["config", "diff.renames", "true"]);
+        let all = DiffOptions {
+            revs: vec!["HEAD".to_string()],
+            ..DiffOptions::default()
+        };
+        check(adapter.diff(&all).unwrap(), Some(""), "new dir/");
     }
 
     #[test]

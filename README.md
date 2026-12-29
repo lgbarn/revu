@@ -28,8 +28,9 @@ trust:
   for updates. Only pull and merge requests go online, through the `gh` or `glab`
   that you are signed in with.
 - **Nothing hidden**: characters that could disguise code are spelled out, such as
-  `<U+202E>`. If a repository makes git treat source code as binary, revu shows it
-  anyway, or warns you where it cannot.
+  `<U+202E>`, and a line that goes past the edge of the window is marked there. If a
+  repository makes git treat source code as binary or ignore a submodule, revu shows
+  the change anyway, or warns you where it cannot.
 
 ## Features
 
@@ -127,12 +128,21 @@ revu patch changes.patch      # review a patch file
 git diff | revu patch -       # review a piped diff
 ```
 
+A patch shows the files that `git apply` would change. If it has other names for a file
+too, the title has them all, such as `docs/a.md → src/main.rs`, and the last one counts.
+Lines that are not part of any file show as text.
+
 An argument that is both a path and a revision is read as the path; write
 `refs/heads/<name>` for the branch. Arguments after `--` are always paths.
 
 A review of uncommitted changes refreshes by itself while files change. So does one
 of two files, once you press `L` or pass `--live`. For everything else, `r` loads
 the diff again.
+
+A submodule is one entry, with its old and new commit, and so is a new folder that is a
+git repository of its own. To see their files, run revu inside them. `.gitmodules` can
+tell git to ignore changes to a submodule, but revu shows them, unless your own
+`diff.ignoreSubmodules` says otherwise.
 
 ### Use as git's pager
 
@@ -145,6 +155,9 @@ Output that is not a diff, such as `git log --oneline`, goes to `$REVU_TEXT_PAGE
 else `$PAGER`, else `less -R`. If a command still opens in another pager, your git
 config has a `pager.diff`, `pager.show`, or `pager.log` for it, which wins over
 `core.pager`.
+
+Here revu shows what git prints. That has no untracked files, and no submodules that
+`.gitmodules` tells git to ignore. `revu diff` has both.
 
 ### Use with `git difftool`
 
@@ -285,8 +298,8 @@ How to show it, for `diff`, `pr`, `show`, `stash show`, `difftool`, `pager`, and
 | `--theme <THEME>` | Color theme: `auto` or a [built-in one](#themes) |
 | `--mode <MODE>` | Layout: `auto` (split in a wide terminal, else stack), `split`, `stack` (or `unified`), or `vertical` (old above new) |
 | `--line-numbers` / `--no-line-numbers` | Show / hide the line-number gutter |
-| `--wrap` / `--no-wrap` | Wrap / truncate long lines |
-| `--hunk-headers` / `--no-hunk-headers` | Show / hide `@@` hunk headers |
+| `--wrap` / `--no-wrap` | Wrap long lines / cut them at the edge, marked with `›` |
+| `--hunk-headers` / `--no-hunk-headers` | Show / hide `@@` hunk headers; without them, `⋮` marks where lines are left out |
 | `--live` / `--no-live` | Refresh the diff by itself / only with `r` |
 | `--comments <FILE>` | Save new comments to `<FILE>` on exit, replacing its contents (empty when there are none) |
 
@@ -306,7 +319,7 @@ configuration.
 | `Space` or `PgDn` / `PgUp` | page down / up |
 | `d` / `u` | half a page down / up |
 | `g` or `Home` / `G` or `End` | top / bottom |
-| `Left` / `Right` | scroll sideways, when long lines are not wrapped |
+| `Left` / `Right` | scroll sideways to the rest of lines that are cut at `‹` or `›` |
 | `Tab` or `]` / `Shift-Tab` or `[` | next / previous file |
 | `}` / `{` | next / previous hunk |
 | `/`, then `n` / `N` | search, then next / previous match; `Esc` ends the search |
@@ -367,8 +380,11 @@ and every other program in it set the clipboard.
 ## Configuration
 
 revu reads `~/.config/revu/config.toml`, then `.revu/config.toml` at the root of the
-repository, which wins where both set a key. Flags win over both. Every key is
-optional; these are the defaults:
+repository, which wins where both set a key. Flags win over both. Colors are the
+exception: `theme`, `transparent_background`, and `[custom_theme]` only count in your
+own file, because a repository could make code invisible with them.
+
+Every key is optional; these are the defaults:
 
 ```toml
 theme = "auto"                  # a built-in theme, or "auto": light or dark like your terminal
@@ -378,7 +394,7 @@ wrap_lines = false
 hunk_headers = true
 transparent_background = false  # true: no color behind added and removed lines
 live = true                     # refresh reviews of uncommitted changes by themselves
-live_interval_ms = 1000         # how often to look for changes; at least 250
+live_interval_ms = 1000         # how often to look for changes, from 250 to 60000
 ```
 
 `vcs` is accepted too, but does nothing yet: git is the only system revu supports.
@@ -439,8 +455,7 @@ Colors are written as `#rrggbb`. These can be set in `[custom_theme]`:
 `type`, `constant`, `variable`, `operator`, `punctuation`, `tag`, and `attribute`, or
 any TextMate scope, such as `"storage.type"` for the `fn` and `let` of Rust.
 
-`--theme` replaces `base`, and a repository's `[custom_theme]` replaces yours as a
-whole.
+`--theme` replaces `base`.
 
 ### Environment variables
 

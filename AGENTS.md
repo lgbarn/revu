@@ -27,10 +27,11 @@ revu is a single Rust binary: a terminal diff/review tool. Data flows
 | `cli.rs` | clap command/arg defs (`diff`, `pr`, `show`, `stash`, `difftool`, `pager`, `patch`, and for agents `ask`, `reply`, `changes`, `note`, `comments`, `setup`). |
 | `source.rs` | Loads what is reviewed: picks the default diff, splits revisions from paths, and names the saved review (`ReviewTarget`) it belongs to. |
 | `app.rs` | Terminal setup + the interactive review loop (`run_loop`): keys, mouse, search prompt, help, theme selector, background live refresh, open-in-editor, sending comments. Hottest file. |
-| `render.rs` | Pure `DiffModel` -> ratatui buffer rendering; `stack` (unified), `split` (side-by-side), and `vertical` (old above new) layouts. `render_layout` lays out the whole diff uncolored; `highlight_file` colors only the files on screen. |
-| `diff.rs` | Pure unified-diff parser (ANSI-aware, including combined merge diffs and file status/mode headers); text in, `DiffModel` out. |
+| `render.rs` | Pure `DiffModel` -> styled rows; `stack` (unified), `split` (side-by-side), and `vertical` (old above new) layouts. `render_layout` lays out the whole diff uncolored; `highlight_file` colors only the files on screen. Rows keep the whole text of their lines. |
+| `cells.rs` | Draws the rows on screen: wraps or cuts each cell to its width. Every cut gets a mark, so that a long line cannot hide code. |
+| `diff.rs` | Pure unified-diff parser (ANSI-aware, including combined merge diffs and file status/mode headers); text in, `DiffModel` out. Reads a patch the way `git apply` does, so that a crafted one cannot pass for something else, and keeps the rest as text. |
 | `fold.rs` | Collapsible "N unchanged lines" fold computation, and which folds stay open on a refresh. |
-| `expand.rs` | The unchanged lines that a pull request's diff leaves out: counts them, and puts them in once the file is loaded. |
+| `expand.rs` | The unchanged lines that a diff leaves out: notices them, and for a pull request counts them and puts them in once the file is loaded. |
 | `worddiff.rs` | Intra-line word-level emphasis on modified lines. |
 | `highlight.rs` | syntect syntax highlighting (pure-Rust fancy-regex engine) with `two-face`'s syntax definitions. |
 | `comments.rs` | Comment threads and reviewed marks: anchoring to a diff line, following it across a refresh, plain-text export. `render.rs` shows them; `app.rs` owns the cursor, the prompt, and delivery. |
@@ -46,11 +47,11 @@ revu is a single Rust binary: a terminal diff/review tool. Data flows
 | `live.rs` | Which diff sources can be reloaded, and which refresh live by default. |
 | `osc.rs` | OSC 52 clipboard copy of selected lines and comments. |
 | `theme.rs` | Theme catalog, custom-theme parsing, terminal light/dark detection. |
-| `config.rs` | Layered config (global + repo-local TOML) + CLI overrides. |
+| `config.rs` | Layered config (global + repo-local TOML) + CLI overrides. The repo-local file cannot set colors, because it may be a stranger's. |
 | `state.rs` | View-state (`state.json`) persistence across runs, for what no config file sets. |
 | `pager.rs` | `pager`/`patch` entrypoints; stdin/tty + plain-text pager fallback. |
 | `vcs/mod.rs` | `VcsAdapter` trait + `DiffOptions`. |
-| `vcs/git.rs` | Git implementation (shells out via argv, never a shell). `patch_args` pins the output format so the user's git config cannot change it. |
+| `vcs/git.rs` | Git implementation (shells out via argv, never a shell). `patch_args` pins the output format so the user's git config cannot change it, and git's colors are taken out here. Adds what git leaves out: new files, new links to folders, and repositories in the repository. |
 | `vcs/uncover.rs` | Puts back the text of files that git calls binary but a person can read. |
 | `tui.rs` | The parts of ratatui that revu uses, from its smaller crates. |
 
