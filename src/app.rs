@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
@@ -25,11 +25,11 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::agent;
-use crate::comments::{self, count_label, printable, Anchor, Comments, LinePos};
+use crate::comments::{self, count_label, printable, Anchor, Comment, Comments, LinePos};
 use crate::config::{Config, ConfigOverrides};
 use crate::diff::{parse_unified_diff_colored, DiffModel, FileDiff, FileStatus, LineKind};
 use crate::fold::{file_fold_id, fold_at_cursor, FoldId};
-use crate::github::{self, PullRequest, Verdict};
+use crate::forge::{Forge, PullRequest, Verdict};
 use crate::highlight::Highlighter;
 use crate::live::DiffSource;
 use crate::osc;
@@ -318,7 +318,84 @@ fn register_termination_signals() -> Result<Arc<AtomicUsize>> {
     let signal = Arc::new(AtomicUsize::new(0));
     signal_hook::flag::register_usize(SIGTERM, Arc::clone(&signal), SIGTERM as usize)?;
     signal_hook::flag::register_usize(SIGHUP, Arc::clone(&signal), SIGHUP as usize)?;
+    let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP])?;
+    std::thread::spawn(move || {
+        let Some(signal) = signals.forever().next() else {
+            return;
+        };
+        // The review ends by itself within one tick. If it still waits for input
+        // by then, crossterm is stuck, and nothing else would end the process.
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            if WAITING_FOR_INPUT.load(Ordering::Relaxed) {
+                let _ = signal_hook::low_level::emulate_default_handler(signal);
+            }
+        }
+    });
     Ok(signal)
+}
+
+/// Set while crossterm looks for input, which takes one tick at most.
+static WAITING_FOR_INPUT: AtomicBool = AtomicBool::new(false);
+
+enum Input {
+    Ready,
+    /// Nothing within the time given.
+    None,
+    /// The terminal is gone.
+    Closed,
+}
+
+/// Wait for a key, the mouse, or a resize.
+///
+/// Once its terminal is gone, crossterm 0.28 reads the end of input over and over
+/// and never returns, on a full CPU core. So the wait happens here, and crossterm
+/// is only asked when it can answer.
+fn wait_for_input(timeout: Duration) -> Result<Input> {
+    // It may hold more than one event from its last read.
+    #[cfg(unix)]
+    let timeout = {
+        use rustix::event::{poll, PollFd, PollFlags};
+
+        let stdin = std::io::stdin();
+        let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+        let closed = |flags: PollFlags| {
+            flags.intersects(PollFlags::HUP | PollFlags::ERR)
+                || (!flags.is_empty() && !stdin.is_terminal())
+        };
+        // Look, without waiting, before crossterm does.
+        let _ = poll(&mut fds, 0);
+        if closed(fds[0].revents()) {
+            return Ok(Input::Closed);
+        }
+        if poll_crossterm(Duration::ZERO)? {
+            return Ok(Input::Ready);
+        }
+        // A resize or another signal interrupts this, which is as good as a tick.
+        let _ = poll(&mut fds, timeout.as_millis() as i32);
+        let flags = fds[0].revents();
+        if closed(flags) {
+            return Ok(Input::Closed);
+        }
+        if flags.contains(PollFlags::NVAL) {
+            // This kind of terminal cannot be watched here.
+            timeout
+        } else {
+            Duration::ZERO
+        }
+    };
+    Ok(if poll_crossterm(timeout)? {
+        Input::Ready
+    } else {
+        Input::None
+    })
+}
+
+fn poll_crossterm(timeout: Duration) -> Result<bool> {
+    WAITING_FOR_INPUT.store(true, Ordering::Relaxed);
+    let ready = event::poll(timeout);
+    WAITING_FOR_INPUT.store(false, Ordering::Relaxed);
+    Ok(ready?)
 }
 
 #[cfg(not(unix))]
@@ -354,7 +431,8 @@ fn init_review_terminal() -> DefaultTerminal {
 fn restore_review_terminal() {
     let _ = write_input_modes_disable(std::io::stdout());
     let _ = execute!(std::io::stdout(), Show);
-    ratatui::restore();
+    // `restore` prints an error, and that panics once the terminal is gone.
+    let _ = ratatui::try_restore();
 }
 
 fn write_input_modes_disable(mut writer: impl std::io::Write) -> std::io::Result<()> {
@@ -600,6 +678,7 @@ fn run_loop(
     let mut range_start: Option<LinePos> = None;
     // Scroll the cursor's line and its comment into view on the next frame.
     let mut reveal_cursor = false;
+    let mut started = false;
     // The comment being typed, while its prompt is open. It is for the cursor's
     // line unless `on_whole` is set, which makes it one on the whole change.
     let mut comment_input: Option<String> = None;
@@ -758,6 +837,18 @@ fn run_loop(
             }
         }
 
+        // Start at the agent's first finding: that is what there is to answer.
+        if !std::mem::replace(&mut started, true) {
+            let finding = Comment::is_finding;
+            if let Some((pos, removed)) =
+                next_comment(comments, finding, &line_rows, None, 0, false)
+            {
+                cursor = Some(pos);
+                on_removed = removed;
+                reveal_cursor = true;
+            }
+        }
+
         let total = visual_rows.total;
         // Plain scrolling stops when the last line reaches the bottom. Jumps may
         // go further, so a short file or hunk near the end can still be selected.
@@ -837,6 +928,12 @@ fn run_loop(
                     Some(comment) if comment.is_editable() => {
                         format!(" {label}  Enter edit comment  x delete it  Esc done ")
                     }
+                    Some(comment) if comment.is_finding() => {
+                        let left = comments.findings().0;
+                        format!(
+                            " {label}  f fix it  x dismiss  Enter reply  . next  ({left} left) "
+                        )
+                    }
                     Some(_) => format!(" {label}  Enter reply  x delete thread  Esc done "),
                     None => format!(" {label}  j/k move  Enter comment  v more lines  Esc done "),
                 },
@@ -891,9 +988,10 @@ fn run_loop(
             reload_notice: reload_notice.clone().or(cursor_hint),
             cursor: cursor_cells,
             comment_count: comments.written(),
+            findings: comments.findings(),
             reviewed_count: model.files.iter().filter(|file| file.reviewed).count(),
             agent_waiting,
-            send_menu,
+            send_menu: context.pr.as_ref().map(|pr| pr.forge).zip(send_menu),
             blame_on,
             blame_cache: &blame_cache,
             blame_keys: &blame_keys,
@@ -970,8 +1068,10 @@ fn run_loop(
         }
 
         let tick = if pending_fetch.is_some() { 50 } else { 250 };
-        if !event::poll(Duration::from_millis(tick))? {
-            continue;
+        match wait_for_input(Duration::from_millis(tick))? {
+            Input::Ready => {}
+            Input::None => continue,
+            Input::Closed => break,
         }
         let ev = event::read()?;
         // Mouse: the wheel scrolls; a left-button drag selects whole lines and
@@ -1006,21 +1106,24 @@ fn run_loop(
                             offset = visual_rows.visual_start(file_starts[file]);
                         }
                     }
-                    // Drag-select is line-granular and unreliable while wrapping
-                    // (one logical line spans several rows), so it's disabled then.
-                    MouseEventKind::Down(MouseButton::Left) if !wrap && !lines.is_empty() => {
+                    MouseEventKind::Down(MouseButton::Left) => {
                         notice = None;
-                        if (me.row as usize) < view_h {
+                        let row = me.row as usize;
+                        // Below the diff there is nothing to click.
+                        if row < view_h && offset + row < total {
                             let l = line_at(me.row);
                             drag_anchor = Some(l);
                             dragged = false;
-                            selection = Some((l, l));
+                            selection = (!wrap).then_some((l, l));
                         }
                     }
                     MouseEventKind::Drag(MouseButton::Left) => {
                         if let Some(a) = drag_anchor {
                             dragged = true;
-                            selection = Some((a, line_at(me.row)));
+                            // Drag-select is line-granular and unreliable while
+                            // wrapping (one line spans several rows), so it does
+                            // nothing then.
+                            selection = (!wrap).then_some((a, line_at(me.row)));
                         }
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
@@ -1145,7 +1248,7 @@ fn run_loop(
                     KeyCode::Up | KeyCode::Char('k') => send_menu = Some(choice.saturating_sub(1)),
                     KeyCode::Enter => {
                         send_menu = None;
-                        notice = Some(match SEND_CHOICES[choice].1 {
+                        notice = Some(match SEND_CHOICES[choice] {
                             None => send_to_agent(comments, model, agent_waiting),
                             Some(verdict) => submit_review(pr, verdict, comments, model),
                         });
@@ -1253,6 +1356,17 @@ fn run_loop(
                         };
                         continue;
                     }
+                    // The usual answer to a finding, without typing it.
+                    KeyCode::Char('f') => {
+                        if comments.at(pos).next().is_some_and(|c| c.is_finding()) {
+                            comments.write(model, None, Some(pos), "Fix this.");
+                            needs_render = true;
+                            reveal_cursor = true;
+                        } else {
+                            notice = Some(" no open finding on this line ".to_string());
+                        }
+                        continue;
+                    }
                     KeyCode::Char('x') => {
                         if comments.remove(model, pos) {
                             notice = Some(" comment deleted ".to_string());
@@ -1317,6 +1431,30 @@ fn run_loop(
                     } else {
                         notice = Some(" no line to comment on below ".to_string());
                     }
+                }
+                // Go to the next or previous comment, from either side.
+                KeyCode::Char('.' | ',') => {
+                    let back = key.code == KeyCode::Char(',');
+                    match next_comment(comments, |_| true, &line_rows, cursor, logical_offset, back)
+                    {
+                        Some((pos, removed)) => {
+                            cursor = Some(pos);
+                            on_removed = removed;
+                            range_start = None;
+                            reveal_cursor = true;
+                        }
+                        None => notice = Some(" no comments on the lines shown ".to_string()),
+                    }
+                }
+                KeyCode::Char('F') => {
+                    comments.toggle_findings();
+                    notice = Some(match comments.findings() {
+                        (0, _) => " your agent has no open findings ".to_string(),
+                        (_, true) => " your agent's findings are hidden: F shows them ".to_string(),
+                        (_, false) => " your agent's findings are shown ".to_string(),
+                    });
+                    keep_place = place_of(model, &file_starts, &visual_rows, offset);
+                    needs_render = true;
                 }
                 KeyCode::Char('A') => {
                     on_whole = true;
@@ -1461,7 +1599,8 @@ fn run_loop(
                 // expand all (`O`), or collapse all (`C`). `fold_bars` lists every
                 // fold's bar row, so expand-all just inserts them all.
                 KeyCode::Char('o') | KeyCode::Enter => {
-                    let end = visual_rows.logical_at(offset + view_h).0;
+                    let last_row = offset + view_h.saturating_sub(1);
+                    let end = visual_rows.logical_at(last_row).0 + 1;
                     if let Some(id) = fold_at_cursor(&fold_bars, logical_offset, end) {
                         toggle_fold(&mut expanded_folds, id);
                         needs_render = true;
@@ -1549,15 +1688,22 @@ fn run_loop(
 const AGENT_POLL: Duration = Duration::from_millis(250);
 
 /// Where a pull request's comments can go. `None` is the agent.
-const SEND_CHOICES: [(&str, Option<Verdict>); 4] = [
-    ("To your coding agent", None),
-    ("To GitHub as comments", Some(Verdict::Comment)),
-    ("To GitHub, and approve", Some(Verdict::Approve)),
-    (
-        "To GitHub, and request changes",
-        Some(Verdict::RequestChanges),
-    ),
+const SEND_CHOICES: [Option<Verdict>; 4] = [
+    None,
+    Some(Verdict::Comment),
+    Some(Verdict::Approve),
+    Some(Verdict::RequestChanges),
 ];
+
+fn send_choice_label(choice: Option<Verdict>, forge: Forge) -> String {
+    let host = forge.name();
+    match choice {
+        None => "To your coding agent".to_string(),
+        Some(Verdict::Comment) => format!("To {host} as comments"),
+        Some(Verdict::Approve) => format!("To {host}, and approve"),
+        Some(Verdict::RequestChanges) => format!("To {host}, and request changes"),
+    }
+}
 
 /// Send the comments written so far to the agent. Without one waiting, they also
 /// go to the clipboard, ready to paste into any agent. Returns the message for
@@ -1580,7 +1726,7 @@ fn send_to_agent(comments: &mut Comments, model: &DiffModel, waiting: bool) -> S
     format!(" copied {count}: paste them to your agent, or tell it to run `revu ask` ")
 }
 
-/// Submit the comments to GitHub. They leave the review once GitHub has them.
+/// Submit the comments as a review. They leave revu once the host has them.
 fn submit_review(
     pr: &PullRequest,
     verdict: Verdict,
@@ -1588,17 +1734,20 @@ fn submit_review(
     model: &DiffModel,
 ) -> String {
     let unread = comments.undelivered();
-    match github::submit(pr, verdict, &unread) {
-        Ok(()) => {
+    match pr.submit(verdict, &unread, model) {
+        Ok(caveat) => {
             let ids: Vec<u64> = unread.iter().map(|comment| comment.id).collect();
             comments.remove_ids(model, &ids);
             let count = count_label(unread.len());
+            let label = pr.label();
+            if let Some(caveat) = caveat {
+                let caveat = printable(&caveat);
+                return format!(" submitted {count} to {label}, but {caveat} ");
+            }
             match verdict {
-                Verdict::Comment => format!(" submitted {count} to PR {} ", pr.number),
-                Verdict::Approve => format!(" approved PR {} with {count} ", pr.number),
-                Verdict::RequestChanges => {
-                    format!(" requested changes on PR {} with {count} ", pr.number)
-                }
+                Verdict::Comment => format!(" submitted {count} to {label} "),
+                Verdict::Approve => format!(" approved {label} with {count} "),
+                Verdict::RequestChanges => format!(" requested changes on {label} with {count} "),
             }
         }
         Err(error) => {
@@ -1614,6 +1763,42 @@ fn range_ends(start: Option<LinePos>, pos: Option<LinePos>) -> (Option<LinePos>,
         (Some(start), Some(pos)) => (Some(start.min(pos)), Some(start.max(pos))),
         _ => (None, pos),
     }
+}
+
+/// The nearest line with a `wanted` comment after the cursor (or before it, going `back`), and
+/// whether it is a removed line beside a new one. Without a cursor, looks from
+/// row `top`. Goes round at either end.
+fn next_comment(
+    comments: &Comments,
+    wanted: impl Fn(&Comment) -> bool,
+    line_rows: &[LineRow],
+    cursor: Option<LinePos>,
+    top: usize,
+    back: bool,
+) -> Option<(LinePos, bool)> {
+    let sides = line_rows.iter().flat_map(|line| {
+        let removed = line.removed.map(|pos| (line.row, pos, true));
+        removed.into_iter().chain([(line.row, line.pos, false)])
+    });
+    let sides: Vec<(usize, LinePos, bool)> = sides.collect();
+    let here = cursor.and_then(|cursor| sides.iter().position(|&(_, pos, _)| pos == cursor));
+    // Where the lines after the cursor start, and where those before it end.
+    let (after, before) = match here {
+        Some(here) => (here + 1, here),
+        None => {
+            let first = sides.partition_point(|&(row, ..)| row < top);
+            (first, first)
+        }
+    };
+    let found = |&&(_, pos, _): &&(usize, LinePos, bool)| comments.at(pos).any(&wanted);
+    let side = if back {
+        let (start, end) = sides.split_at(before);
+        start.iter().rev().chain(end.iter().rev()).find(found)
+    } else {
+        let (start, end) = sides.split_at(after);
+        end.iter().chain(start).find(found)
+    };
+    side.map(|&(_, pos, removed)| (pos, removed))
 }
 
 /// The file at the top of the view and how far it is scrolled, to come back to
@@ -1925,11 +2110,13 @@ struct ReviewFrame<'a> {
     /// The comment cursor: its rows and the columns to reverse in each.
     cursor: Vec<(usize, Range<usize>)>,
     comment_count: usize,
+    /// The agent's unanswered findings, and whether they are hidden.
+    findings: (usize, bool),
     reviewed_count: usize,
     /// Whether an agent waits for this review.
     agent_waiting: bool,
     /// The highlighted choice of the open send menu.
-    send_menu: Option<usize>,
+    send_menu: Option<(Forge, usize)>,
     /// Whether the blame gutter is shown (stack layout only).
     blame_on: bool,
     /// Per-file `git blame`, indexed by file then new-side line (0-based).
@@ -2071,6 +2258,7 @@ fn draw_review(frame: &mut Frame, v: &ReviewFrame) {
                 v.live_on,
                 v.live_toggleable,
                 v.comment_count,
+                v.findings,
                 v.reviewed_count,
             ),
             bar,
@@ -2080,8 +2268,8 @@ fn draw_review(frame: &mut Frame, v: &ReviewFrame) {
     if v.show_help {
         render_help(frame, area, &v.theme.name, v.help_scroll);
     }
-    if let Some(choice) = v.send_menu {
-        render_send_menu(frame, area, choice, v.comment_count);
+    if let Some((forge, choice)) = v.send_menu {
+        render_send_menu(frame, area, forge, choice, v.comment_count);
     }
     if v.show_theme_selector {
         render_theme_selector(frame, area, v.catalog, v.theme_cursor, &v.theme.name);
@@ -2603,6 +2791,7 @@ fn status_bar(
     live_on: bool,
     live_toggleable: bool,
     comment_count: usize,
+    findings: (usize, bool),
     reviewed_count: usize,
 ) -> Paragraph<'static> {
     let pct = if max_offset == 0 {
@@ -2654,12 +2843,19 @@ fn status_bar(
         1 => "1 comment".to_string(),
         n => format!("{n} comments"),
     };
+    let findings = match findings {
+        (0, _) => String::new(),
+        (1, true) => "1 finding hidden (F)  ".to_string(),
+        (n, true) => format!("{n} findings hidden (F)  "),
+        (1, false) => "1 finding (. go)  ".to_string(),
+        (n, false) => format!("{n} findings (. next)  "),
+    };
     let reviewed = match reviewed_count {
         0 => String::new(),
         n => format!("  {n} reviewed"),
     };
     let text = format!(
-        " file {pos}/{file_count}{reviewed}  {pct}%  [{toggles}]  {comments}  o fold  s sidebar  e edit  ? help "
+        " file {pos}/{file_count}{reviewed}  {pct}%  [{toggles}]  {findings}{comments}  o fold  s sidebar  e edit  ? help "
     );
     let base = Style::default()
         .fg(theme.status_fg)
@@ -2755,7 +2951,10 @@ const HELP: &[&str] = &[
     "      Left / Right   old / new side in split layout",
     "      v   comment on several lines   (then j/k extend)",
     "  A   comment on the change as a whole",
-    "  S   send the comments to your agent, or a PR review to GitHub",
+    "  . / ,   next / previous comment",
+    "      f / x   on your agent's finding: have it fixed / dismiss it",
+    "  F   hide / show your agent's findings",
+    "  S   send the comments to your agent, or a review to GitHub or GitLab",
     "  y   copy all comments (OSC52); quitting sends or prints them",
     "  R   mark the file reviewed (folds it) / not reviewed",
     "",
@@ -2811,12 +3010,19 @@ fn render_theme_selector(
 }
 
 /// The menu for where a pull request's comments go.
-fn render_send_menu(frame: &mut Frame, area: Rect, choice: usize, comment_count: usize) {
+fn render_send_menu(
+    frame: &mut Frame,
+    area: Rect,
+    forge: Forge,
+    choice: usize,
+    comment_count: usize,
+) {
     let mut lines = vec![
         Line::from(format!("  Send {}", count_label(comment_count))),
         Line::from(""),
     ];
-    for (index, (name, _)) in SEND_CHOICES.iter().enumerate() {
+    for (index, &target) in SEND_CHOICES.iter().enumerate() {
+        let name = send_choice_label(target, forge);
         let style = if index == choice {
             Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
         } else {
@@ -3110,6 +3316,7 @@ index 5555555..6666666 100644
             reload_notice: None,
             cursor: Vec::new(),
             comment_count: 0,
+            findings: (0, false),
             reviewed_count: 0,
             agent_waiting: false,
             send_menu: None,
@@ -3184,6 +3391,7 @@ index 5555555..6666666 100644
             reload_notice: None,
             cursor: Vec::new(),
             comment_count: 0,
+            findings: (0, false),
             reviewed_count: 0,
             agent_waiting: false,
             send_menu: None,
@@ -3527,6 +3735,7 @@ index 5555555..6666666 100644
             reload_notice: None,
             cursor: Vec::new(),
             comment_count: 0,
+            findings: (0, false),
             reviewed_count: 0,
             agent_waiting: false,
             send_menu: None,
@@ -3618,12 +3827,11 @@ index 5555555..6666666 100644
         let bottom = screen_at(help_max_scroll(24));
         assert!(top.contains("q / Ctrl-C    quit"), "{top}");
         assert!(bottom.contains("theme: nord"), "{bottom}");
-        // The widest line is not cut off at the border.
-        let all = top + &bottom;
-        assert!(
-            all.contains("cycle layout auto/split/stack/vertical"),
-            "{all}"
-        );
+        // Scrolling reaches every line, and none is cut off at the border.
+        let all: String = (0..=help_max_scroll(24)).map(screen_at).collect();
+        for line in HELP {
+            assert!(all.contains(line.trim()), "{line}");
+        }
         // A terminal tall enough for everything does not scroll.
         assert_eq!(help_max_scroll(100), 0);
     }

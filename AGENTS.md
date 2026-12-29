@@ -23,7 +23,7 @@ revu is a single Rust binary: a terminal diff/review tool. Data flows
 | Module | Role |
 |--------|------|
 | `main.rs` | Entry point; parses CLI, loads the diff with `source.rs` and reviews it, or runs a `pager::run_*` or `agent::run_*`. |
-| `cli.rs` | clap command/arg defs (`diff`, `pr`, `show`, `stash`, `difftool`, `pager`, `patch`, and for agents `ask`, `reply`, `note`, `comments`, `setup`). |
+| `cli.rs` | clap command/arg defs (`diff`, `pr`, `show`, `stash`, `difftool`, `pager`, `patch`, and for agents `ask`, `reply`, `changes`, `note`, `comments`, `setup`). |
 | `source.rs` | Loads what is reviewed: picks the default diff, splits revisions from paths, and names the saved review (`ReviewTarget`) it belongs to. |
 | `app.rs` | Terminal setup + the interactive review loop (`run_loop`): keys, mouse, search prompt, help, theme selector, background live refresh, open-in-editor, sending comments. Hottest file. |
 | `render.rs` | Pure `DiffModel` -> ratatui buffer rendering; `stack` (unified), `split` (side-by-side), and `vertical` (old above new) layouts. `render_layout` lays out the whole diff uncolored; `highlight_file` colors only the files on screen. |
@@ -35,7 +35,8 @@ revu is a single Rust binary: a terminal diff/review tool. Data flows
 | `store.rs` | Saved reviews in `<git dir>/revu/`, and the lock files by which the reviewer's revu and an agent's `revu ask` notice each other. No server. |
 | `agent.rs` | The commands a coding agent runs. `skill.md` is the skill `revu setup` installs; keep it in step with them. |
 | `open_window.rs` | Opens revu in a new pane or window for `revu ask`. |
-| `github.rs` | `gh` calls: fetching a PR and submitting a review. |
+| `forge.rs` | Pull and merge requests: finds the host from the git remote, runs `gh` or `glab`, refuses to submit when the request changed. |
+| `github.rs` / `gitlab.rs` | What differs per host: fetching the diff and submitting a review. |
 | `search.rs` | In-diff text search over the rendered lines. |
 | `blame.rs` | `git blame --porcelain` parsing for the blame gutter. |
 | `live.rs` | Which diff sources can be reloaded, and which refresh live by default. |

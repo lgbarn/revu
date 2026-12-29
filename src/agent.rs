@@ -1,6 +1,7 @@
 //! The commands a coding agent runs: `ask` opens the review for the person and
-//! waits for their comments, `reply` and `note` answer and explain, `comments`
-//! lists, and `setup` teaches installed agents about all of this.
+//! waits for their comments, and `reply` answers them. `changes` prints a diff for
+//! the agent to review itself, and `note` leaves what it found on the lines.
+//! `comments` lists, and `setup` teaches installed agents about all of this.
 //!
 //! None of these needs a terminal. They reach the reviewer's revu through
 //! `store.rs`.
@@ -15,9 +16,10 @@ use anyhow::{bail, Context, Result};
 use crate::app::build_model;
 use crate::cli::DiffArgs;
 use crate::comments::{count_label, printable, Comment, Comments, LinePos, Reply, Stage};
-use crate::diff::{DiffModel, LineKind};
+use crate::diff::{DiffLine, DiffModel, Hunk, LineKind};
+use crate::fold::{is_generated, FOLD_MARGIN};
 use crate::open_window;
-use crate::render::parse_hunk_new_start;
+use crate::render::{parse_hunk_new_start, parse_hunk_old_start};
 use crate::source::{default_args, load_args, load_diff, Loaded, ReviewTarget};
 use crate::store::{Review, Reviews, Store};
 use crate::vcs::git::GitAdapter;
@@ -229,41 +231,188 @@ pub fn run_reply(id: u64, words: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-/// `revu note`: explain a line to the reviewer, before or while they read it.
-pub fn run_note(place: &str, words: Vec<String>) -> Result<()> {
-    let text = message(words)?;
-    let (path, line) = place
-        .rsplit_once(':')
-        .and_then(|(path, line)| Some((path, line.parse::<usize>().ok()?)))
-        .context("write the place as PATH:LINE, such as src/main.rs:42")?;
-    let store = store()?;
-    let reviews = store.load()?;
-    let open = open_review(&store, &reviews);
-    let args = match open.and_then(|key| Some(reviews.reviews.get(&key)?.args.clone())) {
-        Some(args) => args,
-        None => default_args()?,
-    };
-    let (model, target) = load(&args)?;
-    let path = path.strip_prefix("./").unwrap_or(path);
-    let pos = find_line(&model, path, line)?;
+/// The arguments of the diff that `what` names: by default the review that is
+/// open, else the one `revu ask` would open.
+fn args_for(what: &DiffArgs, store: &Store, reviews: &Reviews) -> Result<Vec<String>> {
+    let args = what.to_args();
+    if !args.is_empty() {
+        return Ok(args);
+    }
+    let open = open_review(store, reviews);
+    match open.and_then(|key| Some(reviews.reviews.get(&key)?.args.clone())) {
+        Some(args) => Ok(args),
+        None => default_args(),
+    }
+}
 
-    let mut locked = store.lock()?;
-    locked.reviews.last_id += 1;
-    let id = locked.reviews.last_id;
-    let mut comment = Comment::new(id, true, text);
-    comment.attach(&model, None, pos);
-    // Its text is for the reviewer, so there is nothing to collect.
-    comment.stage = Stage::Delivered;
-    let review = locked.reviews.reviews.entry(target.key).or_default();
-    review.args = target.args;
-    review.comments.push(comment);
-    locked.save()?;
-    say(&format!("Added note {id} on {path}:{line}.\n"));
+/// `revu changes`: the diff as text for an agent to review, each line with the
+/// number that `revu note` takes.
+pub fn run_changes(what: DiffArgs) -> Result<()> {
+    let store = store()?;
+    let args = args_for(&what, &store, &store.load()?)?;
+    let (model, _) = load(&args)?;
+    if model.files.is_empty() {
+        say("There are no changes to review.\n");
+        return Ok(());
+    }
+    say(&format!(
+        "# revu {}\n{}",
+        args.join(" "),
+        numbered_diff(&model)
+    ));
     Ok(())
 }
 
-/// The line numbered `line` in the new version of `path`.
-fn find_line(model: &DiffModel, path: &str, line: usize) -> Result<LinePos> {
+/// Every changed line with the lines around it that the reviewer sees too.
+fn numbered_diff(model: &DiffModel) -> String {
+    let mut text = String::new();
+    for file in &model.files {
+        text.push_str(&format!("\n== {}\n", printable(&file.path)));
+        if file.binary {
+            text.push_str("(binary file)\n");
+            continue;
+        }
+        if is_generated(&file.path) {
+            text.push_str("(generated, not shown)\n");
+            continue;
+        }
+        for hunk in &file.hunks {
+            let mut skipped = false;
+            for (line, number, near) in noted_lines(hunk) {
+                if !near {
+                    skipped = true;
+                    continue;
+                }
+                if std::mem::take(&mut skipped) {
+                    text.push_str("  ...\n");
+                }
+                let sign = match line.kind {
+                    LineKind::Add => '+',
+                    LineKind::Remove => '-',
+                    LineKind::Context => ' ',
+                };
+                let number = number.map_or(String::new(), |number| number.to_string());
+                text.push_str(&format!("{number:>6} {sign}{}\n", printable(&line.content)));
+            }
+        }
+    }
+    text
+}
+
+/// The lines of a hunk with the numbers that notes use, negative for removed
+/// lines, and whether each is close enough to a change to be shown unfolded.
+fn noted_lines(hunk: &Hunk) -> Vec<(&DiffLine, Option<i64>, bool)> {
+    let mut old = parse_hunk_old_start(&hunk.header).map(|n| n as i64);
+    let mut new = parse_hunk_new_start(&hunk.header).map(|n| n as i64);
+    let lines = &hunk.lines;
+    let changed = |line: &DiffLine| line.kind != LineKind::Context;
+    let mut near = vec![false; lines.len()];
+    for (index, _) in lines.iter().enumerate().filter(|(_, line)| changed(line)) {
+        let end = (index + FOLD_MARGIN + 1).min(lines.len());
+        near[index.saturating_sub(FOLD_MARGIN)..end].fill(true);
+    }
+    let mut noted = Vec::with_capacity(lines.len());
+    for (line, near) in lines.iter().zip(near) {
+        let number = match line.kind {
+            LineKind::Remove => old.map(|n| -n),
+            LineKind::Add | LineKind::Context => new,
+        };
+        noted.push((line, number, near));
+        if line.kind != LineKind::Add {
+            old = old.map(|n| n + 1);
+        }
+        if line.kind != LineKind::Remove {
+            new = new.map(|n| n + 1);
+        }
+    }
+    noted
+}
+
+/// `revu note`: leave a note on a line, or with no arguments every note of a
+/// review from stdin.
+pub fn run_note(place: Option<String>, words: Vec<String>, what: DiffArgs) -> Result<()> {
+    let whole_review = place.is_none();
+    let notes: Vec<(String, String)> = match place {
+        Some(place) => vec![(place, message(words)?)],
+        None => {
+            let mut text = String::new();
+            let mut stdin = std::io::stdin();
+            if stdin.is_terminal() {
+                bail!("write a note as PATH:LINE TEXT, or pipe in one such line for each");
+            }
+            stdin
+                .read_to_string(&mut text)
+                .context("cannot read stdin")?;
+            let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+            lines.map(split_note).collect()
+        }
+    };
+    if notes.is_empty() {
+        bail!("there are no notes on stdin");
+    }
+    let store = store()?;
+    let (model, target) = load(&args_for(&what, &store, &store.load()?)?)?;
+    // All or none, so that an agent can correct the list and send it again.
+    let mut found = Vec::new();
+    let mut problems = Vec::new();
+    for (place, text) in notes {
+        let text = printable(text.trim());
+        match find_line(&model, &place) {
+            Ok(_) if text.is_empty() => problems.push(format!("`{place}` has no text")),
+            Ok(pos) => found.push((pos, text)),
+            Err(error) => problems.push(error.to_string()),
+        }
+    }
+    if !problems.is_empty() {
+        bail!("nothing was added:\n{}", problems.join("\n"));
+    }
+
+    let mut locked = store.lock()?;
+    let Reviews { last_id, reviews } = &mut locked.reviews;
+    let review = reviews.entry(target.key).or_default();
+    review.args = target.args;
+    if whole_review {
+        review.comments.retain(|comment| !comment.is_finding());
+    }
+    let count = found.len();
+    for (pos, text) in found {
+        *last_id += 1;
+        let mut comment = Comment::new(*last_id, true, text);
+        comment.attach(&model, None, pos);
+        // Its text is for the reviewer, so there is nothing to collect.
+        comment.stage = Stage::Delivered;
+        review.comments.push(comment);
+    }
+    locked.save()?;
+    let plural = if count == 1 { "" } else { "s" };
+    say(&format!(
+        "Added {count} note{plural}. Now run `revu ask` so the reviewer can answer.\n"
+    ));
+    Ok(())
+}
+
+/// Split `PATH:LINE TEXT`. The path may hold spaces, so the place ends at the
+/// first word that ends in a line number.
+fn split_note(line: &str) -> (String, String) {
+    let mut ends = line.match_indices(' ').map(|(at, _)| at);
+    let end = ends.find(|&at| split_place(&line[..at]).is_some());
+    let (place, text) = line.split_at(end.unwrap_or(line.len()));
+    (place.to_string(), text.to_string())
+}
+
+/// Split `PATH:LINE`. The line is negative for a removed one.
+fn split_place(place: &str) -> Option<(&str, i64)> {
+    let (path, line) = place.rsplit_once(':')?;
+    let line = line.parse().ok().filter(|&line| line != 0)?;
+    Some((path.strip_prefix("./").unwrap_or(path), line))
+}
+
+/// The line that `place` names. Only lines the reviewer sees without unfolding
+/// count: a note elsewhere would go unnoticed.
+fn find_line(model: &DiffModel, place: &str) -> Result<LinePos> {
+    let Some((path, line)) = split_place(place) else {
+        bail!("`{place}` is not a place such as src/main.rs:42");
+    };
     let Some(file) = model.files.iter().position(|f| f.path == path) else {
         let paths: Vec<&str> = model.files.iter().map(|f| f.path.as_str()).collect();
         bail!(
@@ -272,24 +421,12 @@ fn find_line(model: &DiffModel, path: &str, line: usize) -> Result<LinePos> {
         );
     };
     for (hunk, lines) in model.files[file].hunks.iter().enumerate() {
-        let Some(mut number) = parse_hunk_new_start(&lines.header) else {
-            continue;
-        };
-        for (index, content) in lines.lines.iter().enumerate() {
-            if content.kind == LineKind::Remove {
-                continue;
-            }
-            if number == line {
-                return Ok(LinePos {
-                    file,
-                    hunk,
-                    line: index,
-                });
-            }
-            number += 1;
+        let mut lines = noted_lines(lines).into_iter();
+        if let Some(line) = lines.position(|(_, number, near)| near && number == Some(line)) {
+            return Ok(LinePos { file, hunk, line });
         }
     }
-    bail!("line {line} of `{path}` is not in the diff")
+    bail!("`{place}` is not a changed line or next to one; `revu changes` prints those")
 }
 
 /// Marks a skill file as ours to replace.
@@ -325,8 +462,8 @@ pub fn run_setup() -> Result<()> {
         );
     }
     say(
-        "\nIn a new agent session, type /revu (Codex: $revu), or just ask to review \
-         the changes.\n",
+        "\nIn a new agent session, type /revu (Codex: $revu) to review the \
+         changes, or /revu check to have the agent review them first.\n",
     );
     Ok(())
 }
@@ -363,14 +500,59 @@ diff --git a/a.rs b/a.rs
 ";
 
     #[test]
-    fn a_note_goes_to_the_new_line_with_that_number() {
+    fn a_note_goes_to_the_line_with_that_number() {
         let model = parse_unified_diff(DIFF);
-        assert_eq!(find_line(&model, "a.rs", 11).unwrap().line, 2);
-        assert_eq!(find_line(&model, "a.rs", 13).unwrap().line, 4);
-        let error = find_line(&model, "a.rs", 14).unwrap_err().to_string();
-        assert!(error.contains("not in the diff"), "{error}");
-        let error = find_line(&model, "b.rs", 1).unwrap_err().to_string();
-        assert!(error.ends_with("which has: a.rs"), "{error}");
+        assert_eq!(find_line(&model, "a.rs:11").unwrap().line, 2);
+        assert_eq!(find_line(&model, "./a.rs:13").unwrap().line, 4);
+        assert_eq!(find_line(&model, "a.rs:-11").unwrap().line, 1);
+        for (place, problem) in [
+            ("a.rs:14", "not a changed line"),
+            ("a.rs:-12", "not a changed line"),
+            ("a.rs", "not a place"),
+            ("b.rs:1", "which has: a.rs"),
+        ] {
+            let error = find_line(&model, place).unwrap_err().to_string();
+            assert!(error.contains(problem), "{place}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_note_far_from_any_change_is_refused() {
+        let context = " x\n".repeat(20);
+        let diff = format!(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,20 +1,21 @@\n+new\n{context}"
+        );
+        let model = parse_unified_diff(&diff);
+        assert!(find_line(&model, "a.rs:4").is_ok());
+        assert!(find_line(&model, "a.rs:5").is_err());
+        let text = numbered_diff(&model);
+        assert_eq!(
+            text,
+            "\n== a.rs\n     1 +new\n     2  x\n     3  x\n     4  x\n"
+        );
+    }
+
+    #[test]
+    fn the_printed_numbers_are_the_ones_notes_take() {
+        let text = numbered_diff(&parse_unified_diff(DIFF));
+        let expected = "\n== a.rs\n    10  fn one() {\n   -11 -    old();\n    \
+                        11 +    new();\n    12 +    extra();\n    13  }\n";
+        assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn a_note_line_splits_after_the_line_number() {
+        let split = |line| {
+            let (place, text) = split_note(line);
+            (place, text.trim().to_string())
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(
+            split("a.rs:3 see b.rs:4 too"),
+            pair("a.rs:3", "see b.rs:4 too")
+        );
+        assert_eq!(split("my file.rs:-3 why"), pair("my file.rs:-3", "why"));
+        assert_eq!(split("no place"), pair("no place", ""));
     }
 
     #[test]

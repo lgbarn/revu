@@ -1,0 +1,392 @@
+//! GitLab's side of `forge.rs`: merge requests, through the user's `glab`.
+//!
+//! A review is a set of draft notes that are published together, as on the
+//! website, so nobody sees half of one.
+//! <https://docs.gitlab.com/api/draft_notes/>
+
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+
+use crate::comments::{Comment, LinePos};
+use crate::diff::{DiffModel, LineKind};
+use crate::forge::{Forge, Verdict, Version};
+use crate::render::{parse_hunk_new_start, parse_hunk_old_start};
+
+/// Where a merge request lives, and the commits its diff compares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refs {
+    project: u64,
+    base: String,
+    start: String,
+}
+
+fn glab(args: &[&str], input: &str) -> Result<String> {
+    Forge::GitLab.run(args, input)
+}
+
+/// `glab mr view`, by default for the current branch.
+fn view(number: Option<u64>) -> Result<Value> {
+    let number = number.map(|number| number.to_string());
+    let mut args = vec!["mr", "view"];
+    args.extend(number.as_deref());
+    args.extend(["--output", "json"]);
+    serde_json::from_str(&glab(&args, "")?).context("`glab mr view` printed no JSON")
+}
+
+/// The number of the current branch's merge request.
+pub fn current_number() -> Result<u64> {
+    view(None)?["iid"]
+        .as_u64()
+        .context("`glab mr view` printed no merge request number")
+}
+
+pub fn version(number: u64) -> Result<Version> {
+    let view = view(Some(number))?;
+    let commit = |name: &str| view["diff_refs"][name].as_str().map(str::to_string);
+    let version = || {
+        Some(Version {
+            head: commit("head_sha")?,
+            gitlab: Some(Refs {
+                project: view["project_id"].as_u64()?,
+                base: commit("base_sha")?,
+                start: commit("start_sha")?,
+            }),
+        })
+    };
+    version().context("GitLab is still preparing this merge request")
+}
+
+pub fn diff(number: u64) -> Result<String> {
+    // Without `--raw`, GitLab leaves out the lines of large files.
+    let number = number.to_string();
+    glab(&["mr", "diff", &number, "--raw", "--color=never"], "")
+}
+
+/// A line as GitLab names it, with its number on each side. For an added or
+/// removed line, the other side's is the number of the line that follows.
+struct Line {
+    kind: LineKind,
+    old: usize,
+    new: usize,
+}
+
+impl Line {
+    fn at(model: &DiffModel, pos: LinePos) -> Option<Self> {
+        let hunk = model.files.get(pos.file)?.hunks.get(pos.hunk)?;
+        let kind = hunk.lines.get(pos.line)?.kind.clone();
+        let above = &hunk.lines[..pos.line];
+        let without = |kind| above.iter().filter(|line| line.kind != kind).count();
+        Some(Self {
+            kind,
+            old: parse_hunk_old_start(&hunk.header)? + without(LineKind::Add),
+            new: parse_hunk_new_start(&hunk.header)? + without(LineKind::Remove),
+        })
+    }
+
+    /// The numbers of the sides that have this line.
+    fn numbers(&self) -> Value {
+        match self.kind {
+            LineKind::Add => json!({"new_line": self.new}),
+            LineKind::Remove => json!({"old_line": self.old}),
+            LineKind::Context => json!({"old_line": self.old, "new_line": self.new}),
+        }
+    }
+
+    /// One end of a range.
+    fn range_end(&self, path: &str) -> Value {
+        let mut end = self.numbers();
+        let (old, new) = (self.old, self.new);
+        end["line_code"] = json!(format!("{}_{old}_{new}", sha1_hex(path.as_bytes())));
+        match self.kind {
+            LineKind::Add => end["type"] = json!("new"),
+            LineKind::Remove => end["type"] = json!("old"),
+            LineKind::Context => {}
+        }
+        end
+    }
+}
+
+/// Where a comment goes in the diff, or `None` when its line is not there.
+fn position(comment: &Comment, model: &DiffModel, version: &Version) -> Option<Value> {
+    let refs = version.gitlab.as_ref()?;
+    let pos = comment.pos.filter(|_| !comment.outdated)?;
+    let line = Line::at(model, pos)?;
+    let file = &model.files[pos.file];
+    let mut position = line.numbers();
+    position["position_type"] = json!("text");
+    position["base_sha"] = json!(refs.base);
+    position["start_sha"] = json!(refs.start);
+    position["head_sha"] = json!(version.head);
+    position["new_path"] = json!(file.path);
+    position["old_path"] = json!(file.meta.old_path.as_ref().unwrap_or(&file.path));
+    let start = comment.start.as_ref().and_then(|start| start.locate(model));
+    if let Some((start, true)) = start {
+        if start.file == pos.file && start != pos {
+            position["line_range"] = json!({
+                "start": Line::at(model, start)?.range_end(&file.path),
+                "end": line.range_end(&file.path),
+            });
+        }
+    }
+    Some(position)
+}
+
+/// GitLab runs a line such as `/merge` as a command. A comment is only text.
+fn without_commands(text: &str) -> String {
+    let lines = text.lines().map(|line| {
+        let body = line.trim_start();
+        let indent = &line[..line.len() - body.len()];
+        match body.strip_prefix('/') {
+            Some(rest) => format!("{indent}\\/{rest}"),
+            None => line.to_string(),
+        }
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// A comment as GitLab's "create a draft note" call takes it.
+fn draft(comment: &Comment, model: &DiffModel, version: &Version) -> Value {
+    let position = position(comment, model, version);
+    let text = if comment.anchor.is_some() && position.is_none() {
+        // No line to hang it on, so it has to say which one it was.
+        comment.export()
+    } else {
+        comment.own_text()
+    };
+    let mut draft = json!({"note": without_commands(&text)});
+    if let Some(position) = position {
+        draft["position"] = position;
+    }
+    draft
+}
+
+fn call(method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+    let mut args = vec!["api", "--method", method, path];
+    let body = body.map(Value::to_string);
+    if body.is_some() {
+        args.extend(["--header", "Content-Type: application/json", "--input", "-"]);
+    }
+    let text = glab(&args, body.as_deref().unwrap_or_default())?;
+    // Some calls answer with nothing.
+    if text.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(&text).with_context(|| format!("GitLab did not answer {path} with JSON"))
+}
+
+pub fn submit(
+    number: u64,
+    version: &Version,
+    verdict: Verdict,
+    comments: &[Comment],
+    model: &DiffModel,
+) -> Result<Option<String>> {
+    let refs = version.gitlab.as_ref().context("no GitLab project")?;
+    let request = format!("projects/{}/merge_requests/{number}", refs.project);
+    if !comments.is_empty() {
+        let author = publish(&request, version, verdict, comments, model)?;
+        if verdict == Verdict::RequestChanges && !changes_requested(&request, author) {
+            return Ok(Some(
+                "GitLab shows no request for changes from you: set it on the merge request".into(),
+            ));
+        }
+    }
+    if verdict == Verdict::Approve {
+        // GitLab checks the commit too, so nothing unseen gets approved.
+        let approve = json!({"sha": version.head});
+        let approved = call("POST", &format!("{request}/approve"), Some(&approve));
+        if let Err(error) = approved {
+            if comments.is_empty() {
+                return Err(error);
+            }
+            return Ok(Some(format!("not approved: {error:#}")));
+        }
+    }
+    Ok(None)
+}
+
+/// Publish the comments together. Returns the reviewer's user id.
+fn publish(
+    request: &str,
+    version: &Version,
+    verdict: Verdict,
+    comments: &[Comment],
+    model: &DiffModel,
+) -> Result<Option<u64>> {
+    let drafts = format!("{request}/draft_notes");
+    // Publishing takes every draft of the user, so it would send those as well.
+    let waiting = call("GET", &drafts, None)?;
+    if waiting.as_array().is_some_and(|drafts| !drafts.is_empty()) {
+        bail!("you have unpublished comments on this merge request in GitLab: submit or delete them there first");
+    }
+    let mut created = Vec::new();
+    let mut author = None;
+    let result = (|| {
+        for comment in comments {
+            let draft = draft(comment, model, version);
+            let answer = call("POST", &drafts, Some(&draft))?;
+            created.push(answer["id"].as_u64().context("GitLab returned no id")?);
+            author = answer["author_id"].as_u64();
+            if draft.get("position").is_some() && answer["position"]["new_path"].is_null() {
+                bail!("this GitLab cannot take comments on lines: that needs version 16.4");
+            }
+        }
+        let state = match verdict {
+            Verdict::RequestChanges => json!({"reviewer_state": "requested_changes"}),
+            Verdict::Comment => json!({"reviewer_state": "reviewed"}),
+            Verdict::Approve => json!({}),
+        };
+        call("POST", &format!("{drafts}/bulk_publish"), Some(&state))
+    })();
+    if let Err(error) = result {
+        // Leave nothing behind, so that the next try starts afresh.
+        for id in created {
+            let _ = call("DELETE", &format!("{drafts}/{id}"), None);
+        }
+        return Err(error);
+    }
+    Ok(author)
+}
+
+/// Whether the request for changes arrived. Older versions of GitLab ignore it,
+/// and newer ones too when the user may not approve.
+fn changes_requested(request: &str, author: Option<u64>) -> bool {
+    let reviewers = call("GET", &format!("{request}/reviewers"), None).unwrap_or_default();
+    let mut reviewers = reviewers.as_array().into_iter().flatten();
+    author.is_some()
+        && reviewers.any(|reviewer| {
+            reviewer["user"]["id"].as_u64() == author && reviewer["state"] == "requested_changes"
+        })
+}
+
+/// SHA-1, only because GitLab names files by it. RFC 3174.
+fn sha1_hex(data: &[u8]) -> String {
+    let mut state: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+    let mut message = data.to_vec();
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend((data.len() as u64 * 8).to_be_bytes());
+    for block in message.as_chunks::<64>().0 {
+        let mut words = [0u32; 80];
+        for (word, bytes) in words.iter_mut().zip(block.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*bytes);
+        }
+        for i in 16..80 {
+            let mixed = words[i - 3] ^ words[i - 8] ^ words[i - 14] ^ words[i - 16];
+            words[i] = mixed.rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = state;
+        for (i, word) in words.iter().enumerate() {
+            let (mix, constant) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5a827999),
+                20..=39 => (b ^ c ^ d, 0x6ed9eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdc),
+                _ => (b ^ c ^ d, 0xca62c1d6u32),
+            };
+            let next = a
+                .rotate_left(5)
+                .wrapping_add(mix)
+                .wrapping_add(e)
+                .wrapping_add(constant)
+                .wrapping_add(*word);
+            (e, d, c, b, a) = (d, c, b.rotate_left(30), a, next);
+        }
+        for (total, part) in state.iter_mut().zip([a, b, c, d, e]) {
+            *total = total.wrapping_add(part);
+        }
+    }
+    state.iter().map(|word| format!("{word:08x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diff::parse_unified_diff;
+
+    const DIFF: &str = "\
+diff --git a/old.rs b/new.rs
+similarity index 90%
+rename from old.rs
+rename to new.rs
+--- a/old.rs
++++ b/new.rs
+@@ -10,3 +20,4 @@
+ fn one() {
+-    old();
++    new();
++    extra();
+ }
+";
+
+    fn drafted(start: Option<usize>, line: usize) -> Value {
+        let model = parse_unified_diff(DIFF);
+        let pos = |line| LinePos {
+            file: 0,
+            hunk: 0,
+            line,
+        };
+        let mut comment = Comment::new(1, false, "Why?".to_string());
+        comment.attach(&model, start.map(pos), pos(line));
+        let version = Version {
+            head: "h".into(),
+            gitlab: Some(Refs {
+                project: 3,
+                base: "b".into(),
+                start: "s".into(),
+            }),
+        };
+        draft(&comment, &model, &version)
+    }
+
+    #[test]
+    fn a_line_is_named_by_the_sides_that_have_it() {
+        for (line, old, new) in [
+            (0, json!(10), json!(20)),
+            (1, json!(11), Value::Null),
+            (2, Value::Null, json!(21)),
+            (4, json!(12), json!(23)),
+        ] {
+            let position = &drafted(None, line)["position"];
+            assert_eq!(position["old_line"], old, "line {line}");
+            assert_eq!(position["new_line"], new, "line {line}");
+            assert_eq!(position["old_path"], "old.rs");
+            assert_eq!(position["new_path"], "new.rs");
+            assert_eq!(position["start_sha"], "s");
+            assert!(position.get("line_range").is_none());
+        }
+    }
+
+    #[test]
+    fn a_range_names_both_ends() {
+        let range = &drafted(Some(1), 3)["position"]["line_range"];
+        let file = sha1_hex(b"new.rs");
+        assert_eq!(
+            range["start"],
+            json!({"line_code": format!("{file}_11_21"), "type": "old", "old_line": 11})
+        );
+        assert_eq!(
+            range["end"],
+            json!({"line_code": format!("{file}_12_22"), "type": "new", "new_line": 22})
+        );
+    }
+
+    #[test]
+    fn a_comment_never_runs_as_a_command() {
+        assert_eq!(
+            without_commands("Fine.\n/merge\n  /close\na/b"),
+            "Fine.\n\\/merge\n  \\/close\na/b"
+        );
+    }
+
+    #[test]
+    fn sha1_matches_the_published_examples() {
+        assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(
+            sha1_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+    }
+}

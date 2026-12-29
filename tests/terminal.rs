@@ -16,7 +16,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rustix::process::{kill_process, kill_process_group, Pid, Signal};
@@ -182,8 +184,10 @@ struct Terminal {
     child: Child,
     keyboard: File,
     display: Arc<Mutex<Display>>,
+    reader: Option<JoinHandle<()>>,
+    closing: Arc<AtomicBool>,
     // Held so the terminal stays open while programs come and go.
-    _device: OwnedFd,
+    device: Option<OwnedFd>,
 }
 
 impl Terminal {
@@ -228,10 +232,21 @@ impl Terminal {
         }));
         let mut output = keyboard.try_clone().expect("clone pty");
         let sink = Arc::clone(&display);
-        std::thread::spawn(move || {
+        let closing = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&closing);
+        let reader = std::thread::spawn(move || {
+            use rustix::event::{poll, PollFd, PollFlags};
+
             let mut buffer = [0; 8192];
-            // Reading fails or ends once the last program closes the terminal.
-            while let Ok(count @ 1..) = output.read(&mut buffer) {
+            while !stop.load(Ordering::Relaxed) {
+                let mut fds = [PollFd::new(&output, PollFlags::IN)];
+                if !matches!(poll(&mut fds, 20), Ok(1..)) {
+                    continue;
+                }
+                // Reading fails or ends once the last program closes the terminal.
+                let Ok(count @ 1..) = output.read(&mut buffer) else {
+                    break;
+                };
                 let mut display = sink.lock().expect("display lock");
                 display.parser.process(&buffer[..count]);
                 display.raw.extend_from_slice(&buffer[..count]);
@@ -241,8 +256,24 @@ impl Terminal {
             child,
             keyboard,
             display,
-            _device: device,
+            reader: Some(reader),
+            closing,
+            device: Some(device),
         }
+    }
+
+    /// Take the terminal away while programs run in it, as closing its window does.
+    fn close(mut self) {
+        self.closing.store(true, Ordering::Relaxed);
+        let reader = self.reader.take().expect("still open");
+        reader.join().expect("reader ends");
+        self.device = None;
+        let null = File::open("/dev/null").expect("open /dev/null");
+        // The last handle on the terminal's side.
+        drop(std::mem::replace(&mut self.keyboard, null));
+        // Dropping `self` would kill the programs, which must end by themselves.
+        let _ = self.child.wait();
+        std::mem::forget(self);
     }
 
     fn press(&mut self, keys: &str) {
@@ -497,6 +528,44 @@ fn mouse_selects_a_file_and_copies_dragged_lines() {
 }
 
 #[test]
+fn folds_answer_to_the_click_or_key_on_them() {
+    let sandbox = Sandbox::with_changes();
+    let mut lines: Vec<String> = (1..=120).map(|n| format!("long line {n}")).collect();
+    sandbox.write("long.txt", &(lines.join("\n") + "\n"));
+    sandbox.git(&["add", "long.txt"]);
+    sandbox.git(&["commit", "-qm", "Add long.txt"]);
+    lines[59] = "changed".into();
+    sandbox.write("long.txt", &(lines.join("\n") + "\n"));
+
+    let mut revu = sandbox.revu(&["diff", "HEAD", "--mode", "stack", "--", "long.txt"]);
+    let screen = revu.wait_for("file 1/1");
+    let bars: Vec<u16> = (0..ROWS)
+        .zip(screen.lines())
+        .filter(|(_, line)| line.contains("unchanged lines"))
+        .map(|(row, _)| row)
+        .collect();
+    let [first, _last] = bars[..] else {
+        panic!("not two folds: {screen}");
+    };
+    // With wrapping on, a click on the empty space below does nothing, and a
+    // click on a fold opens it.
+    revu.press("w");
+    revu.mouse(0, 60, ROWS - 3, 'M');
+    revu.mouse(0, 60, ROWS - 3, 'm');
+    revu.mouse(0, 60, first, 'M');
+    revu.mouse(0, 60, first, 'm');
+    revu.wait_for("long line 20");
+    // The fold on the last row, with no other on screen.
+    revu.press("G");
+    let screen = revu.wait_for("long line 63");
+    assert!(screen.contains("unchanged lines"), "{screen}");
+    assert!(!screen.contains("long line 64"), "{screen}");
+    revu.press("o");
+    revu.wait_for("long line 64");
+    revu.quit();
+}
+
+#[test]
 fn show_reviews_the_named_commit_or_head() {
     let sandbox = Sandbox::with_changes();
     sandbox.git(&["commit", "-qam", "Second commit"]);
@@ -598,6 +667,30 @@ fn interrupts_restore_the_terminal() {
     kill_process(pid, Signal::Term).expect("send SIGTERM");
     // 128 + 15: it still reports dying from the signal.
     revu.expect_exit(143);
+}
+
+#[test]
+fn closing_the_terminal_ends_the_review() {
+    let sandbox = Sandbox::with_changes();
+    let record_pid = r#"echo $$ > ../pid; exec "$0" diff HEAD --mode stack"#;
+    let mut revu = sandbox.terminal(&["sh", "-c", record_pid, REVU]);
+    revu.wait_for("file 1/2");
+    revu.press("aj\rhalf a thou");
+    revu.wait_for("half a thou");
+    revu.close();
+
+    let pid = sandbox.read("pid").trim().parse().expect("pid");
+    let pid = Pid::from_raw(pid).expect("nonzero pid");
+    let deadline = Instant::now() + TIMEOUT;
+    while rustix::process::test_kill_process(pid).is_ok() {
+        if Instant::now() > deadline {
+            let _ = kill_process(pid, Signal::Kill);
+            panic!("revu still runs without its terminal");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let comments = sandbox.agent(&["comments"]);
+    assert!(comments.contains("half a thou"), "{comments}");
 }
 
 #[test]
@@ -1011,4 +1104,158 @@ fn setup_teaches_the_agents_that_are_installed() {
     let skill = sandbox.read("home/.claude/skills/revu/SKILL.md");
     assert!(skill.contains("allowed-tools: Bash(revu *)"), "{skill}");
     assert!(!sandbox.root.path().join("home/.agents").exists());
+}
+
+#[test]
+fn the_agent_reviews_first_and_the_user_decides() {
+    let sandbox = Sandbox::with_changes();
+    let changes = sandbox.agent(&["changes"]);
+    assert!(changes.contains("     5 +alpha needle one\n"), "{changes}");
+    assert!(changes.contains("   -30 -beta line 30\n"), "{changes}");
+
+    // One bad place refuses the whole list.
+    let list = "alpha.txt:5 Wrong needle.\nalpha.txt:900 Nowhere.\n";
+    let output = sandbox.piped(REVU, &["note"], list);
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(sandbox.agent(&["comments"]), "There are no comments.\n");
+
+    // A second review replaces the first one's findings.
+    for last in ["Old remark.", "Lost line."] {
+        let list = format!("alpha.txt:5 Wrong needle.\nalpha.txt:15 Fine?\nbeta.txt:-30 {last}\n");
+        printed(sandbox.piped(REVU, &["note"], &list));
+    }
+    let mut revu = sandbox.revu(&["diff", "HEAD", "--mode", "stack"]);
+    // It opens at the first finding, ready for an answer.
+    let screen = revu.wait_for("line 5  f fix it");
+    assert!(screen.contains("(3 left)"), "{screen}");
+    revu.press("\x1b");
+    let screen = revu.wait_for("3 findings (. next)");
+    assert!(screen.contains("┃ agent: Wrong needle."), "{screen}");
+    assert!(!screen.contains("Old remark."), "{screen}");
+
+    // Hidden findings cannot be hit by accident.
+    revu.press("F");
+    revu.wait_for("findings are hidden");
+    revu.wait_gone("┃ agent:");
+    revu.press(".");
+    revu.wait_for("no comments on the lines shown");
+    revu.press("F");
+    revu.wait_for("┃ agent: Wrong needle.");
+
+    let ask = sandbox.ask(&[]);
+    revu.wait_for("agent waiting");
+    revu.press(".");
+    revu.wait_for(" line 5  f fix it");
+    revu.press("f");
+    revu.wait_for("┃ you: Fix this.");
+    revu.press(".");
+    revu.wait_for(" line 15  f fix it");
+    revu.press("x");
+    revu.wait_gone("┃ agent: Fine?");
+    revu.press(",");
+    revu.wait_for(" line 5  Enter reply");
+    revu.press(",");
+    revu.wait_for("removed line 30  f fix it");
+    revu.press("q");
+    revu.expect_exit(0);
+    let output = printed(ask.wait_with_output().expect("wait for ask"));
+    assert!(
+        output.starts_with("1 comment from the reviewer"),
+        "{output}"
+    );
+    let thread = "agent: Wrong needle.\nreviewer: Fix this.\n";
+    assert!(output.contains(thread), "{output}");
+    assert!(!output.contains("Lost line."), "{output}");
+}
+
+/// A company's own GitLab: its address says nothing about what runs there.
+fn with_company_gitlab() -> Sandbox {
+    let sandbox = Sandbox::with_changes();
+    let url = "git@git.example.com:team/app.git";
+    sandbox.git(&["remote", "add", "origin", url]);
+    let glab = r#"echo "$@" >> ../glab-args
+case "$*" in
+"api projects/:fullpath") echo "{}";;
+"mr view "*) echo "{\"iid\": 7, \"project_id\": 3, \"diff_refs\": {\"base_sha\": \"b\", \"start_sha\": \"s\", \"head_sha\": \"$(cat ../head)\"}}";;
+"mr diff "*) git diff;;
+*GET*/draft_notes) echo "[]";;
+*POST*/draft_notes*--input*) cat >> ../sent; echo >> ../sent
+  case "$*" in *bulk_publish*) ;; *) echo '{"id": 5, "author_id": 9, "position": {"new_path": "x"}}';; esac;;
+*GET*/reviewers) echo '[{"user": {"id": 9}, "state": "requested_changes"}]';;
+*/approve*) cat >> ../sent; [ ! -e ../no-approval ] || { echo "401 Unauthorized" >&2; exit 1; };;
+*) echo "unexpected: $*" >&2; exit 1;;
+esac"#;
+    sandbox.script("glab", glab);
+    sandbox.script("gh", "echo no >&2; exit 1");
+    fs::write(sandbox.root.path().join("head"), "abc123").expect("write head");
+    sandbox
+}
+
+#[test]
+fn the_same_commands_review_on_a_companys_gitlab() {
+    let sandbox = with_company_gitlab();
+    // Either word works on either host.
+    for command in ["pr", "mr"] {
+        let revu = sandbox.revu(&[command, "--mode", "stack"]);
+        revu.wait_for("file 1/2");
+        revu.quit();
+    }
+    let mut revu = sandbox.revu(&["pr", "--mode", "stack"]);
+    revu.wait_for("file 1/2");
+    revu.press("aj\rwhy?\r");
+    revu.wait_for("┃ why?");
+    revu.press("S");
+    revu.wait_for("To GitLab, and request changes");
+
+    fs::write(sandbox.root.path().join("head"), "def456").expect("write head");
+    revu.press("\r");
+    revu.wait_for("the merge request has new commits");
+    assert!(!sandbox.root.path().join("sent").exists());
+    revu.press("r");
+    revu.wait_for("file 1/2");
+    revu.press("Sjj\r");
+    revu.wait_for("requested changes on MR 7 with 1 comment");
+    let sent = sandbox.read("sent");
+    for part in [
+        r#""note":"why?""#,
+        r#""new_line":5"#,
+        r#""head_sha":"def456""#,
+        r#""reviewer_state":"requested_changes""#,
+    ] {
+        assert!(sent.contains(part), "no {part} in {sent}");
+    }
+    let calls = sandbox.read("glab-args");
+    let publish = "projects/3/merge_requests/7/draft_notes/bulk_publish";
+    assert!(calls.contains(publish), "{calls}");
+
+    // Comments that arrived are not kept, even if the approval was refused.
+    fs::write(sandbox.root.path().join("no-approval"), "").expect("write marker");
+    revu.press("aj\rfine\r");
+    revu.wait_for("┃ fine");
+    revu.press("Sj\r");
+    revu.wait_for("submitted 1 comment to MR 7, but not approved");
+    revu.wait_gone("┃ fine");
+    revu.quit();
+}
+
+#[test]
+fn an_unknown_host_says_how_to_sign_in() {
+    let sandbox = with_company_gitlab();
+    sandbox.script("glab", "echo no such host >&2; exit 1");
+    let output = sandbox.piped(REVU, &["pr"], "");
+    let error = String::from_utf8_lossy(&output.stderr).into_owned();
+    let login = "glab auth login --hostname git.example.com";
+    assert!(
+        error.contains("cannot tell what runs at git.example.com"),
+        "{error}"
+    );
+    assert!(error.contains(login), "{error}");
+
+    // The repository's own files give it away.
+    sandbox.write(".gitlab-ci.yml", "");
+    let output = sandbox.piped(REVU, &["pr"], "");
+    let error = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(error.contains("no such host"), "{error}");
+    assert!(error.contains(&format!("run `{login}`")), "{error}");
+    assert!(!error.contains("GitHub"), "{error}");
 }

@@ -6,7 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 
 use super::{DiffOptions, VcsAdapter};
 
@@ -183,6 +183,35 @@ impl GitAdapter {
         Ok(!out.stdout.is_empty())
     }
 
+    /// The changes between two commits or trees, given by id.
+    fn diff_commits(&self, old: &str, new: &str) -> Result<String> {
+        let mut args = patch_args(&["diff"]);
+        args.extend([old, new, "--"].map(str::to_string));
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = self.run(&refs)?;
+        if !out.status.success() {
+            bail!(
+                "git diff failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// The URL of the remote that this branch uses, else of `origin`, else of the
+    /// first one.
+    pub fn remote_url(&self) -> Option<String> {
+        let branch = self.line(&["symbolic-ref", "-q", "--short", "HEAD"]);
+        let used = branch
+            .and_then(|branch| self.line(&["config", &format!("branch.{branch}.remote")]))
+            // `.` is this repository itself.
+            .filter(|remote| remote != ".");
+        let url = |remote: String| self.line(&["remote", "get-url", "--", &remote]);
+        used.and_then(url)
+            .or_else(|| url("origin".to_string()))
+            .or_else(|| self.line(&["remote"]).and_then(url))
+    }
+
     /// The commit where `HEAD` left the default branch: the remote's, else a
     /// local `main` or `master`.
     pub fn branch_base(&self) -> Option<String> {
@@ -298,20 +327,27 @@ impl VcsAdapter for GitAdapter {
             return Err(anyhow!("git stash show failed: {}", stderr.trim()));
         }
 
-        let mut args = patch_args(&["stash", "show", "-p"]);
-        args.extend(["--end-of-options".to_string(), reff.to_string()]);
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = self.run(&refs)?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(anyhow!("git stash show failed: {}", stderr.trim()));
+        // Not `git stash show`: git 2.55 prints freed memory where the path
+        // prefixes belong. A stash is a commit on top of the one it started from.
+        let commit = |suffix: &str| self.commit_id(&format!("{reff}{suffix}"));
+        let (Some(base), Some(_index), Some(stash)) = (commit("^1"), commit("^2"), commit(""))
+        else {
+            bail!("`{reff}` is not a stash");
+        };
+        let mut patch = self.diff_commits(&base, &stash)?;
+        let setting = ["config", "--type=bool", "stash.showIncludeUntracked"];
+        if self.line(&setting).as_deref() == Some("true") {
+            let empty = self.line(&["hash-object", "-t", "tree", null_device()]);
+            if let (Some(untracked), Some(empty)) = (commit("^3"), empty) {
+                patch.push_str(&self.diff_commits(&empty, &untracked)?);
+            }
         }
         let mut text = String::from_utf8_lossy(&metadata.stdout).into_owned();
         if !text.ends_with('\n') {
             text.push('\n');
         }
         text.push('\n');
-        text.push_str(&String::from_utf8_lossy(&out.stdout));
+        text.push_str(&patch);
         Ok(text)
     }
 
@@ -760,6 +796,31 @@ mod tests {
 
         let adapter = GitAdapter::in_dir(p);
         assert!(adapter.revision_show("does-not-exist-ref").is_err());
+    }
+
+    #[test]
+    fn stash_show_keeps_whole_paths_and_untracked_files_if_configured() {
+        let dir = fixture_repo();
+        let p = dir.path();
+        fs::create_dir(p.join("a")).unwrap();
+        fs::write(p.join("a/f.txt"), "one\n").unwrap();
+        git(p, &["add", "."]);
+        git(p, &["commit", "-qm", "add a/f.txt"]);
+        fs::write(p.join("a/f.txt"), "two\n").unwrap();
+        fs::write(p.join("loose.txt"), "loose\n").unwrap();
+        git(p, &["stash", "-q", "--include-untracked"]);
+
+        let adapter = GitAdapter::in_dir(p);
+        let paths = || {
+            let text = adapter.stash_show("stash@{0}").unwrap();
+            let files = crate::diff::parse_unified_diff_colored(&text).files;
+            files.into_iter().map(|file| file.path).collect::<Vec<_>>()
+        };
+        assert_eq!(paths(), ["a/f.txt"]);
+        git(p, &["config", "stash.showIncludeUntracked", "true"]);
+        assert_eq!(paths(), ["a/f.txt", "loose.txt"]);
+        let error = adapter.stash_show("HEAD").unwrap_err().to_string();
+        assert_eq!(error, "`HEAD` is not a stash");
     }
 
     #[test]

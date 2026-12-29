@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or quits. `revu reply` answers a comment and `revu note` explains a line; both
   appear in an open revu. `revu setup` installs the skill that teaches this to
   Claude Code, Codex, and agents that read `~/.agents/skills`.
+- An agent can review first, when asked to (`/revu check`). `revu changes` prints
+  the diff with line numbers for it, and `revu note` leaves its findings on the
+  lines. revu opens at the first one. The reviewer goes through them with `.` and `,`, has one fixed with `f`,
+  dismisses it with `x`, or hides them all with `F`.
 - Comments on a line (`a` or a click), a range of lines (`v`), or the whole change
   (`A`). They are kept in the git directory between sessions. Quitting prints new
   ones as plain text with their file, line number, and code; `y` copies them, and
@@ -24,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `revu pr [N]` reviews a pull request, by default the current branch's. `S`
   submits the comments to GitHub, with an approval or a request for changes if
   wanted, through `gh`.
+- GitLab merge requests, with the same commands and keys, through `glab`. The git
+  remote tells which host it is, also at a company's own address. `revu mr` and
+  `--mr` are the same as `revu pr` and `--pr`, on both hosts.
 - Blame for commits and revision ranges.
 
 ### Changed
@@ -31,6 +38,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `B` says why when blame cannot be shown. It used to do nothing.
 - Pasting into a prompt inserts the text. A line break in it used to end the
   prompt, and what followed ran as commands.
+
+### Fixed
+
+- revu quits when its terminal is closed. Before, it could keep running without a
+  window and use a full CPU core.
+- `revu stash show` shows the right paths with git 2.55. They were garbled, or lost
+  a leading `a/` or `b/` folder, so `e` opened the wrong file.
+- Clicking a fold works with line wrap on, and clicking the empty space below a
+  short diff no longer toggles its last fold.
+- `o` and `Enter` toggle a fold on the last row at the end of a diff.
 
 ## [0.4.0] - 2026-12-29
 
