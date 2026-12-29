@@ -101,6 +101,8 @@ impl Sandbox {
             .env("TERM", "xterm-256color")
             // Answers "is the background dark?" without querying the terminal.
             .env("COLORFGBG", "15;0")
+            // Stops `revu ask` from opening a real window on a Mac.
+            .env("SSH_CONNECTION", "test")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null");
         for role in ["AUTHOR", "COMMITTER"] {
@@ -142,12 +144,32 @@ impl Sandbox {
         self.terminal(&argv)
     }
 
+    /// Start `revu ask` the way an agent does: in the background, no terminal.
+    fn ask(&self, args: &[&str]) -> Child {
+        let mut command = self.command(REVU);
+        command.arg("ask").args(args).stdin(Stdio::null());
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.spawn().expect("spawn revu ask")
+    }
+
+    /// Run a revu command that needs no terminal, and return what it prints.
+    #[track_caller]
+    fn agent(&self, args: &[&str]) -> String {
+        printed(self.piped(REVU, args, ""))
+    }
+
     /// Run a command in a new terminal.
     fn terminal(&self, argv: &[&str]) -> Terminal {
         let mut command = self.command("sh");
         command.args(["-c", WRAPPER, "sh"]).args(argv);
         Terminal::spawn(command)
     }
+}
+
+#[track_caller]
+fn printed(output: Output) -> String {
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).expect("utf-8 output")
 }
 
 /// Everything the terminal has received, raw and as a screen.
@@ -544,10 +566,14 @@ fn pager_hands_other_text_on() {
 #[test]
 fn pr_diff_comes_from_the_gh_command() {
     let sandbox = Sandbox::with_changes();
-    sandbox.script("gh", r#"echo "$@" > ../gh-args; git diff"#);
+    sandbox.script(
+        "gh",
+        r#"echo "$@" >> ../gh-args; [ "$2" = view ] || git diff"#,
+    );
     let revu = sandbox.revu(&["diff", "--pr", "7"]);
     revu.wait_for("beta changed");
-    assert_eq!(sandbox.read("gh-args"), "pr diff 7\n");
+    let calls = sandbox.read("gh-args");
+    assert!(calls.contains("pr diff 7\n"), "{calls}");
     revu.quit();
 
     sandbox.script("gh", "echo no such pull request >&2; exit 1");
@@ -735,4 +761,254 @@ fn pasted_text_never_runs_as_commands() {
     revu.wait_for("/needle  3 matches");
     revu.press("\r\x1b");
     revu.quit();
+}
+
+#[test]
+fn an_agent_asks_gets_comments_and_replies() {
+    let sandbox = Sandbox::with_changes();
+    let mut revu = sandbox.revu(&["diff", "HEAD", "--mode", "stack"]);
+    revu.wait_for("file 1/2");
+    let ask = sandbox.ask(&[]);
+    revu.wait_for("agent waiting: S sends");
+    revu.press("aj\rrename this\r");
+    revu.wait_for("┃ rename this");
+    revu.press("Asplit it up\r");
+    revu.wait_for("┃ split it up");
+    revu.press("S");
+    revu.wait_for("sent 2 comments to your agent");
+    let output = printed(ask.wait_with_output().expect("wait for ask"));
+    assert!(
+        output.starts_with(
+            "2 comments from the reviewer:\n\n\
+             #2 The change as a whole\nsplit it up\n\n\
+             #1 alpha.txt:5\n> alpha needle one\nrename this\n"
+        ),
+        "{output}"
+    );
+    assert!(output.contains("revu reply <number>"), "{output}");
+    revu.wait_gone("agent waiting");
+
+    // Answers appear while revu stays open, and a reply goes back.
+    sandbox.agent(&["reply", "1", "Renamed", "it."]);
+    revu.wait_for("┃ agent: Renamed it.");
+    let ask = sandbox.ask(&[]);
+    revu.wait_for("agent waiting");
+    revu.wait_for("agent waiting: S sends  line 5  Enter reply");
+    revu.press("\r");
+    revu.wait_for("Reply on line 5");
+    revu.press("not quite\r");
+    revu.wait_for("┃ you: not quite");
+    revu.press("q");
+    let screen = revu.expect_exit(0);
+    assert!(screen.contains("1 comment sent to your agent"), "{screen}");
+    let output = printed(ask.wait_with_output().expect("wait for ask"));
+    let thread = "rename this\nagent: Renamed it.\nreviewer: not quite\n";
+    assert!(output.contains(thread), "{output}");
+    assert!(!output.contains("split it up"), "sent twice: {output}");
+
+    let error = sandbox.piped(REVU, &["reply", "9", "what"], "");
+    assert!(!error.status.success(), "{error:?}");
+}
+
+#[test]
+fn a_review_without_comments_ends_the_wait() {
+    let sandbox = Sandbox::with_changes();
+    let ask = sandbox.ask(&["--wait"]);
+    let revu = sandbox.revu(&[]);
+    revu.wait_for("agent waiting");
+    revu.quit();
+    let output = printed(ask.wait_with_output().expect("wait for ask"));
+    assert_eq!(output, "The reviewer finished without comments.\n");
+}
+
+#[test]
+fn comments_left_earlier_are_handed_over_at_once() {
+    let sandbox = Sandbox::with_changes();
+    let mut revu = sandbox.revu(&[]);
+    revu.wait_for("file 1/2");
+    revu.press("aafix\r");
+    revu.wait_for("┃ fix");
+    revu.press("q");
+    let screen = revu.expect_exit(0);
+    assert!(screen.contains("tell it: run `revu ask`"), "{screen}");
+    // It is still there the next time, and is not printed again.
+    let mut revu = sandbox.revu(&[]);
+    revu.wait_for("┃ fix");
+    revu.press("q");
+    let screen = revu.expect_exit(0);
+    assert!(!screen.contains("alpha.txt:5"), "{screen}");
+
+    let output = sandbox.agent(&["ask"]);
+    assert!(
+        output.starts_with("1 comment from the reviewer"),
+        "{output}"
+    );
+
+    // Once the change is committed, the comment has done its job.
+    sandbox.git(&["commit", "-qam", "Second commit"]);
+    sandbox.write("alpha.txt", "short\n");
+    let revu = sandbox.revu(&[]);
+    revu.wait_for("file 1/1");
+    revu.quit();
+    assert_eq!(sandbox.agent(&["comments"]), "There are no comments.\n");
+}
+
+#[test]
+fn ask_opens_a_tmux_pane_or_says_what_to_do() {
+    let sandbox = Sandbox::with_changes();
+    let output = sandbox.piped(REVU, &["ask"], "");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("run `revu ask --wait`"), "{stderr}");
+
+    let tmux = r#"case $1 in display-message) echo 200;; *) printf '%s\n' "$@" > ../tmux;; esac"#;
+    sandbox.script("tmux", tmux);
+    let mut command = sandbox.command(REVU);
+    command
+        .args(["ask"])
+        .env("TMUX", "x")
+        .env("TMUX_PANE", "%3");
+    command.stdin(Stdio::null()).stdout(Stdio::piped());
+    let ask = command.spawn().expect("spawn revu ask");
+    let revu = sandbox.revu(&["diff", "HEAD"]);
+    revu.wait_for("agent waiting");
+    revu.quit();
+    let output = printed(ask.wait_with_output().expect("wait for ask"));
+    assert!(output.contains("without comments"), "{output}");
+}
+
+#[test]
+fn notes_from_the_agent_are_shown_on_their_lines() {
+    let sandbox = Sandbox::with_changes();
+    sandbox.agent(&["note", "beta.txt:30", "Kept", "on", "purpose."]);
+    let revu = sandbox.revu(&["diff", "HEAD", "--mode", "stack"]);
+    let screen = revu.wait_for("┃ agent: Kept on purpose.");
+    let rows: Vec<&str> = screen.lines().collect();
+    let note = rows.iter().position(|row| row.contains("┃ agent:"));
+    assert!(rows[note.expect("note") - 1].contains("+beta changed"));
+    revu.quit();
+    let output = sandbox.piped(REVU, &["note", "beta.txt:900", "x"], "");
+    assert!(!output.status.success(), "{output:?}");
+}
+
+#[test]
+fn plain_revu_picks_what_there_is_to_review() {
+    let sandbox = Sandbox::with_changes();
+    // Staged changes count: `git add` must not empty the review.
+    sandbox.git(&["add", "alpha.txt"]);
+    let revu = sandbox.revu(&[]);
+    revu.wait_for("file 1/2");
+    revu.quit();
+
+    sandbox.git(&["branch", "-M", "main"]);
+    sandbox.git(&["checkout", "-qb", "topic"]);
+    sandbox.git(&["commit", "-qam", "Second commit"]);
+    sandbox.write("gamma.txt", "gamma\n");
+    sandbox.git(&["add", "."]);
+    sandbox.git(&["commit", "-qm", "Third commit"]);
+    let revu = sandbox.revu(&[]);
+    let screen = revu.wait_for("file 1/3");
+    assert!(!screen.contains("Third commit"), "{screen}");
+    revu.quit();
+
+    sandbox.git(&["branch", "-M", "main"]);
+    let revu = sandbox.revu(&[]);
+    revu.wait_for("Third commit");
+    revu.quit();
+}
+
+#[test]
+fn a_range_of_lines_takes_one_comment() {
+    let sandbox = Sandbox::with_changes();
+    let mut revu = sandbox.revu(&["diff", "--mode", "stack"]);
+    revu.wait_for("file 1/2");
+    revu.press("ajvj");
+    revu.wait_for("lines to line 6  j/k extend");
+    revu.press("\rboth\r");
+    revu.wait_for("┃ both");
+    revu.press("q");
+    let screen = revu.expect_exit(0);
+    let expected = "alpha.txt:5-6\n> +alpha needle one\n> +alpha needle extra\nboth\n";
+    assert!(screen.contains(expected), "{screen}");
+}
+
+#[test]
+fn reviewed_files_fold_until_they_change() {
+    let sandbox = Sandbox::with_changes();
+    let mut revu = sandbox.revu(&["diff", "HEAD", "--mode", "stack"]);
+    revu.wait_for("file 1/2");
+    revu.press("R");
+    revu.wait_for("file 2/2  1 reviewed");
+    revu.press("g");
+    let screen = revu.wait_for("lines hidden (reviewed)");
+    assert!(screen.contains("✓ alpha.txt"), "{screen}");
+    assert!(!screen.contains("+alpha needle one"), "{screen}");
+    revu.quit();
+
+    let alpha = sandbox.read("work/alpha.txt");
+    sandbox.write("alpha.txt", &alpha.replace("needle one", "needle new"));
+    let revu = sandbox.revu(&["diff", "HEAD", "--mode", "stack"]);
+    let screen = revu.wait_for("+alpha needle new");
+    assert!(!screen.contains("reviewed"), "{screen}");
+    revu.quit();
+}
+
+#[test]
+fn a_pull_request_review_is_submitted_through_gh() {
+    let sandbox = Sandbox::with_changes();
+    let gh = r#"case "$1 $2" in
+"pr view") echo "{\"number\": 7, \"headRefOid\": \"$(cat ../head)\"}";;
+"pr diff") git diff;;
+"api --method") echo "$@" > ../api; cat > ../review;;
+esac"#;
+    sandbox.script("gh", gh);
+    let head = sandbox.root.path().join("head");
+    fs::write(&head, "abc123").expect("write head");
+    let mut revu = sandbox.revu(&["pr", "--mode", "stack"]);
+    revu.wait_for("file 1/2");
+    revu.press("aj\rwhy?\r");
+    revu.wait_for("┃ why?");
+    revu.press("S");
+    revu.wait_for("To GitHub, and approve");
+
+    // Code pushed after the diff was loaded must not be approved unseen.
+    fs::write(&head, "def456").expect("write head");
+    revu.press("j\r");
+    revu.wait_for("has new commits");
+    assert!(!sandbox.root.path().join("review").exists());
+    revu.press("r");
+    revu.wait_for("file 1/2");
+    revu.press("Sjj\r");
+    revu.wait_for("requested changes on PR 7 with 1 comment");
+    let api = sandbox.read("api");
+    assert!(
+        api.contains("repos/{owner}/{repo}/pulls/7/reviews"),
+        "{api}"
+    );
+    let review = sandbox.read("review");
+    for part in [
+        r#""event":"REQUEST_CHANGES""#,
+        r#""commit_id":"def456""#,
+        r#""line":5"#,
+        r#""body":"why?""#,
+    ] {
+        assert!(review.contains(part), "no {part} in {review}");
+    }
+    assert!(
+        !revu.screen().contains("┃ why?"),
+        "submitted but still here"
+    );
+    revu.quit();
+}
+
+#[test]
+fn setup_teaches_the_agents_that_are_installed() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.piped(REVU, &["setup"], "");
+    assert!(!output.status.success(), "{output:?}");
+    fs::create_dir(sandbox.root.path().join("home/.claude")).expect("create directory");
+    sandbox.agent(&["setup"]);
+    let skill = sandbox.read("home/.claude/skills/revu/SKILL.md");
+    assert!(skill.contains("allowed-tools: Bash(revu *)"), "{skill}");
+    assert!(!sandbox.root.path().join("home/.agents").exists());
 }

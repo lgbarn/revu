@@ -1,9 +1,10 @@
 //! revu — a fast, memory-safe terminal diff and code-review tool.
 //!
-//! `main` parses the CLI (`cli`) and dispatches each subcommand to an
-//! `app::run_*` entry point, which loads the diff, parses it (`diff`), and
-//! renders it interactively (`render`).
+//! `main` parses the CLI (`cli`), loads the diff a subcommand names (`source`),
+//! and reviews it interactively (`app`). The commands for coding agents (`agent`)
+//! need no terminal.
 
+mod agent;
 mod app;
 mod blame;
 mod cli;
@@ -11,20 +12,25 @@ mod comments;
 mod config;
 mod diff;
 mod fold;
+mod github;
 mod highlight;
 mod live;
+mod open_window;
 mod osc;
 mod pager;
 mod render;
 mod search;
+mod source;
 mod state;
+mod store;
 mod theme;
 mod vcs;
 mod worddiff;
 
 use clap::Parser;
 
-use cli::{Cli, Command, StashCmd};
+use cli::{Cli, Command, DiffArgs, StashCmd};
+use config::ConfigOverrides;
 
 fn main() {
     if let Err(e) = run() {
@@ -36,33 +42,39 @@ fn main() {
 }
 
 fn run() -> anyhow::Result<()> {
-    let cli = Cli::parse();
-    match cli.command {
-        Command::Diff {
-            staged,
-            exclude_untracked,
-            pr,
-            display,
-            targets,
-            paths,
-        } => app::run_diff(
-            staged,
-            exclude_untracked,
-            pr,
-            targets,
-            paths,
-            display.into_overrides(),
-        ),
-        Command::Show { reff, display } => app::run_show(reff, display.into_overrides()),
+    let Some(command) = Cli::parse().command else {
+        let args = source::default_args()?;
+        return source::load_args(&args)?.review(&ConfigOverrides::default());
+    };
+    match command {
+        Command::Diff { what, display } => {
+            source::load_diff(what)?.review(&display.into_overrides())
+        }
+        Command::Pr { number, display } => {
+            let pr = Some(number.map_or_else(github::current_number, Ok)?);
+            let what = DiffArgs {
+                pr,
+                ..DiffArgs::default()
+            };
+            source::load_diff(what)?.review(&display.into_overrides())
+        }
+        Command::Ask { wait, what } => agent::run_ask(what, wait),
+        Command::Reply { id, text } => agent::run_reply(id, text),
+        Command::Note { place, text } => agent::run_note(&place, text),
+        Command::Comments => agent::run_comments(),
+        Command::Setup => agent::run_setup(),
+        Command::Show { reff, display } => {
+            source::load_show(reff)?.review(&display.into_overrides())
+        }
         Command::Stash {
             cmd: StashCmd::Show { reff, display },
-        } => app::run_stash_show(reff, display.into_overrides()),
+        } => source::load_stash(reff)?.review(&display.into_overrides()),
         Command::Difftool {
             left,
             right,
             path,
             display,
-        } => app::run_difftool(left, right, path, display.into_overrides()),
+        } => source::load_difftool(left, right, path)?.review(&display.into_overrides()),
         Command::Pager { display } => pager::run_pager(display.into_overrides()),
         Command::Patch { file, display } => pager::run_patch(file, display.into_overrides()),
     }

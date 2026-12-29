@@ -9,13 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Line comments: `a` or a click puts a cursor on a line, `Enter` writes a comment
-  that shows below it, and `x` deletes it. Quitting prints all comments as plain
-  text with their file, line number, and code; `y` copies them, and
+- Reviews with a coding agent. `revu ask` opens the review in a pane or window
+  next to the agent, waits, and prints the comments when the reviewer presses `S`
+  or quits. `revu reply` answers a comment and `revu note` explains a line; both
+  appear in an open revu. `revu setup` installs the skill that teaches this to
+  Claude Code, Codex, and agents that read `~/.agents/skills`.
+- Comments on a line (`a` or a click), a range of lines (`v`), or the whole change
+  (`A`). They are kept in the git directory between sessions. Quitting prints new
+  ones as plain text with their file, line number, and code; `y` copies them, and
   `--comments <FILE>` saves them instead.
+- `revu` without a command reviews the uncommitted changes, else what the branch
+  adds to the default branch, else the last commit.
+- `R` marks a file reviewed: it folds away until its diff changes.
+- `revu pr [N]` reviews a pull request, by default the current branch's. `S`
+  submits the comments to GitHub, with an approval or a request for changes if
+  wanted, through `gh`.
+- Blame for commits and revision ranges.
 
 ### Changed
 
+- `B` says why when blame cannot be shown. It used to do nothing.
 - Pasting into a prompt inserts the text. A line break in it used to end the
   prompt, and what followed ran as commands.
 

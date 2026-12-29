@@ -150,6 +150,54 @@ impl GitAdapter {
         })
     }
 
+    /// The first line git prints for `args`, when it succeeds and prints one.
+    fn line(&self, args: &[&str]) -> Option<String> {
+        let out = self.run(args).ok().filter(|out| out.status.success())?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.lines().next().map(str::to_string)
+    }
+
+    /// The full id of the commit that `rev` names.
+    pub fn commit_id(&self, rev: &str) -> Option<String> {
+        let commit = format!("{rev}^{{commit}}");
+        self.line(&["rev-parse", "--verify", "-q", "--end-of-options", &commit])
+    }
+
+    /// Where this worktree's private files go.
+    pub fn git_dir(&self) -> Result<PathBuf> {
+        self.repo_root()?;
+        let out = self.run(&["rev-parse", "--absolute-git-dir"])?;
+        if !out.status.success() {
+            return Err(anyhow!("git did not say where its directory is"));
+        }
+        pathbuf_from_git_line(out.stdout)
+    }
+
+    /// Whether anything is uncommitted: staged, unstaged, or untracked.
+    pub fn has_changes(&self) -> Result<bool> {
+        let out = self.run(&["status", "--porcelain"])?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(anyhow!("git status failed: {}", stderr.trim()));
+        }
+        Ok(!out.stdout.is_empty())
+    }
+
+    /// The commit where `HEAD` left the default branch: the remote's, else a
+    /// local `main` or `master`.
+    pub fn branch_base(&self) -> Option<String> {
+        let remote = self.line(&["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]);
+        let usual = [
+            "refs/remotes/origin/main",
+            "refs/remotes/origin/master",
+            "refs/heads/main",
+            "refs/heads/master",
+        ];
+        let mut candidates = remote.into_iter().chain(usual.map(str::to_string));
+        let default = candidates.find(|name| self.commit_id(name).is_some())?;
+        self.line(&["merge-base", "HEAD", &default])
+    }
+
     /// Whether git knows a path matching `arg`, including an untracked file that
     /// is not ignored, and a tracked file that was deleted from the working tree
     /// or from the index.

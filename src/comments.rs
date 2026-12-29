@@ -1,13 +1,21 @@
-//! Line comments: notes the reviewer leaves on diff lines, kept in memory and
-//! exported as plain text for a person or a coding agent to act on.
+//! Line comments: the threads a reviewer and a coding agent leave on diff lines.
 //!
 //! A comment remembers the line it was written on (its text, number, and
 //! neighbors), so it can follow that line when the diff is refreshed. If the line
 //! is gone the comment is kept and marked outdated: a refresh never drops one.
-//! Pure over the [`DiffModel`]; the app owns the keys, clipboard, and file.
+//!
+//! [`Comments`] is one open review. `store.rs` keeps it in the git directory, so
+//! it outlives the session and an agent's `revu reply` shows up while it is open;
+//! without a store (a pipe, two files) it lives in memory. The app owns the keys
+//! and the clipboard.
 
-use crate::diff::{DiffLine, DiffModel, Hunk, LineKind};
+use std::hash::Hasher;
+
+use serde::{Deserialize, Serialize};
+
+use crate::diff::{DiffLine, DiffModel, FileDiff, Hunk, LineKind};
 use crate::render::{parse_hunk_new_start, parse_hunk_old_start};
+use crate::store::{Presence, Review, Reviews, Stamp, Store};
 
 /// A line's place in one particular [`DiffModel`]. Orders as the diff reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -18,7 +26,7 @@ pub struct LinePos {
 }
 
 /// What identifies a line across refreshes, and what the export says about it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Anchor {
     path: String,
     /// Set in a commit's diff, where a line number alone would be ambiguous.
@@ -146,120 +154,626 @@ impl Anchor {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Comment {
-    anchor: Anchor,
-    /// Where to show it; `None` while its file is not in the diff.
-    pub pos: Option<LinePos>,
-    /// The commented line is no longer in the diff.
-    pub outdated: bool,
+/// Where a comment is in its way to the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stage {
+    /// Still being written: the review it belongs to is not finished.
+    #[default]
+    Draft,
+    /// Finished, and waiting for an agent to collect it.
+    Sent,
+    /// Collected. Only a new reply makes it worth collecting again.
+    Delivered,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reply {
+    #[serde(default)]
+    pub from_agent: bool,
     pub text: String,
 }
 
-/// Every comment of the session.
-#[derive(Debug, Default)]
+/// A comment and the replies to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Comment {
+    /// Names the comment in `revu reply`. Never reused within a repository.
+    pub id: u64,
+    #[serde(default)]
+    pub from_agent: bool,
+    /// The line it is about, or the last one of several. `None` is a comment on
+    /// the change as a whole.
+    #[serde(default)]
+    pub anchor: Option<Anchor>,
+    /// The first line, when it covers several.
+    #[serde(default)]
+    pub start: Option<Anchor>,
+    /// The lines covered, as the diff shows them, when there are several.
+    #[serde(default)]
+    quote: Vec<String>,
+    pub text: String,
+    #[serde(default)]
+    pub replies: Vec<Reply>,
+    #[serde(default)]
+    pub stage: Stage,
+    /// The commented line is no longer in the diff.
+    #[serde(default)]
+    pub outdated: bool,
+    /// Where to show it; `None` while its file is not in the diff.
+    #[serde(skip)]
+    pub pos: Option<LinePos>,
+}
+
+/// Longest quote in an export. The agent can read the rest in the file.
+const QUOTE_MAX: usize = 12;
+
+impl Comment {
+    pub fn new(id: u64, from_agent: bool, text: String) -> Self {
+        Self {
+            id,
+            from_agent,
+            anchor: None,
+            start: None,
+            quote: Vec::new(),
+            text,
+            replies: Vec::new(),
+            stage: Stage::Draft,
+            outdated: false,
+            pos: None,
+        }
+    }
+
+    /// Put the comment on the line at `pos`, or on `start` to `pos` when that is
+    /// an earlier line of the same hunk.
+    pub fn attach(&mut self, model: &DiffModel, start: Option<LinePos>, pos: LinePos) {
+        self.anchor = Anchor::new(model, pos);
+        self.pos = Some(pos);
+        self.start = None;
+        self.quote.clear();
+        let same_hunk = |s: &LinePos| (s.file, s.hunk) == (pos.file, pos.hunk) && s.line < pos.line;
+        if let Some(start) = start.filter(same_hunk) {
+            self.start = Anchor::new(model, start);
+            self.quote = model.files[pos.file].hunks[pos.hunk].lines[start.line..=pos.line]
+                .iter()
+                .map(|line| {
+                    let sign = match line.kind {
+                        LineKind::Add => '+',
+                        LineKind::Remove => '-',
+                        LineKind::Context => ' ',
+                    };
+                    format!("{sign}{}", line.content)
+                })
+                .collect();
+        }
+    }
+
+    /// Whether the reviewer can still change its text. Once an agent has read or
+    /// answered it, only a reply makes sense.
+    pub fn is_editable(&self) -> bool {
+        !self.from_agent && self.replies.is_empty() && self.stage != Stage::Delivered
+    }
+
+    /// Whether the agent had the last word.
+    pub fn is_answered(&self) -> bool {
+        self.replies.last().is_some_and(|reply| reply.from_agent)
+    }
+
+    /// What the reviewer wrote in this thread, for readers outside of it.
+    pub fn own_text(&self) -> String {
+        let first = (!self.from_agent).then_some(self.text.as_str());
+        let replies = self.replies.iter().filter(|reply| !reply.from_agent);
+        let texts = first.into_iter().chain(replies.map(|r| r.text.as_str()));
+        texts.collect::<Vec<_>>().join("\n\n")
+    }
+
+    fn is_from_user(&self) -> bool {
+        !self.from_agent || self.replies.iter().any(|reply| !reply.from_agent)
+    }
+
+    /// Find its line in `model`. `partial` says the diff shows only part of the
+    /// review, so a missing file does not mean the change is gone.
+    fn place(&mut self, model: &DiffModel, partial: bool) {
+        let Some(anchor) = &self.anchor else { return };
+        let found = anchor.locate(model);
+        self.pos = found.map(|(pos, _)| pos);
+        if found.is_some() || !partial {
+            self.outdated = !found.is_some_and(|(_, same)| same);
+        }
+        if let Some((pos, true)) = found {
+            let start = self.start.as_ref().and_then(|start| start.locate(model));
+            match (self.start.is_some(), start) {
+                (true, Some((start, true)))
+                    if (start.file, start.hunk) == (pos.file, pos.hunk)
+                        && start.line < pos.line =>
+                {
+                    self.attach(model, Some(start), pos);
+                }
+                // The first line changed: keep quoting what was commented on.
+                (true, _) => {}
+                (false, _) => self.attach(model, None, pos),
+            }
+        }
+    }
+
+    /// `src/app.rs:42 (removed line)`: the place, for an export.
+    fn location(&self) -> String {
+        let Some(anchor) = &self.anchor else {
+            return "The change as a whole".to_string();
+        };
+        let mut location = printable(&anchor.path);
+        let mut notes = Vec::new();
+        let start = self.start.as_ref().filter(|_| !self.outdated);
+        match (
+            start.map(|start| (start.removed, start.number)),
+            anchor.number,
+        ) {
+            (Some((removed, Some(first))), Some(last)) if removed == anchor.removed => {
+                location.push_str(&format!(":{first}-{last}"));
+                if removed {
+                    notes.push("removed lines".to_string());
+                }
+            }
+            (_, number) => {
+                if let Some(number) = number {
+                    location.push_str(&format!(":{number}"));
+                }
+                if anchor.removed {
+                    notes.push("removed line".to_string());
+                }
+            }
+        }
+        if let Some(commit) = &anchor.commit {
+            notes.push(format!("commit {}", printable(commit)));
+        }
+        if self.outdated {
+            notes.push("no longer in the diff".to_string());
+        }
+        if !notes.is_empty() {
+            location.push_str(&format!(" ({})", notes.join(", ")));
+        }
+        location
+    }
+
+    /// The comment as plain text: its place, the code it is about, and the
+    /// thread. Control characters are dropped, because this goes straight to a
+    /// terminal and paths and lines come from an untrusted diff.
+    pub fn export(&self) -> String {
+        let mut text = self.location();
+        text.push('\n');
+        if let (Some(anchor), true) = (&self.anchor, self.quote.is_empty()) {
+            text.push_str(&format!("> {}\n", printable(&anchor.content)));
+        }
+        for line in self.quote.iter().take(QUOTE_MAX) {
+            text.push_str(&format!("> {}\n", printable(line)));
+        }
+        if self.quote.len() > QUOTE_MAX {
+            let more = self.quote.len() - QUOTE_MAX;
+            text.push_str(&format!("> ... {more} more lines\n"));
+        }
+        let who = if self.from_agent { "agent: " } else { "" };
+        text.push_str(&format!("{who}{}\n", printable(&self.text)));
+        for reply in &self.replies {
+            let who = if reply.from_agent {
+                "agent"
+            } else {
+                "reviewer"
+            };
+            text.push_str(&format!("{who}: {}\n", printable(&reply.text)));
+        }
+        text
+    }
+}
+
+impl Anchor {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn is_removed(&self) -> bool {
+        self.removed
+    }
+
+    pub fn number(&self) -> Option<usize> {
+        self.number
+    }
+}
+
+/// Every comment, separated by blank lines.
+pub fn export<'a>(comments: impl Iterator<Item = &'a Comment>) -> String {
+    comments.map(Comment::export).collect::<Vec<_>>().join("\n")
+}
+
+/// `3 comments`, for messages.
+pub fn count_label(count: usize) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} comment{plural}")
+}
+
+/// Identifies a file's diff, to notice when a reviewed file changes. FNV-1a,
+/// because the value is saved and the standard hasher may change between builds.
+pub fn fingerprint(file: &FileDiff) -> u64 {
+    struct Fnv(u64);
+    impl Hasher for Fnv {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            for &byte in bytes {
+                self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+    }
+    let mut hasher = Fnv(0xcbf2_9ce4_8422_2325);
+    for line in file.hunks.iter().flat_map(|hunk| &hunk.lines) {
+        let kind = match line.kind {
+            LineKind::Add => b'+',
+            LineKind::Remove => b'-',
+            LineKind::Context => b' ',
+        };
+        hasher.write(&[b'\n', kind]);
+        hasher.write(line.content.as_bytes());
+    }
+    hasher.finish()
+}
+
+/// The comments and reviewed marks of the open review.
+#[derive(Debug)]
 pub struct Comments {
-    items: Vec<Comment>,
+    /// Every review of the repository, as last read. Without a store, just ours.
+    reviews: Reviews,
+    key: String,
+    /// The arguments that open this diff again.
+    args: Vec<String>,
+    partial: bool,
+    store: Option<Store>,
+    stamp: Option<Stamp>,
+    /// Tells `revu ask` that this review is open, for as long as it is held.
+    presence: Option<Presence>,
+    /// Why the review could not be saved, until the app has said so.
+    problem: Option<String>,
+}
+
+impl Default for Comments {
+    fn default() -> Self {
+        Self {
+            reviews: Reviews::default(),
+            key: "session".to_string(),
+            args: Vec::new(),
+            partial: false,
+            store: None,
+            stamp: None,
+            presence: None,
+            problem: None,
+        }
+    }
 }
 
 impl Comments {
-    pub fn len(&self) -> usize {
-        self.items.len()
+    /// Open the saved review `key`. Finished comments whose change was made,
+    /// committed, or undone are dropped.
+    pub fn open(
+        store: Store,
+        key: String,
+        args: Vec<String>,
+        partial: bool,
+        model: &DiffModel,
+    ) -> Self {
+        let mut comments = Self {
+            key,
+            args,
+            partial,
+            store: Some(store),
+            ..Self::default()
+        };
+        comments.edit(model, |review, _| {
+            if !partial {
+                review.comments.retain(|c| match c.anchor {
+                    _ if c.stage == Stage::Draft && !c.from_agent => true,
+                    // Collected, and then its line changed: dealt with. An answer
+                    // still has to be read.
+                    Some(_) if c.outdated && c.stage == Stage::Delivered => {
+                        c.is_answered() && c.pos.is_some()
+                    }
+                    Some(_) => c.pos.is_some(),
+                    None => c.stage == Stage::Sent,
+                });
+                let paths: Vec<&str> = model.files.iter().map(|f| f.path.as_str()).collect();
+                review
+                    .reviewed
+                    .retain(|path, _| paths.contains(&path.as_str()));
+            }
+        });
+        // Nobody asked to save anything yet, so a read-only repository is fine.
+        comments.problem = None;
+        comments.announce();
+        comments
     }
 
+    fn review(&self) -> Option<&Review> {
+        self.reviews.reviews.get(&self.key)
+    }
+
+    fn items(&self) -> &[Comment] {
+        self.review().map_or(&[], |review| &review.comments)
+    }
+
+    /// Apply a change to the newest saved state and save the result. When that
+    /// fails the change still applies, and the review goes on in memory.
+    fn edit<T>(&mut self, model: &DiffModel, change: impl FnOnce(&mut Review, &mut u64) -> T) -> T {
+        let locked = self.store.as_ref().map(Store::lock).transpose();
+        let locked = locked.unwrap_or_else(|error| {
+            self.problem = Some(format!("{error:#}"));
+            self.store = None;
+            None
+        });
+        if let Some(locked) = &locked {
+            self.reviews = locked.reviews.clone();
+        }
+        let review = self.reviews.reviews.entry(self.key.clone()).or_default();
+        review.args = self.args.clone();
+        review.place(model, self.partial);
+        let result = change(review, &mut self.reviews.last_id);
+        // Diff order, so an export needs no diff to sort by.
+        review
+            .comments
+            .sort_by_key(|c| (c.anchor.is_some(), c.pos.is_none(), c.pos));
+        if let Some(mut locked) = locked {
+            locked.reviews = self.reviews.clone();
+            if let Err(error) = locked.save() {
+                self.problem = Some(format!("{error:#}"));
+                self.store = None;
+            }
+            // Before the lock goes, or another process's change could be missed.
+            self.stamp = self.store.as_ref().and_then(Store::stamp);
+        }
+        result
+    }
+
+    /// Pick up what other processes saved, such as an agent's reply. True when
+    /// something changed.
+    pub fn sync(&mut self, model: &DiffModel) -> bool {
+        let Some(store) = &self.store else {
+            return false;
+        };
+        let stamp = store.stamp();
+        if stamp == self.stamp {
+            return false;
+        }
+        self.stamp = stamp;
+        let Ok(mut reviews) = store.load() else {
+            return false;
+        };
+        if let Some(review) = reviews.reviews.get_mut(&self.key) {
+            review.place(model, self.partial);
+        }
+        self.reviews = reviews;
+        true
+    }
+
+    /// Keep saying that this review is open. Cheap once it has succeeded.
+    pub fn announce(&mut self) {
+        if self.presence.is_none() {
+            if let Some(store) = &self.store {
+                self.presence = store.announce("open", &self.key);
+            }
+        }
+    }
+
+    pub fn agent_is_waiting(&self) -> bool {
+        self.store
+            .as_ref()
+            .is_some_and(|store| store.is_present("waiting", &self.key))
+    }
+
+    pub fn is_saved(&self) -> bool {
+        self.store.is_some()
+    }
+
+    /// Why the review stopped being saved. Says it once.
+    pub fn take_problem(&mut self) -> Option<String> {
+        self.problem.take()
+    }
+
+    /// How many comments the reviewer has written.
+    pub fn written(&self) -> usize {
+        self.items().iter().filter(|c| c.is_from_user()).count()
+    }
+
+    /// Whether there is nothing to show, from anyone.
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.items().is_empty()
     }
 
-    /// `3 comments`, for messages.
     pub fn count_label(&self) -> String {
-        let plural = if self.len() == 1 { "" } else { "s" };
-        format!("{} comment{plural}", self.len())
+        count_label(self.written())
     }
 
     /// The comments shown at `pos`. Usually one at most, but a refresh can bring
     /// the comments of vanished lines together on the nearest one left.
     pub fn at(&self, pos: LinePos) -> impl Iterator<Item = &Comment> {
-        self.items.iter().filter(move |c| c.pos == Some(pos))
+        self.items().iter().filter(move |c| c.pos == Some(pos))
     }
 
-    /// Set the comment on a line, replacing the first one there. Blank text
-    /// deletes it.
-    pub fn set(&mut self, model: &DiffModel, pos: LinePos, text: &str) {
-        let text = printable(text.trim());
-        if text.is_empty() {
-            self.remove(pos);
-        } else if let Some(comment) = self.items.iter_mut().find(|c| c.pos == Some(pos)) {
-            comment.text = text;
-        } else if let Some(anchor) = Anchor::new(model, pos) {
-            self.items.push(Comment {
-                anchor,
-                pos: Some(pos),
-                outdated: false,
-                text,
-            });
+    /// The comments on the change as a whole.
+    pub fn whole(&self) -> impl Iterator<Item = &Comment> {
+        self.items().iter().filter(|c| c.anchor.is_none())
+    }
+
+    /// The text to start from when writing at `pos` (`None`: the whole change):
+    /// the comment already there if it can still be edited.
+    pub fn editable_text(&self, pos: Option<LinePos>) -> Option<&str> {
+        let found = self.items().iter().find(|c| Self::is_at(c, pos))?;
+        found.is_editable().then_some(found.text.as_str())
+    }
+
+    fn is_at(comment: &Comment, pos: Option<LinePos>) -> bool {
+        match pos {
+            Some(pos) => comment.pos == Some(pos),
+            None => comment.anchor.is_none(),
         }
     }
 
-    /// Delete the first comment on a line; false when it has none.
-    pub fn remove(&mut self, pos: LinePos) -> bool {
-        let found = self.items.iter().position(|c| c.pos == Some(pos));
-        found.map(|index| self.items.remove(index)).is_some()
+    /// Write on a line, on the lines from `start` to it, or on the whole change
+    /// (`pos` is `None`). An editable comment there is replaced, and blank text
+    /// deletes it; any other gets a reply.
+    pub fn write(
+        &mut self,
+        model: &DiffModel,
+        start: Option<LinePos>,
+        pos: Option<LinePos>,
+        text: &str,
+    ) {
+        let text = printable(text.trim());
+        self.edit(model, |review, last_id| {
+            let found = review.comments.iter().position(|c| Self::is_at(c, pos));
+            match found {
+                Some(index) if review.comments[index].is_editable() => {
+                    if text.is_empty() {
+                        review.comments.remove(index);
+                        return;
+                    }
+                    let comment = &mut review.comments[index];
+                    comment.text = text;
+                    comment.stage = Stage::Draft;
+                    if let (Some(_), Some(pos)) = (start, pos) {
+                        comment.attach(model, start, pos);
+                    }
+                }
+                _ if text.is_empty() => {}
+                Some(index) => {
+                    let comment = &mut review.comments[index];
+                    comment.replies.push(Reply {
+                        from_agent: false,
+                        text,
+                    });
+                    comment.stage = Stage::Draft;
+                }
+                None => {
+                    *last_id += 1;
+                    let mut comment = Comment::new(*last_id, false, text);
+                    if let Some(pos) = pos {
+                        comment.attach(model, start, pos);
+                    }
+                    review.comments.push(comment);
+                }
+            }
+        });
+    }
+
+    /// Delete the first comment on a line, with its replies; false when it has
+    /// none.
+    pub fn remove(&mut self, model: &DiffModel, pos: LinePos) -> bool {
+        self.edit(model, |review, _| {
+            let found = review.comments.iter().position(|c| c.pos == Some(pos));
+            found.map(|index| review.comments.remove(index)).is_some()
+        })
     }
 
     /// Follow the commented lines into a refreshed model.
     pub fn relocate(&mut self, model: &DiffModel) {
-        for comment in &mut self.items {
-            let found = comment.anchor.locate(model);
-            comment.pos = found.map(|(pos, _)| pos);
-            comment.outdated = !found.is_some_and(|(_, same)| same);
-            if let Some((pos, true)) = found {
-                if let Some(anchor) = Anchor::new(model, pos) {
-                    comment.anchor = anchor;
-                }
-            }
+        if !self.is_empty() {
+            self.edit(model, |_, _| {});
         }
     }
 
-    /// Every comment as plain text, in diff order:
+    /// Finish a round of the review: everything written goes to the agent.
+    /// Returns the comments that were not sent before.
+    pub fn send(&mut self, model: &DiffModel) -> Vec<Comment> {
+        self.edit(model, |review, _| {
+            review.rounds += 1;
+            let mut sent = Vec::new();
+            for comment in &mut review.comments {
+                if comment.stage == Stage::Draft && comment.is_from_user() {
+                    comment.stage = Stage::Sent;
+                    sent.push(comment.clone());
+                }
+            }
+            sent
+        })
+    }
+
+    /// Record that the comments sent so far reached their reader another way.
+    pub fn mark_delivered(&mut self, model: &DiffModel) {
+        self.edit(model, |review, _| review.collect());
+    }
+
+    /// Drop the threads the agent has answered. For when the reviewer leaves,
+    /// having seen the answers.
+    pub fn clear_answered(&mut self, model: &DiffModel) {
+        if self.items().iter().any(Comment::is_answered) {
+            self.edit(model, |review, _| {
+                review.comments.retain(|c| !c.is_answered());
+            });
+        }
+    }
+
+    /// The reviewer's comments that no agent has collected, for submitting them
+    /// somewhere else.
+    pub fn undelivered(&self) -> Vec<Comment> {
+        let waiting = |c: &&Comment| c.is_from_user() && c.stage != Stage::Delivered;
+        self.items().iter().filter(waiting).cloned().collect()
+    }
+
+    /// Delete the comments with these ids, once they are submitted.
+    pub fn remove_ids(&mut self, model: &DiffModel, ids: &[u64]) {
+        self.edit(model, |review, _| {
+            review.comments.retain(|c| !ids.contains(&c.id));
+        });
+    }
+
+    /// The reviewer's comments as plain text, in diff order:
     ///
     /// ```text
     /// src/app.rs:42
     /// > let total = 0;
     /// Rename this.
     /// ```
-    ///
-    /// The result goes straight to a terminal, and paths and lines come from an
-    /// untrusted diff, so control characters are dropped.
     pub fn export(&self) -> String {
-        let mut ordered: Vec<&Comment> = self.items.iter().collect();
-        ordered.sort_by_key(|c| (c.pos.is_none(), c.pos));
-        let entries: Vec<String> = ordered
-            .into_iter()
-            .map(|comment| {
-                let anchor = &comment.anchor;
-                let mut location = printable(&anchor.path);
-                if let Some(number) = anchor.number {
-                    location.push_str(&format!(":{number}"));
-                }
-                let mut notes = Vec::new();
-                if anchor.removed {
-                    notes.push("removed line".to_string());
-                }
-                if let Some(commit) = &anchor.commit {
-                    notes.push(format!("commit {}", printable(commit)));
-                }
-                if comment.outdated {
-                    notes.push("no longer in the diff".to_string());
-                }
-                if !notes.is_empty() {
-                    location.push_str(&format!(" ({})", notes.join(", ")));
-                }
-                let quoted = printable(&anchor.content);
-                format!("{location}\n> {quoted}\n{}\n", comment.text)
-            })
-            .collect();
-        entries.join("\n")
+        export(self.items().iter().filter(|c| c.is_from_user()))
+    }
+
+    /// Mark the files that are reviewed and have not changed since.
+    pub fn flag_reviewed(&self, model: &mut DiffModel) {
+        let Some(review) = self.review() else { return };
+        for file in &mut model.files {
+            let mark = review.reviewed.get(&file.path);
+            file.reviewed = mark.is_some_and(|&mark| mark == fingerprint(file));
+        }
+    }
+
+    /// Mark a file reviewed, or take the mark back.
+    pub fn toggle_reviewed(&mut self, model: &mut DiffModel, file: usize) {
+        let entry = &model.files[file];
+        let (path, mark) = (entry.path.clone(), fingerprint(entry));
+        let done = entry.reviewed;
+        self.edit(model, |review, _| {
+            if done {
+                review.reviewed.remove(&path);
+            } else {
+                review.reviewed.insert(path, mark);
+            }
+        });
+        self.flag_reviewed(model);
+    }
+}
+
+impl Review {
+    fn place(&mut self, model: &DiffModel, partial: bool) {
+        for comment in &mut self.comments {
+            comment.place(model, partial);
+        }
+    }
+
+    /// Hand over the comments that were sent, marking them as collected.
+    pub fn collect(&mut self) -> Vec<Comment> {
+        let mut collected = Vec::new();
+        for comment in &mut self.comments {
+            if comment.stage == Stage::Sent {
+                comment.stage = Stage::Delivered;
+                collected.push(comment.clone());
+            }
+        }
+        collected
     }
 }
 
@@ -302,7 +816,7 @@ diff --git a/a.rs b/a.rs
 
     fn commented(line: usize) -> Comments {
         let mut comments = Comments::default();
-        comments.set(&parse_unified_diff(DIFF), pos(line), "note");
+        comments.write(&parse_unified_diff(DIFF), None, Some(pos(line)), "note");
         comments
     }
 
@@ -310,8 +824,8 @@ diff --git a/a.rs b/a.rs
     fn export_lists_comments_in_diff_order_with_their_lines() {
         let model = parse_unified_diff(DIFF);
         let mut comments = Comments::default();
-        comments.set(&model, pos(3), " Is this needed? ");
-        comments.set(&model, pos(1), "Why drop this?");
+        comments.write(&model, None, Some(pos(3)), " Is this needed? ");
+        comments.write(&model, None, Some(pos(1)), "Why drop this?");
         assert_eq!(
             comments.export(),
             "a.rs:11 (removed line)\n>     old();\nWhy drop this?\n\n\
@@ -324,12 +838,12 @@ diff --git a/a.rs b/a.rs
     fn setting_again_edits_and_blank_text_deletes() {
         let model = parse_unified_diff(DIFF);
         let mut comments = commented(2);
-        comments.set(&model, pos(2), "better");
-        assert_eq!(comments.len(), 1);
+        comments.write(&model, None, Some(pos(2)), "better");
+        assert_eq!(comments.written(), 1);
         assert_eq!(comments.at(pos(2)).next().unwrap().text, "better");
-        comments.set(&model, pos(2), "  ");
+        comments.write(&model, None, Some(pos(2)), "  ");
         assert!(comments.is_empty());
-        assert!(!comments.remove(pos(2)));
+        assert!(!comments.remove(&model, pos(2)));
         assert_eq!(comments.export(), "");
     }
 
@@ -390,7 +904,7 @@ diff --git a/a.rs b/a.rs
         assert_eq!(model.files.len(), 2);
         let mut comments = Comments::default();
         for file in 0..2 {
-            comments.set(&model, LinePos { file, ..pos(2) }, "note");
+            comments.write(&model, None, Some(LinePos { file, ..pos(2) }), "note");
         }
         let text = comments.export();
         assert!(text.starts_with("a.rs:11 (commit 111111111111)\n"));
@@ -404,7 +918,7 @@ diff --git a/a.rs b/a.rs
     fn export_cannot_drive_the_terminal() {
         let model = parse_unified_diff(&DIFF.replace("extra()", "\x1b]52;c;eA==\x07\u{9b}2J"));
         let mut comments = Comments::default();
-        comments.set(&model, pos(3), "pasted\r\ntext\x1b[2J");
+        comments.write(&model, None, Some(pos(3)), "pasted\r\ntext\x1b[2J");
         let text = comments.export();
         assert!(!text.contains(|c: char| c.is_control() && c != '\n'));
         assert!(text.ends_with("\npasted text[2J\n"), "{text:?}");

@@ -22,15 +22,20 @@ revu is a single Rust binary: a terminal diff/review tool. Data flows
 
 | Module | Role |
 |--------|------|
-| `main.rs` | Entry point; parses CLI, dispatches to an `app::run_*` or `pager::run_*`. |
-| `cli.rs` | clap command/arg defs (`diff`, `show`, `stash`, `difftool`, `pager`, `patch`). |
-| `app.rs` | Terminal setup + the interactive review loop (`run_loop`): keys, mouse, search prompt, help, theme selector, background live refresh, open-in-editor. Also loads each source (`run_diff` splits revisions from paths; `--pr` calls `gh`). Hottest file. |
+| `main.rs` | Entry point; parses CLI, loads the diff with `source.rs` and reviews it, or runs a `pager::run_*` or `agent::run_*`. |
+| `cli.rs` | clap command/arg defs (`diff`, `pr`, `show`, `stash`, `difftool`, `pager`, `patch`, and for agents `ask`, `reply`, `note`, `comments`, `setup`). |
+| `source.rs` | Loads what is reviewed: picks the default diff, splits revisions from paths, and names the saved review (`ReviewTarget`) it belongs to. |
+| `app.rs` | Terminal setup + the interactive review loop (`run_loop`): keys, mouse, search prompt, help, theme selector, background live refresh, open-in-editor, sending comments. Hottest file. |
 | `render.rs` | Pure `DiffModel` -> ratatui buffer rendering; `stack` (unified), `split` (side-by-side), and `vertical` (old above new) layouts. `render_layout` lays out the whole diff uncolored; `highlight_file` colors only the files on screen. |
 | `diff.rs` | Pure unified-diff parser (ANSI-aware, including combined merge diffs and file status/mode headers); text in, `DiffModel` out. |
 | `fold.rs` | Collapsible "N unchanged lines" fold computation. |
 | `worddiff.rs` | Intra-line word-level emphasis on modified lines. |
 | `highlight.rs` | syntect syntax highlighting (pure-Rust fancy-regex engine) with `two-face`'s syntax definitions. |
-| `comments.rs` | Line comments: anchoring to a diff line, following it across a refresh, plain-text export. `render.rs` shows them; `app.rs` owns the cursor, the prompt, and delivery on exit. |
+| `comments.rs` | Comment threads and reviewed marks: anchoring to a diff line, following it across a refresh, plain-text export. `render.rs` shows them; `app.rs` owns the cursor, the prompt, and delivery. |
+| `store.rs` | Saved reviews in `<git dir>/revu/`, and the lock files by which the reviewer's revu and an agent's `revu ask` notice each other. No server. |
+| `agent.rs` | The commands a coding agent runs. `skill.md` is the skill `revu setup` installs; keep it in step with them. |
+| `open_window.rs` | Opens revu in a new pane or window for `revu ask`. |
+| `github.rs` | `gh` calls: fetching a PR and submitting a review. |
 | `search.rs` | In-diff text search over the rendered lines. |
 | `blame.rs` | `git blame --porcelain` parsing for the blame gutter. |
 | `live.rs` | Which diff sources can be reloaded, and which refresh live by default. |
