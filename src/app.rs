@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
@@ -318,7 +318,84 @@ fn register_termination_signals() -> Result<Arc<AtomicUsize>> {
     let signal = Arc::new(AtomicUsize::new(0));
     signal_hook::flag::register_usize(SIGTERM, Arc::clone(&signal), SIGTERM as usize)?;
     signal_hook::flag::register_usize(SIGHUP, Arc::clone(&signal), SIGHUP as usize)?;
+    let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP])?;
+    std::thread::spawn(move || {
+        let Some(signal) = signals.forever().next() else {
+            return;
+        };
+        // The review ends by itself within one tick. If it still waits for input
+        // by then, crossterm is stuck, and nothing else would end the process.
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            if WAITING_FOR_INPUT.load(Ordering::Relaxed) {
+                let _ = signal_hook::low_level::emulate_default_handler(signal);
+            }
+        }
+    });
     Ok(signal)
+}
+
+/// Set while crossterm looks for input, which takes one tick at most.
+static WAITING_FOR_INPUT: AtomicBool = AtomicBool::new(false);
+
+enum Input {
+    Ready,
+    /// Nothing within the time given.
+    None,
+    /// The terminal is gone.
+    Closed,
+}
+
+/// Wait for a key, the mouse, or a resize.
+///
+/// Once its terminal is gone, crossterm 0.28 reads the end of input over and over
+/// and never returns, on a full CPU core. So the wait happens here, and crossterm
+/// is only asked when it can answer.
+fn wait_for_input(timeout: Duration) -> Result<Input> {
+    // It may hold more than one event from its last read.
+    #[cfg(unix)]
+    let timeout = {
+        use rustix::event::{poll, PollFd, PollFlags};
+
+        let stdin = std::io::stdin();
+        let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+        let closed = |flags: PollFlags| {
+            flags.intersects(PollFlags::HUP | PollFlags::ERR)
+                || (!flags.is_empty() && !stdin.is_terminal())
+        };
+        // Look, without waiting, before crossterm does.
+        let _ = poll(&mut fds, 0);
+        if closed(fds[0].revents()) {
+            return Ok(Input::Closed);
+        }
+        if poll_crossterm(Duration::ZERO)? {
+            return Ok(Input::Ready);
+        }
+        // A resize or another signal interrupts this, which is as good as a tick.
+        let _ = poll(&mut fds, timeout.as_millis() as i32);
+        let flags = fds[0].revents();
+        if closed(flags) {
+            return Ok(Input::Closed);
+        }
+        if flags.contains(PollFlags::NVAL) {
+            // This kind of terminal cannot be watched here.
+            timeout
+        } else {
+            Duration::ZERO
+        }
+    };
+    Ok(if poll_crossterm(timeout)? {
+        Input::Ready
+    } else {
+        Input::None
+    })
+}
+
+fn poll_crossterm(timeout: Duration) -> Result<bool> {
+    WAITING_FOR_INPUT.store(true, Ordering::Relaxed);
+    let ready = event::poll(timeout);
+    WAITING_FOR_INPUT.store(false, Ordering::Relaxed);
+    Ok(ready?)
 }
 
 #[cfg(not(unix))]
@@ -354,7 +431,8 @@ fn init_review_terminal() -> DefaultTerminal {
 fn restore_review_terminal() {
     let _ = write_input_modes_disable(std::io::stdout());
     let _ = execute!(std::io::stdout(), Show);
-    ratatui::restore();
+    // `restore` prints an error, and that panics once the terminal is gone.
+    let _ = ratatui::try_restore();
 }
 
 fn write_input_modes_disable(mut writer: impl std::io::Write) -> std::io::Result<()> {
@@ -974,8 +1052,10 @@ fn run_loop(
         }
 
         let tick = if pending_fetch.is_some() { 50 } else { 250 };
-        if !event::poll(Duration::from_millis(tick))? {
-            continue;
+        match wait_for_input(Duration::from_millis(tick))? {
+            Input::Ready => {}
+            Input::None => continue,
+            Input::Closed => break,
         }
         let ev = event::read()?;
         // Mouse: the wheel scrolls; a left-button drag selects whole lines and

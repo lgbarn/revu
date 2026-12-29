@@ -52,12 +52,13 @@ tempfile = "3"
 # light/dark theme selection when COLORFGBG is unavailable.
 terminal-colorsaurus = "1.0.3"
 
-# rustix (pure Rust, no libc) for two unix needs: `stdio` dup2's /dev/tty onto
+# rustix (pure Rust, no libc) for three unix needs: `event` notices that the
+# terminal is gone; `stdio` dup2's /dev/tty onto
 # stdin when a diff is piped in (pager mode); `process` raises SIGTSTP on our own
 # pid for Ctrl-Z suspend in the TUI. Same 0.38 version crossterm already links,
 # so this only enables features on the existing copy rather than adding a crate.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "0.38", features = ["stdio", "process"] }
+rustix = { version = "0.38", features = ["event", "stdio", "process"] }
 # signal-hook: graceful SIGTERM/SIGHUP notification so terminal cleanup runs
 # outside the signal handler before the default signal action is restored.
 # Crossterm already brings this exact crate family into the dependency graph.
@@ -79,4 +80,4 @@ vt100 = "0.15"
 # tests/terminal.rs opens a pseudo-terminal per test. This only enables features
 # on the rustix copy already in the tree; a dedicated pty crate would add 13.
 [target.'cfg(unix)'.dev-dependencies]
-rustix = { version = "0.38", features = ["fs", "process", "pty", "stdio", "termios"] }
+rustix = { version = "0.38", features = ["event", "fs", "process", "pty", "stdio", "termios"] }

@@ -39,6 +39,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pasting into a prompt inserts the text. A line break in it used to end the
   prompt, and what followed ran as commands.
 
+### Fixed
+
+- revu quits when its terminal is closed. Before, it could keep running without a
+  window and use a full CPU core.
+
 ## [0.4.0] - 2026-12-29
 
 ### Added

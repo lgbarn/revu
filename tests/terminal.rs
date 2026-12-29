@@ -16,7 +16,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rustix::process::{kill_process, kill_process_group, Pid, Signal};
@@ -182,8 +184,10 @@ struct Terminal {
     child: Child,
     keyboard: File,
     display: Arc<Mutex<Display>>,
+    reader: Option<JoinHandle<()>>,
+    closing: Arc<AtomicBool>,
     // Held so the terminal stays open while programs come and go.
-    _device: OwnedFd,
+    device: Option<OwnedFd>,
 }
 
 impl Terminal {
@@ -228,10 +232,21 @@ impl Terminal {
         }));
         let mut output = keyboard.try_clone().expect("clone pty");
         let sink = Arc::clone(&display);
-        std::thread::spawn(move || {
+        let closing = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&closing);
+        let reader = std::thread::spawn(move || {
+            use rustix::event::{poll, PollFd, PollFlags};
+
             let mut buffer = [0; 8192];
-            // Reading fails or ends once the last program closes the terminal.
-            while let Ok(count @ 1..) = output.read(&mut buffer) {
+            while !stop.load(Ordering::Relaxed) {
+                let mut fds = [PollFd::new(&output, PollFlags::IN)];
+                if !matches!(poll(&mut fds, 20), Ok(1..)) {
+                    continue;
+                }
+                // Reading fails or ends once the last program closes the terminal.
+                let Ok(count @ 1..) = output.read(&mut buffer) else {
+                    break;
+                };
                 let mut display = sink.lock().expect("display lock");
                 display.parser.process(&buffer[..count]);
                 display.raw.extend_from_slice(&buffer[..count]);
@@ -241,8 +256,24 @@ impl Terminal {
             child,
             keyboard,
             display,
-            _device: device,
+            reader: Some(reader),
+            closing,
+            device: Some(device),
         }
+    }
+
+    /// Take the terminal away while programs run in it, as closing its window does.
+    fn close(mut self) {
+        self.closing.store(true, Ordering::Relaxed);
+        let reader = self.reader.take().expect("still open");
+        reader.join().expect("reader ends");
+        self.device = None;
+        let null = File::open("/dev/null").expect("open /dev/null");
+        // The last handle on the terminal's side.
+        drop(std::mem::replace(&mut self.keyboard, null));
+        // Dropping `self` would kill the programs, which must end by themselves.
+        let _ = self.child.wait();
+        std::mem::forget(self);
     }
 
     fn press(&mut self, keys: &str) {
@@ -598,6 +629,30 @@ fn interrupts_restore_the_terminal() {
     kill_process(pid, Signal::Term).expect("send SIGTERM");
     // 128 + 15: it still reports dying from the signal.
     revu.expect_exit(143);
+}
+
+#[test]
+fn closing_the_terminal_ends_the_review() {
+    let sandbox = Sandbox::with_changes();
+    let record_pid = r#"echo $$ > ../pid; exec "$0" diff HEAD --mode stack"#;
+    let mut revu = sandbox.terminal(&["sh", "-c", record_pid, REVU]);
+    revu.wait_for("file 1/2");
+    revu.press("aj\rhalf a thou");
+    revu.wait_for("half a thou");
+    revu.close();
+
+    let pid = sandbox.read("pid").trim().parse().expect("pid");
+    let pid = Pid::from_raw(pid).expect("nonzero pid");
+    let deadline = Instant::now() + TIMEOUT;
+    while rustix::process::test_kill_process(pid).is_ok() {
+        if Instant::now() > deadline {
+            let _ = kill_process(pid, Signal::Kill);
+            panic!("revu still runs without its terminal");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let comments = sandbox.agent(&["comments"]);
+    assert!(comments.contains("half a thou"), "{comments}");
 }
 
 #[test]
