@@ -28,8 +28,9 @@ trust:
   for updates. Only pull and merge requests go online, through the `gh` or `glab`
   that you are signed in with.
 - **Nothing hidden**: characters that could disguise code are spelled out, such as
-  `<U+202E>`. If a repository makes git treat source code as binary, revu shows it
-  anyway, or warns you where it cannot.
+  `<U+202E>`, and a line that goes past the edge of the window is marked there. If a
+  repository makes git treat source code as binary, revu shows it anyway, or warns you
+  where it cannot.
 
 ## Features
 
@@ -285,7 +286,7 @@ How to show it, for `diff`, `pr`, `show`, `stash show`, `difftool`, `pager`, and
 | `--theme <THEME>` | Color theme: `auto` or a [built-in one](#themes) |
 | `--mode <MODE>` | Layout: `auto` (split in a wide terminal, else stack), `split`, `stack` (or `unified`), or `vertical` (old above new) |
 | `--line-numbers` / `--no-line-numbers` | Show / hide the line-number gutter |
-| `--wrap` / `--no-wrap` | Wrap / truncate long lines |
+| `--wrap` / `--no-wrap` | Wrap long lines / cut them at the edge, marked with `›` |
 | `--hunk-headers` / `--no-hunk-headers` | Show / hide `@@` hunk headers |
 | `--live` / `--no-live` | Refresh the diff by itself / only with `r` |
 | `--comments <FILE>` | Save new comments to `<FILE>` on exit, replacing its contents (empty when there are none) |
@@ -306,7 +307,7 @@ configuration.
 | `Space` or `PgDn` / `PgUp` | page down / up |
 | `d` / `u` | half a page down / up |
 | `g` or `Home` / `G` or `End` | top / bottom |
-| `Left` / `Right` | scroll sideways, when long lines are not wrapped |
+| `Left` / `Right` | scroll sideways to the rest of lines that are cut at `‹` or `›` |
 | `Tab` or `]` / `Shift-Tab` or `[` | next / previous file |
 | `}` / `{` | next / previous hunk |
 | `/`, then `n` / `N` | search, then next / previous match; `Esc` ends the search |

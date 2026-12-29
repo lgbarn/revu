@@ -27,7 +27,7 @@ clap = { version = "4", features = ["derive"] }
 # src/tui.rs.
 ratatui-core = { version = "0.1.2", features = ["std"] }
 ratatui-crossterm = "0.1.2"
-ratatui-widgets = { version = "0.3.2", default-features = false, features = ["std", "unstable-rendered-line-info"] }
+ratatui-widgets = { version = "0.3.2", default-features = false, features = ["std"] }
 
 # syntect: syntax highlighting. `regex-fancy` is the pure-Rust regex engine (NOT
 # the C-linked oniguruma default) and keeps the core C-free. The syntaxes and

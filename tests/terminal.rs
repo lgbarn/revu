@@ -1107,6 +1107,38 @@ fn a_diff_cannot_disguise_its_code() {
     revu.quit();
 }
 
+/// Neither can a long line keep code out of sight, in any layout.
+#[test]
+fn a_line_longer_than_the_window_is_marked_and_can_be_read() {
+    let sandbox = Sandbox::with_changes();
+    let line = format!("check(key);{}steal(key);", " ".repeat(130));
+    let alpha = sandbox.read("work/alpha.txt");
+    sandbox.write("alpha.txt", &format!("{line}\n{alpha}"));
+    for mode in ["stack", "split", "vertical"] {
+        let mut revu = sandbox.revu(&["diff", "--mode", mode, "--no-wrap", "--", "alpha.txt"]);
+        let long_row = |screen: String, text| {
+            let row = screen.lines().find(|row| row.contains(text));
+            row.expect("long line").to_string()
+        };
+        let row = long_row(revu.wait_for("check(key);"), "check(key);");
+        assert!(row.ends_with('›') && !row.contains("steal"), "{row}");
+
+        revu.press(&"\x1b[C".repeat(15));
+        let row = long_row(revu.wait_for("steal(key);"), "steal(key);");
+        assert!(row.contains('‹') && !row.contains('›'), "{row}");
+        revu.press(&"\x1b[D".repeat(15));
+        revu.wait_for("check(key);");
+
+        revu.press("/steal\r");
+        revu.wait_for("steal(key);");
+        revu.press("w");
+        let screen = revu.wait_for("check(key);");
+        assert!(screen.contains("steal(key);"), "{screen}");
+        assert!(!screen.contains('›'), "{screen}");
+        revu.quit();
+    }
+}
+
 #[test]
 fn reviewed_files_fold_until_they_change() {
     let sandbox = Sandbox::with_changes();

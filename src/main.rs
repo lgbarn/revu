@@ -7,6 +7,7 @@
 mod agent;
 mod app;
 mod blame;
+mod cells;
 mod cli;
 mod comments;
 mod config;

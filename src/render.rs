@@ -33,9 +33,8 @@ pub enum LayoutMode {
     Vertical,
 }
 
-/// Display toggles that change what [`render_layout`] emits. Distinct from the
-/// app's `wrap` toggle, which is a [`Paragraph`](crate::tui::widgets::Paragraph)
-/// property (line wrapping is not a line-content concern).
+/// Display toggles that change what [`render_layout`] emits. Wrapping is not one of
+/// them: [`crate::cells`] fits the text to the window when it draws a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderOptions {
     /// Render a right-aligned line-number gutter. Stack shows BOTH old and new
@@ -98,12 +97,20 @@ pub struct LineRow {
     pub pos: LinePos,
     /// The removed line beside it, in the split layout only.
     pub removed: Option<LinePos>,
+    /// The position of the character between the cells, in the split layout only.
+    pub separator: Option<usize>,
 }
 
 impl LineRow {
     pub fn shows(&self, pos: LinePos) -> bool {
         self.pos == pos || self.removed == Some(pos)
     }
+}
+
+/// The position of the character between the cells of `row`, if it has two.
+pub fn separator_at(line_rows: &[LineRow], row: usize) -> Option<usize> {
+    let at = line_rows.binary_search_by_key(&row, |line| line.row).ok()?;
+    line_rows[at].separator
 }
 
 /// One row of the file sidebar: a path with its add/remove line counts.
@@ -707,6 +714,7 @@ fn stack_rows(
                         row: out.len(),
                         pos: pos(i),
                         removed: None,
+                        separator: None,
                     });
                     out.push(Line::from(spans));
                 }
@@ -824,13 +832,13 @@ pub fn split_cell_width(width: u16) -> usize {
 /// The split (side-by-side) layout: per file a full-width header, then per hunk
 /// the optional `@@` header and paired old/new rows. Context lines appear on
 /// both sides; a change group (a run of removes then adds) emits
-/// `max(removes, adds)` rows, blanking the shorter side. Each side is a fixed
-/// `col_w`-wide cell so the separator and right column always align.
+/// `max(removes, adds)` rows, blanking the shorter side. Each side is padded to
+/// `col_w`, so that short lines tint the whole column.
 ///
 /// `width` is the available content width. `col_w = (width - SEP) / 2`, clamped
-/// to at least 1 so a pathologically narrow pane truncates to a single column
-/// instead of panicking (the app uses `auto` to avoid split below ~120 cols, so
-/// this clamp only bites when split is forced on a tiny terminal).
+/// to at least 1 for a pathologically narrow pane (the app uses `auto` to avoid
+/// split below ~120 cols, so this clamp only bites when split is forced on a tiny
+/// terminal).
 #[allow(clippy::too_many_arguments)]
 fn split_rows(
     model: &DiffModel,
@@ -929,12 +937,14 @@ fn split_rows(
                         if let Some(n) = new_line {
                             blame_keys.insert(out.len(), (file_idx, n));
                         }
+                        let (row, separator) = compose_row(left, right, theme);
                         line_rows.push(LineRow {
                             row: out.len(),
                             pos: pos(i),
                             removed: None,
+                            separator: Some(separator),
                         });
-                        out.push(compose_row(left, right, theme));
+                        out.push(row);
                     }
                     old_line = old_line.map(|n| n + 1);
                     new_line = new_line.map(|n| n + 1);
@@ -993,12 +1003,14 @@ fn split_rows(
                         None => blank_cell(col_w),
                     };
                     let (old, new) = (removes.get(r), adds.get(r));
+                    let (row, separator) = compose_row(left, right, theme);
                     line_rows.push(LineRow {
                         row: out.len(),
                         pos: pos(*new.or(old).expect("a row shows at least one side")),
                         removed: new.and(old).map(|&line| pos(line)),
+                        separator: Some(separator),
                     });
-                    out.push(compose_row(left, right, theme));
+                    out.push(row);
                 }
             }
         }
@@ -1114,6 +1126,7 @@ fn vertical_rows(
                             row: out.len(),
                             pos: pos(i),
                             removed: None,
+                            separator: None,
                         });
                     }
                     out.push(Line::from(cell));
@@ -1154,6 +1167,7 @@ fn vertical_rows(
                         row: out.len(),
                         pos: pos(i),
                         removed: None,
+                        separator: None,
                     });
                     out.push(Line::from(cell));
                 }
@@ -1177,10 +1191,10 @@ fn vertical_rows(
     }
 }
 
-/// Build one `col_w`-wide split cell: optional line-number gutter, the
-/// `+`/`-`/space prefix (add/remove/move-colored exactly as in stack), then the
-/// syntax-highlighted, word-emphasized content — all truncated and padded to
-/// `col_w` so the separator and right column align.
+/// Build one split cell: optional line-number gutter, the `+`/`-`/space prefix
+/// (add/remove/move-colored exactly as in stack), then the syntax-highlighted,
+/// word-emphasized content, padded to `col_w`. Longer content stays whole, and
+/// [`crate::cells`] fits it to the column when it draws the row.
 fn build_cell(
     dl: &DiffLine,
     highlighted: &[(Color, String)],
@@ -1203,9 +1217,9 @@ fn build_cell(
     spans.push(Span::styled(prefix.to_string(), prefix_style));
     append_content_spans(&mut spans, highlighted, &dl.emphasis, emph_bg);
     append_no_newline_marker(&mut spans, dl, theme);
-    // The cell is already padded to `col_w` by `fit_to_width`, so the tint reaches
-    // the column edge once painted behind every not-yet-backgrounded span.
-    let mut cell = fit_to_width(spans, col_w);
+    let mut cell = expand_tabs(spans);
+    // With the padding, the tint reaches the edge of the column.
+    pad_to_width(&mut cell, col_w);
     if let Some(bg) = row_bg {
         apply_row_bg(&mut cell, bg);
     }
@@ -1253,7 +1267,7 @@ fn apply_row_bg(spans: &mut [Span<'static>], bg: Color) {
 
 /// An empty `col_w`-wide cell (the blank side of a lopsided change group).
 fn blank_cell(col_w: usize) -> Vec<Span<'static>> {
-    fit_to_width(Vec::new(), col_w)
+    vec![Span::raw(" ".repeat(col_w))]
 }
 
 /// The leading prefix char and its style for a diff line, matching stack: green
@@ -1302,34 +1316,6 @@ fn append_no_newline_marker(spans: &mut Vec<Span<'static>>, dl: &DiffLine, theme
     }
 }
 
-/// Truncate `spans` to at most `width` columns and right-pad with spaces to
-/// exactly `width`. Width is measured in chars (matching the sidebar's
-/// `truncate_path`); truncation cuts on char boundaries so multibyte content
-/// never panics. The padding span carries no style, so it inherits the
-/// terminal default.
-fn fit_to_width(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
-    let spans = expand_tabs(spans);
-    let mut out: Vec<Span<'static>> = Vec::new();
-    let mut used = 0usize;
-    'spans: for span in spans {
-        for grapheme in span.styled_graphemes(Style::default()) {
-            let grapheme_width = Span::raw(grapheme.symbol).width();
-            if used + grapheme_width > width {
-                break 'spans;
-            }
-            push_styled_text(&mut out, grapheme.symbol, grapheme.style);
-            used += grapheme_width;
-        }
-        if used >= width {
-            break;
-        }
-    }
-    if used < width {
-        out.push(Span::raw(" ".repeat(width - used)));
-    }
-    out
-}
-
 fn expand_tabs(spans: Vec<Span<'static>>) -> Vec<Span<'static>> {
     if !spans.iter().any(|span| span.content.contains('\t')) {
         return spans;
@@ -1360,15 +1346,17 @@ fn push_styled_text(out: &mut Vec<Span<'static>>, text: &str, style: Style) {
     }
 }
 
-/// Compose a left cell, the column separator, and a right cell into one line.
+/// Compose a left cell, the column separator, and a right cell into one line. Also
+/// returns the position of the separator, which the text alone does not tell.
 fn compose_row(
     mut left: Vec<Span<'static>>,
     right: Vec<Span<'static>>,
     theme: &Theme,
-) -> Line<'static> {
+) -> (Line<'static>, usize) {
+    let separator = left.iter().map(|span| span.content.chars().count()).sum();
     left.push(Span::styled("│", Style::default().fg(theme.gutter)));
     left.extend(right);
-    Line::from(left)
+    (Line::from(left), separator)
 }
 
 /// The index of the file whose rendered region contains scroll `offset`: the
@@ -2310,14 +2298,6 @@ diff --git a/u.txt b/u.txt
     }
 
     #[test]
-    fn wide_grapheme_at_cell_boundary_is_replaced_by_padding() {
-        let fitted = fit_to_width(vec![Span::raw("aaa\u{754c}")], 4);
-        let line = Line::from(fitted);
-        assert_eq!(line.width(), 4);
-        assert_eq!(line.to_string(), "aaa ");
-    }
-
-    #[test]
     fn renders_split_layout_to_buffer() {
         let model = parse_unified_diff(TWO_FILE);
         let highlighter = Highlighter::new();
@@ -2891,6 +2871,42 @@ index 0000000..1111111
             keys.sort_unstable();
             let numbers: Vec<_> = keys.iter().map(|&(_, key)| key).collect();
             assert_eq!(numbers, [(0, 20), (0, 21), (0, 22)], "{mode:?}");
+        }
+    }
+
+    /// What fits on the screen is up to [`crate::cells`]. Text that a layout drops
+    /// could not be scrolled to, wrapped, or found.
+    #[test]
+    fn every_layout_keeps_long_lines_whole() {
+        let (old, new) = ("old │ ".repeat(50), "new │ ".repeat(50));
+        let model = crate::diff::parse_unified_diff(&format!(
+            "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-{old}\n+{new}\n"
+        ));
+        for mode in [LayoutMode::Stack, LayoutMode::Split, LayoutMode::Vertical] {
+            let opts = RenderOptions {
+                mode,
+                ..RenderOptions::default()
+            };
+            let rendered = render_diff(
+                &model,
+                &Highlighter::new(),
+                &Theme::default(),
+                &opts,
+                &HashSet::new(),
+                60,
+            );
+            let text: Vec<String> = rendered.lines.iter().map(Line::to_string).collect();
+            let shown = text.concat();
+            assert!(shown.contains(&old) && shown.contains(&new), "{mode:?}");
+
+            let row = rendered.line_rows[0].row;
+            let separator = separator_at(&rendered.line_rows, row);
+            assert_eq!(separator.is_some(), mode == LayoutMode::Split);
+            if let Some(at) = separator {
+                let left: String = text[row].chars().take(at).collect();
+                let right: String = text[row].chars().skip(at + 1).collect();
+                assert!(left.ends_with(&old) && right.ends_with(&new), "{row}");
+            }
         }
     }
 

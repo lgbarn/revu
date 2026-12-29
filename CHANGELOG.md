@@ -20,7 +20,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Folds that you opened stay open on a live refresh. An edit that added or removed a
   fold above one used to close it, and could open another one instead.
+- In the split and vertical layouts, `w`, `Left` / `Right`, search, and copying reach
+  the end of long lines. These layouts used to drop what did not fit.
+- A search scrolls sideways when its match is out of view.
 - `revu difftool --help` says what its last argument is for.
+
+### Security
+
+- A line that goes past the edge of the window is marked there with `›`. It used to
+  end without a sign, so a change could hide code behind a long run of spaces.
+- An accent is no longer left out where the color changes just before it, as after the
+  opening quote of a string. Two different strings could look the same.
 
 ## [0.6.0] - 2026-12-29
 
