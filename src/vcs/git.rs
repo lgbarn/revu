@@ -12,7 +12,7 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use super::uncover;
 use super::{DiffOptions, VcsAdapter};
-use crate::diff::FileDiff;
+use crate::diff::{without_git_colors, FileDiff};
 
 /// Talks to git by shelling out via argument vectors. There is no shell
 /// interpolation anywhere: every argument is passed as a discrete vector
@@ -31,7 +31,8 @@ pub struct GitAdapter {
 /// `diff.noprefix` / `diff.mnemonicPrefix` / `diff.relative` alter the paths.
 ///
 /// - `color.ui=always` and `--color-moved=zebra` mark moved blocks with fixed
-///   colors, which `parse_unified_diff_colored` reads and strips.
+///   colors, which [`without_git_colors`] reads and strips. It needs lines without
+///   other colors in them, hence `--ws-error-highlight=none`.
 /// - `--no-textconv` shows the file itself. With a converter, the repository picks
 ///   (in `.gitattributes`) which of the user's own ones prints something else.
 /// - `--unified=100000` loads the whole file as context. The renderer folds
@@ -41,6 +42,7 @@ fn patch_args(command: &[&str]) -> Vec<String> {
     for setting in [
         "color.ui=always",
         "core.quotepath=true",
+        "color.diff.meta=normal",
         "color.diff.old=red",
         "color.diff.new=green",
         "color.diff.oldMoved=magenta",
@@ -61,6 +63,7 @@ fn patch_args(command: &[&str]) -> Vec<String> {
             "--src-prefix=a/",
             "--dst-prefix=b/",
             "--color-moved=zebra",
+            "--ws-error-highlight=none",
             "--unified=100000",
         ]
         .map(str::to_string),
@@ -265,7 +268,7 @@ impl GitAdapter {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 bail!("git {} failed: {}", command[0], stderr.trim());
             }
-            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+            Ok(without_git_colors(&String::from_utf8_lossy(&out.stdout)))
         };
         let mut text = print(&[], paths)?;
         let hidden = uncover::candidates(&text, |files| self.sizes(files));
@@ -1094,6 +1097,7 @@ mod tests {
         fs::write(root.join(".gitattributes"), "* -diff\n").unwrap();
         git(root, &["add", "."]);
         git(root, &["commit", "-q", "-m", "hide"]);
+        git(root, &["config", "color.diff.meta", "yellow"]);
         git(root, &["mv", "a[1].rs", "b.rs"]);
         fs::write(root.join("b.rs"), "one\ntwo\n").unwrap();
         fs::write(root.join("logo.png"), b"\x89PNG\0\0\xff\xfe\0\x01").unwrap();
@@ -1234,6 +1238,33 @@ mod tests {
                 .iter()
                 .all(|file| file.meta.status == FileStatus::Added));
         }
+    }
+
+    #[test]
+    fn color_codes_in_a_file_are_shown_and_do_not_pose_as_those_of_git() {
+        let dir = fixture_repo();
+        let root = dir.path();
+        // Trailing blanks are what git colors inside of a line.
+        let new = "\u{1b}[36mone\u{1b}[m  \ntwo\u{1b}[m\u{1b}[32m\t \n\u{1b}[m";
+        fs::write(root.join("a.js"), new).unwrap();
+        git(root, &["config", "color.diff.meta", "yellow"]);
+        let adapter = GitAdapter::in_dir(root);
+        let check = |diff: String| {
+            let model = crate::diff::parse_unified_diff_colored(&diff);
+            let file = model.files.iter().find(|file| file.path == "a.js");
+            let lines = &file.expect("a.js is shown").hunks[0].lines;
+            let shown: Vec<_> = lines.iter().map(|line| line.content.as_str()).collect();
+            assert_eq!(shown, new.split('\n').collect::<Vec<_>>());
+            assert!(lines.iter().all(|line| !line.moved));
+        };
+        let untracked = DiffOptions {
+            include_untracked: true,
+            ..DiffOptions::default()
+        };
+        check(adapter.diff(&untracked).unwrap());
+        git(root, &["add", "a.js"]);
+        git(root, &["commit", "-q", "-m", "add"]);
+        check(adapter.revision_show("HEAD").unwrap());
     }
 
     #[test]

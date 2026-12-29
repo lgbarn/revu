@@ -117,7 +117,9 @@ pub fn load_diff(what: DiffArgs) -> Result<Loaded> {
         && Path::new(&targets[0]).exists()
         && Path::new(&targets[1]).exists();
     if two_file {
-        let editor_target = Some(PathBuf::from(&targets[1]));
+        // Git tells the names of the files in two folders.
+        let target = PathBuf::from(&targets[1]);
+        let editor_target = Some(target).filter(|path| !path.is_dir());
         let fetch: ReloadFn =
             Arc::new(move || GitAdapter::new().diff_files(&targets[0], &targets[1]));
         // Outside a repository there is nothing else to review.

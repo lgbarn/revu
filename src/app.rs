@@ -110,8 +110,11 @@ pub fn apply_context(model: &mut DiffModel, context: &ReviewContext) {
     }
     if model.files.len() == 1 {
         if let Some(path) = &context.editor_target {
-            model.files[0].path = path.to_string_lossy().into_owned();
-            model.files[0].path_bytes = path_bytes(path);
+            let file = &mut model.files[0];
+            file.path = path.to_string_lossy().into_owned();
+            file.path_bytes = path_bytes(path);
+            // `git difftool` compares temporary files, whose names say nothing.
+            file.meta.old_path = None;
         }
     }
 }

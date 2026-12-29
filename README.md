@@ -128,6 +128,10 @@ revu patch changes.patch      # review a patch file
 git diff | revu patch -       # review a piped diff
 ```
 
+A patch shows the files that `git apply` would change. If it has other names for a file
+too, the title has them all, such as `docs/a.md → src/main.rs`, and the last one counts.
+Lines that are not part of any file show as text.
+
 An argument that is both a path and a revision is read as the path; write
 `refs/heads/<name>` for the branch. Arguments after `--` are always paths.
 

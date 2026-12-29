@@ -28,10 +28,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A file with a space in its name shows all of it when the file is empty, binary, or
   only changed its mode. It used to show the last word.
 - Symbolic links are labeled as such, and so are new repositories in the repository.
+- Text between the files of a diff shows, such as the commits in `git log -p --oneline`,
+  a submodule's log, and `Only in ...` from `diff -r`. A patch without file names shows
+  too, instead of "No changes to review".
+- The prefixes of git's `diff.mnemonicPrefix` (`i/`, `w/`, and the like) are taken off
+  file names. When you compare two folders, a file has its own name, also if it is the
+  only one that differs.
+- The diff of a merge says when the mode of a file changed.
 - `revu difftool --help` says what its last argument is for.
 
 ### Security
 
+- New code can no longer pass for code that only moved. A file with color codes in it
+  could do that. Color codes in a file now show, as in `<U+001B>[36m`: they used to
+  vanish, and two different strings could look the same.
+- A change in a patch file shows under the name of the file that `git apply` would
+  change. A crafted patch could show a change to `main.rs` as one to another file. If a
+  patch has several names for a file, the title shows them all.
+- Nothing in a patch file goes unseen. revu left out what it did not understand, and a
+  patch with the binary contents of a source file came without a warning. A made-up
+  `\ No newline` line could push the line after it out of the diff.
+- When a file that git calls binary is replaced by a link, its removed text shows. The
+  text of the link used to show in its place.
 - A line that goes past the edge of the window is marked there with `›`. It used to
   end without a sign, so a change could hide code behind a long run of spaces.
 - Colors in a repository's `.revu/config.toml` no longer count. A branch that you

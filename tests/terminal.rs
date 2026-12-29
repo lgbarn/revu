@@ -666,6 +666,19 @@ fn difftool_compares_two_files_outside_a_repository() {
     let screen = revu.wait_for("file 1/1");
     assert!(screen.contains("-before"), "{screen}");
     assert!(screen.contains("+after"), "{screen}");
+    assert!(screen.contains("── right.txt"), "{screen}");
+    revu.quit();
+}
+
+#[test]
+fn a_file_in_two_folders_has_its_own_name() {
+    let sandbox = Sandbox::new();
+    for (folder, text) in [("v1", "before\n"), ("v2", "after\n")] {
+        fs::create_dir(sandbox.work().join(folder)).expect("create folder");
+        sandbox.write(&format!("{folder}/x.txt"), text);
+    }
+    let revu = sandbox.revu(&["diff", "v1", "v2"]);
+    revu.wait_for("── v1/x.txt → v2/x.txt");
     revu.quit();
 }
 

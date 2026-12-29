@@ -160,7 +160,12 @@ mod tests {
     #[test]
     fn skipped_lines_are_noticed_on_either_side() {
         let skips = |hunks: &str| -> Vec<bool> {
-            let model = build_model(&format!("--- a/f\n+++ b/f\n{hunks}"));
+            let start = if hunks.starts_with("@@@") {
+                "diff --cc f\n"
+            } else {
+                ""
+            };
+            let model = build_model(&format!("{start}--- a/f\n+++ b/f\n{hunks}"));
             let file = &model.files[0];
             let hunks = 0..file.hunks.len();
             hunks.map(|hunk| skips_lines_above(file, hunk)).collect()

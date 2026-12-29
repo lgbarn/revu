@@ -29,7 +29,7 @@ revu is a single Rust binary: a terminal diff/review tool. Data flows
 | `app.rs` | Terminal setup + the interactive review loop (`run_loop`): keys, mouse, search prompt, help, theme selector, background live refresh, open-in-editor, sending comments. Hottest file. |
 | `render.rs` | Pure `DiffModel` -> styled rows; `stack` (unified), `split` (side-by-side), and `vertical` (old above new) layouts. `render_layout` lays out the whole diff uncolored; `highlight_file` colors only the files on screen. Rows keep the whole text of their lines. |
 | `cells.rs` | Draws the rows on screen: wraps or cuts each cell to its width. Every cut gets a mark, so that a long line cannot hide code. |
-| `diff.rs` | Pure unified-diff parser (ANSI-aware, including combined merge diffs and file status/mode headers); text in, `DiffModel` out. |
+| `diff.rs` | Pure unified-diff parser (ANSI-aware, including combined merge diffs and file status/mode headers); text in, `DiffModel` out. Reads a patch the way `git apply` does, so that a crafted one cannot pass for something else, and keeps the rest as text. |
 | `fold.rs` | Collapsible "N unchanged lines" fold computation, and which folds stay open on a refresh. |
 | `expand.rs` | The unchanged lines that a diff leaves out: notices them, and for a pull request counts them and puts them in once the file is loaded. |
 | `worddiff.rs` | Intra-line word-level emphasis on modified lines. |
@@ -51,7 +51,7 @@ revu is a single Rust binary: a terminal diff/review tool. Data flows
 | `state.rs` | View-state (`state.json`) persistence across runs, for what no config file sets. |
 | `pager.rs` | `pager`/`patch` entrypoints; stdin/tty + plain-text pager fallback. |
 | `vcs/mod.rs` | `VcsAdapter` trait + `DiffOptions`. |
-| `vcs/git.rs` | Git implementation (shells out via argv, never a shell). `patch_args` pins the output format so the user's git config cannot change it. Adds what git leaves out: new files, new links to folders, and repositories in the repository. |
+| `vcs/git.rs` | Git implementation (shells out via argv, never a shell). `patch_args` pins the output format so the user's git config cannot change it, and git's colors are taken out here. Adds what git leaves out: new files, new links to folders, and repositories in the repository. |
 | `vcs/uncover.rs` | Puts back the text of files that git calls binary but a person can read. |
 | `tui.rs` | The parts of ratatui that revu uses, from its smaller crates. |
 

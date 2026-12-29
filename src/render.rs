@@ -272,6 +272,10 @@ fn layout_rows(
     if !model.preamble.is_empty() {
         prepend_commit_header(&mut rendered, &model.preamble, theme);
     }
+    let epilogue = model.epilogue.iter();
+    rendered
+        .lines
+        .extend(epilogue.map(|raw| commit_text(raw, theme)));
     rendered
 }
 
@@ -292,12 +296,7 @@ fn file_rows(
         LayoutMode::Split => split_rows,
         LayoutMode::Vertical => vertical_rows,
     };
-    let mut rendered = rows(model, files, highlighter, theme, opts, folds, width, paint);
-    // Code has none left. Hunk headers and commit messages can.
-    for line in &mut rendered.lines {
-        expand_tabs(&mut line.spans);
-    }
-    rendered
+    rows(model, files, highlighter, theme, opts, folds, width, paint)
 }
 
 /// Prepend the commit/stash metadata header (the model preamble) above the
@@ -316,9 +315,7 @@ fn prepend_commit_header(rendered: &mut RenderedDiff, preamble: &[String], theme
             } else {
                 theme.gutter
             };
-            let mut line = Line::styled(raw.clone(), Style::default().fg(color));
-            expand_tabs(&mut line.spans);
-            line
+            text_line(raw, color)
         })
         .collect();
     rendered.prepend(header);
@@ -752,10 +749,7 @@ fn push_hunk_start(
 ) {
     let before = out.len();
     if opts.hunk_headers {
-        out.push(Line::styled(
-            file.hunks[hunk].header.clone(),
-            Style::default().fg(theme.hunk_header),
-        ));
+        out.push(text_line(&file.hunks[hunk].header, theme.hunk_header));
     }
     push_gap(out, fold_bars, file, file_idx, hunk, opts, theme);
     if out.len() == before && expand::skips_lines_above(file, hunk) {
@@ -1480,17 +1474,28 @@ fn styled_segment(
     Span::styled(text.to_string(), style)
 }
 
+/// A line of a commit's metadata or message, or any other text that is not a diff.
+fn commit_text(raw: &str, theme: &Theme) -> Line<'static> {
+    let color = if raw.starts_with("commit ") {
+        theme.file_header
+    } else {
+        theme.gutter
+    };
+    text_line(raw, color)
+}
+
+/// A row for text of the diff that is not code.
+fn text_line(text: &str, color: Color) -> Line<'static> {
+    let mut line = Line::styled(text.to_string(), Style::default().fg(color));
+    expand_tabs(&mut line.spans);
+    line
+}
+
 /// Emit a file's header line (and a marker line for binary files). Shared by the
 /// stack and split layouts so the header format has one source of truth.
 fn push_file_header(out: &mut Vec<Line<'static>>, file: &FileDiff, theme: &Theme) {
-    for raw in &file.preamble {
-        let color = if raw.starts_with("commit ") {
-            theme.file_header
-        } else {
-            theme.gutter
-        };
-        out.push(Line::styled(raw.clone(), Style::default().fg(color)));
-    }
+    let preamble = file.preamble.iter();
+    out.extend(preamble.map(|raw| commit_text(raw, theme)));
     let title = match &file.meta.old_path {
         Some(old) => format!("── {} → {} ", shown_path(old), shown_path(&file.path)),
         None => format!("── {} ", shown_path(&file.path)),
@@ -2337,6 +2342,54 @@ diff --git a/u.txt b/u.txt
         let row = row.to_string();
         assert!(row.contains("-        wide") && row.contains("+        new"));
         assert_eq!(row.matches("10000").count(), 2);
+    }
+
+    #[test]
+    fn text_after_the_last_file_is_shown() {
+        let model = parse_unified_diff("diff --git a/x b/x\nnew mode 1\nOnly in b:\ty\n");
+        let (highlighter, opts) = (Highlighter::new(), RenderOptions::default());
+        let rows = render_lines(&model, &highlighter, &Theme::default(), &opts, 80);
+        assert_eq!(flatten(&rows).last().unwrap(), "Only in b:      y");
+    }
+
+    /// A patch can come from anyone. Whatever its lines are and however they follow one
+    /// another, the reviewer must see each of them.
+    #[test]
+    fn no_line_of_any_patch_goes_unseen() {
+        const KINDS: [&str; 12] = [
+            "diff --git a/# b/#",
+            "diff --cc #",
+            "--- a/#",
+            "+++ b/#",
+            "rename to #",
+            "@@ -1 +1 @@ #",
+            "@@@ -1 -1 +1 @@@ #",
+            "+#",
+            "-#",
+            " #",
+            "#",
+            "Binary files # and # differ",
+        ];
+        let (highlighter, theme) = (Highlighter::new(), Theme::default());
+        for number in 0..KINDS.len().pow(4) {
+            let kind = |at: u32| KINDS[number / KINDS.len().pow(at) % KINDS.len()];
+            let line = |at: u32| kind(at).replace('#', &format!("text{at}"));
+            let patch: String = (0..4).map(|at| line(at) + "\n").collect();
+            let model = crate::diff::parse_unified_diff_colored(&patch);
+            for mode in [LayoutMode::Stack, LayoutMode::Split, LayoutMode::Vertical] {
+                let opts = RenderOptions {
+                    mode,
+                    ..RenderOptions::default()
+                };
+                let shown = flatten(&render_lines(&model, &highlighter, &theme, &opts, 200));
+                let shown = shown.join("\n");
+                for at in 0..4 {
+                    let binary = kind(at).starts_with("Binary") && shown.contains("changes hidden");
+                    let seen = binary || shown.contains(&format!("text{at}"));
+                    assert!(seen, "{mode:?} lacks line {at} of\n{patch}\n{shown}");
+                }
+            }
+        }
     }
 
     #[test]
