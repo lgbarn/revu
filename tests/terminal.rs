@@ -1434,7 +1434,7 @@ esac"#;
     revu.quit();
 
     // Lines of another version are never shown.
-    sandbox.script("gh", &gh.replace("cat \"${f", "tac \"${f"));
+    sandbox.script("gh", &gh.replace("cat \"${f", "sort -r \"${f"));
     let mut revu = sandbox.revu(&["pr", "7", "--mode", "stack"]);
     revu.wait_for("▼ 1 unchanged lines");
     revu.press("o");

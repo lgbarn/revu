@@ -29,12 +29,13 @@ fn sides(hunk: &Hunk) -> Option<[Range<usize>; 2]> {
     let side = |start: usize, absent: LineKind| {
         let count = hunk.lines.iter().filter(|l| l.kind != absent).count();
         // A side without lines carries the number of the line above it.
-        let start = start + usize::from(count == 0);
-        start..start + count
+        let start = start.checked_add(usize::from(count == 0))?;
+        // Lines count from 1. The numbers are the host's word, so check them.
+        (start > 0).then_some(start..start.checked_add(count)?)
     };
     Some([
-        side(parse_hunk_old_start(&hunk.header)?, LineKind::Add),
-        side(parse_hunk_new_start(&hunk.header)?, LineKind::Remove),
+        side(parse_hunk_old_start(&hunk.header)?, LineKind::Add)?,
+        side(parse_hunk_new_start(&hunk.header)?, LineKind::Remove)?,
     ])
 }
 
@@ -219,5 +220,16 @@ diff --git a/a b/a
         use LineKind::{Context, Remove};
         assert_eq!(kinds, [Context, Context, Remove, Context]);
         assert_eq!(file.hunks[0].header, "@@ -1,4 +1,3 @@");
+    }
+
+    #[test]
+    fn impossible_line_numbers_are_left_alone() {
+        for header in ["-0,1 +0,1", "-1,1 +18446744073709551615,1", "-9,1 +9,1"] {
+            let mut model = build_model(&format!(
+                "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ {header} @@\n-a\n+b\n"
+            ));
+            mark(&mut model);
+            assert!(fill(&mut model.files[0], whole_file("b\n")).is_err());
+        }
     }
 }

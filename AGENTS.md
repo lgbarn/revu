@@ -29,14 +29,17 @@ revu is a single Rust binary: a terminal diff/review tool. Data flows
 | `render.rs` | Pure `DiffModel` -> ratatui buffer rendering; `stack` (unified), `split` (side-by-side), and `vertical` (old above new) layouts. `render_layout` lays out the whole diff uncolored; `highlight_file` colors only the files on screen. |
 | `diff.rs` | Pure unified-diff parser (ANSI-aware, including combined merge diffs and file status/mode headers); text in, `DiffModel` out. |
 | `fold.rs` | Collapsible "N unchanged lines" fold computation. |
+| `expand.rs` | The unchanged lines that a pull request's diff leaves out: counts them, and puts them in once the file is loaded. |
 | `worddiff.rs` | Intra-line word-level emphasis on modified lines. |
 | `highlight.rs` | syntect syntax highlighting (pure-Rust fancy-regex engine) with `two-face`'s syntax definitions. |
 | `comments.rs` | Comment threads and reviewed marks: anchoring to a diff line, following it across a refresh, plain-text export. `render.rs` shows them; `app.rs` owns the cursor, the prompt, and delivery. |
 | `store.rs` | Saved reviews in `<git dir>/revu/`, and the lock files by which the reviewer's revu and an agent's `revu ask` notice each other. No server. |
-| `agent.rs` | The commands a coding agent runs. `skill.md` is the skill `revu setup` installs; keep it in step with them. |
+| `agent.rs` | The commands a coding agent runs. |
+| `skill.rs` | `revu setup`: installs `skill.md` for coding agents, and replaces an unedited older copy when revu runs. Keep `skill.md` in step with `agent.rs`. |
 | `open_window.rs` | Opens revu in a new pane or window for `revu ask`. |
 | `forge.rs` | Pull and merge requests: finds the host from the git remote, runs `gh` or `glab`, refuses to submit when the request changed. |
-| `github.rs` / `gitlab.rs` | What differs per host: fetching the diff and submitting a review. |
+| `github.rs` / `gitlab.rs` | What differs per host: fetching the diff, its files, and its discussion, and submitting a review. |
+| `overview.rs` | A pull request's description, checks, and discussion: cleans what others wrote and lays it out. |
 | `search.rs` | In-diff text search over the rendered lines. |
 | `blame.rs` | `git blame --porcelain` parsing for the blame gutter. |
 | `live.rs` | Which diff sources can be reloaded, and which refresh live by default. |
