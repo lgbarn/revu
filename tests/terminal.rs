@@ -1557,3 +1557,92 @@ esac"#;
     revu.wait_for("alpha.txt did not load: the file does not match the diff");
     revu.quit();
 }
+
+#[test]
+fn requests_that_wait_for_a_review_are_listed_and_opened() {
+    let sandbox = Sandbox::with_changes();
+    let url = "git@git.example.com:team/app.git";
+    sandbox.git(&["remote", "add", "origin", url]);
+    sandbox.script("gh", "echo no >&2; exit 1");
+    let glab = r#"echo "$GITLAB_REPO $@" >> ../glab-args
+mr() { echo "{\"title\": \"$2\", \"draft\": false, \"author\": {\"username\": \"dana\"},
+  \"web_url\": \"https://git.example.com/$1\", \"webUrl\": \"https://git.example.com/$1\",
+  \"updatedAt\": \"2026-12-29T10:00:00Z\", \"reviewers\": {\"nodes\": []}}"; }
+case "$*" in
+"api projects/:fullpath") echo "{}";;
+"mr view --output json") echo "no open merge request" >&2; exit 1;;
+"api graphql"*) [ ! -e ../done ] || { echo '{"data": {"currentUser": {"username": "me"}}}'; exit; }
+  echo '{"data": {"currentUser": {"username": "me", "reviewRequestedMergeRequests": {"nodes": ['
+  mr ops/tf/-/merge_requests/9 "Resize the pool"; echo ']}}}}';;
+"api projects/:fullpath/merge_requests"*) echo "["; mr team/app/-/merge_requests/7 "Pin the runner"; echo "]";;
+"mr view "*) echo '{"iid": 9, "project_id": 3, "diff_refs": {"base_sha": "b", "start_sha": "s", "head_sha": "h"}}';;
+"mr diff 7 "*) git diff alpha.txt;;
+"mr diff 9 "*) git diff beta.txt;;
+*) echo "unexpected: $*" >&2; exit 1;;
+esac"#;
+    sandbox.script("glab", glab);
+
+    let mut revu = sandbox.revu(&["mr"]);
+    let screen = revu.wait_for("Pin the runner");
+    let waiting = screen.find("ops/tf!9 Resize the pool");
+    assert!(waiting < screen.find("!7       Pin the runner"), "{screen}");
+    assert!(waiting.is_some(), "{screen}");
+    revu.press("\r");
+    revu.wait_for("beta changed");
+    let calls = sandbox.read("glab-args");
+    let call = "https://git.example.com/ops/tf mr diff 9 ";
+    assert!(calls.contains(call), "{calls}");
+    // The file is in another repository, so there is nothing here to edit.
+    revu.press("e");
+    revu.wait_for("its files are in another repository");
+
+    // Back to the list, which is up to date.
+    fs::write(sandbox.root.path().join("done"), "").expect("write marker");
+    revu.press("q");
+    revu.wait_for("none");
+    revu.press("\r");
+    revu.wait_for("alpha needle one");
+    assert!(sandbox.read("glab-args").contains("\n mr diff 7 "));
+    revu.press("q");
+    revu.wait_for("Pin the runner");
+
+    revu.press("\x1b[200~hello\x1b[201~");
+    revu.wait_for("`hello` is not a number or a link");
+    revu.press("\x1b[200~https://git.example.com/team/app/-/merge_requests/9/diffs\x1b[201~");
+    revu.wait_for("beta changed");
+    revu.press("q");
+    revu.wait_for("Pin the runner");
+    revu.quit();
+
+    let text = sandbox.agent(&["pr", "list"]);
+    assert!(text.contains("  !7  Pin the runner  @dana\n"), "{text}");
+}
+
+#[test]
+fn a_link_opens_from_any_directory() {
+    let sandbox = Sandbox::with_changes();
+    let gh = r#"echo "$GH_HOST $GH_REPO $GH_ENTERPRISE_TOKEN $@" >> ../gh-args
+case "$1 $2" in
+"pr diff") git -C ../work diff;;
+"pr view") echo '{"headRefOid": "abc"}';;
+esac"#;
+    sandbox.script("gh", gh);
+    let outside = sandbox.root.path().join("home");
+    let mut command = sandbox.command("sh");
+    let link = "https://git.example.com/acme/app/pull/12/files#diff-1";
+    command.args(["-c", WRAPPER, "sh", REVU, link]);
+    command
+        .current_dir(outside)
+        .env("GH_ENTERPRISE_TOKEN", "secret");
+    let mut revu = Terminal::spawn(command);
+    revu.wait_for("beta changed");
+    revu.press("aj\rwhy?\r");
+    revu.wait_for("┃ why?");
+    let calls = sandbox.read("gh-args");
+    let call = "git.example.com git.example.com/acme/app  pr diff 12\n";
+    assert!(calls.contains(call), "{calls}");
+    assert!(!calls.contains("secret"), "{calls}");
+    revu.press("q");
+    let screen = revu.expect_exit(0);
+    assert!(screen.contains("why?"), "{screen}");
+}

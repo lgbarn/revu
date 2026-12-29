@@ -5,25 +5,80 @@ use serde_json::{json, Value};
 
 use crate::comments::Comment;
 use crate::diff::DiffModel;
-use crate::forge::{items, url_part, Forge, Verdict, Version};
+use crate::forge::{items, remote_host, url_part, Forge, Repo, Verdict, Version};
 use crate::overview::{Check, Outcome, Overview, Remark, Thread};
+use crate::requests::{Request, LIST_LIMIT};
 
-fn gh(args: &[&str], input: &str) -> Result<String> {
-    Forge::GitHub.run(args, input)
+fn gh(repo: Option<&Repo>, args: &[&str], input: &str) -> Result<String> {
+    Forge::GitHub.run(repo, args, input)
 }
 
 /// The number of the current branch's pull request.
 pub fn current_number() -> Result<u64> {
-    let text = gh(&["pr", "view", "--json", "number"], "")?;
+    let text = gh(None, &["pr", "view", "--json", "number"], "")?;
     let value: Value = serde_json::from_str(&text).context("`gh pr view` printed no JSON")?;
     value["number"]
         .as_u64()
         .context("`gh pr view` printed no pull request number")
 }
 
-pub fn version(number: u64) -> Result<Version> {
+/// The open pull requests of this repository, those that changed last first.
+pub fn open_requests() -> Result<Vec<Request>> {
+    let fields = "number,title,author,isDraft,updatedAt,url";
+    let search = "sort:updated-desc";
+    let limit = LIST_LIMIT.to_string();
+    let args = ["pr", "list", "--limit", &limit, "--search", search];
+    let text = gh(None, &[&args[..], &["--json", fields]].concat(), "")?;
+    let found = items(&text).context("`gh pr list` printed no JSON")?;
+    let request = |item: &Value| {
+        Request::new(
+            item["url"].as_str()?,
+            item["title"].as_str(),
+            item["author"]["login"].as_str(),
+            item["isDraft"] == true,
+            item["updatedAt"].as_str(),
+        )
+    };
+    Ok(found.iter().filter_map(request).collect())
+}
+
+/// The pull requests in any repository that wait for this user's review, or for
+/// that of a team of theirs. A finished review takes one off this list.
+/// <https://docs.github.com/en/rest/search/search#search-issues-and-pull-requests>
+pub fn waiting_requests() -> Result<Vec<Request>> {
+    // Without this, `gh api` asks github.com. The remote's name for the host may
+    // be an alias from the user's SSH config, so `gh` has to say what it is.
+    let elsewhere = remote_host().filter(|host| host != "github.com");
+    let host = elsewhere.and_then(|_| {
+        let text = gh(None, &["repo", "view", "--json", "url"], "").ok()?;
+        let url = serde_json::from_str::<Value>(&text).ok()?;
+        let (_, rest) = url["url"].as_str()?.split_once("://")?;
+        Some(rest.split('/').next()?.to_string())
+    });
+    let limit = format!("per_page={LIST_LIMIT}");
+    let query = "q=is:open is:pr archived:false review-requested:@me";
+    let mut args = vec!["api", "--method", "GET", "search/issues", "-f", query];
+    args.extend(["-f", "sort=updated", "-f", &limit]);
+    if let Some(host) = &host {
+        args.extend(["--hostname", host]);
+    }
+    let found: Value = serde_json::from_str(&gh(None, &args, "")?)
+        .context("GitHub did not answer the search with JSON")?;
+    let request = |item: &Value| {
+        Request::new(
+            item["html_url"].as_str()?,
+            item["title"].as_str(),
+            item["user"]["login"].as_str(),
+            item["draft"] == true,
+            item["updated_at"].as_str(),
+        )
+    };
+    Ok(list(&found["items"]).filter_map(request).collect())
+}
+
+pub fn version(repo: Option<&Repo>, number: u64) -> Result<Version> {
     let number = number.to_string();
-    let text = gh(&["pr", "view", &number, "--json", "headRefOid"], "")?;
+    let text = gh(repo, &["pr", "view", &number, "--json", "headRefOid"], "")?;
     let value: Value = serde_json::from_str(&text).context("`gh pr view` printed no JSON")?;
     let head = value["headRefOid"].as_str();
     Ok(Version {
@@ -32,8 +87,8 @@ pub fn version(number: u64) -> Result<Version> {
     })
 }
 
-pub fn diff(number: u64) -> Result<String> {
-    gh(&["pr", "diff", &number.to_string()], "")
+pub fn diff(repo: Option<&Repo>, number: u64) -> Result<String> {
+    gh(repo, &["pr", "diff", &number.to_string()], "")
 }
 
 /// `gh pr view` leaves out the threads on lines.
@@ -48,9 +103,9 @@ const THREADS: &str = "query($owner: String!, $name: String!, $number: Int!, $en
   } }
 }";
 
-pub fn overview(number: u64, label: String) -> Result<Overview> {
+pub fn overview(repo: Option<&Repo>, number: u64, label: String) -> Result<Overview> {
     let id = number.to_string();
-    let view = |fields: &str| gh(&["pr", "view", &id, "--json", fields], "");
+    let view = |fields: &str| gh(repo, &["pr", "view", &id, "--json", fields], "");
     let number = format!("number={id}");
     let query = format!("query={THREADS}");
     let (about, checks, threads) = std::thread::scope(|scope| {
@@ -59,7 +114,7 @@ pub fn overview(number: u64, label: String) -> Result<Overview> {
         let threads = scope.spawn(|| {
             let args = ["api", "graphql", "--paginate", "-F", "owner={owner}"];
             let more = ["-F", "name={repo}", "-F", &number, "-f", &query];
-            gh(&[&args[..], &more[..]].concat(), "")
+            gh(repo, &[&args[..], &more[..]].concat(), "")
         });
         let about =
             view("title,body,author,state,isDraft,baseRefName,headRefName,comments,reviews");
@@ -174,12 +229,12 @@ fn line_threads(page: &Value) -> Vec<Thread> {
 }
 
 /// <https://docs.github.com/en/rest/repos/contents#get-repository-content>
-pub fn file(commit: &str, path: &str) -> Result<String> {
+pub fn file(repo: Option<&Repo>, commit: &str, path: &str) -> Result<String> {
     let path: Vec<String> = path.split('/').map(url_part).collect();
     let (path, commit) = (path.join("/"), url_part(commit));
     let path = format!("repos/{{owner}}/{{repo}}/contents/{path}?ref={commit}");
     let raw = "Accept: application/vnd.github.raw+json";
-    gh(&["api", "--header", raw, &path], "")
+    gh(repo, &["api", "--header", raw, &path], "")
 }
 
 fn event(verdict: Verdict) -> &'static str {
@@ -237,6 +292,7 @@ fn payload(verdict: Verdict, head: Option<&str>, comments: &[Comment], model: &D
 }
 
 pub fn submit(
+    repo: Option<&Repo>,
     number: u64,
     version: Option<&Version>,
     verdict: Verdict,
@@ -246,7 +302,11 @@ pub fn submit(
     let path = format!("repos/{{owner}}/{{repo}}/pulls/{number}/reviews");
     let head = version.map(|version| version.head.as_str());
     let review = payload(verdict, head, comments, model).to_string();
-    gh(&["api", "--method", "POST", &path, "--input", "-"], &review)?;
+    gh(
+        repo,
+        &["api", "--method", "POST", &path, "--input", "-"],
+        &review,
+    )?;
     Ok(())
 }
 

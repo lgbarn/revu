@@ -54,10 +54,14 @@ The security-relevant surfaces are:
   `.gitmodules` can make it ignore a submodule, and color codes in a file could make new
   code look like code that only moved. When revu is git's pager, it can only
   show what git prints.
-- **Showing what others wrote on a pull request.** Descriptions, comments, and names
-  of checks get the same treatment, and each row starts with a mark, so that none of
+- **Showing what others wrote on a pull request.** Titles, names, descriptions, comments,
+  and names of checks get the same treatment, and each row starts with a mark, so that none of
   them can pass for revu's own rows or for your agent. They are not passed on to
   agents. Text that gets around this is a valid report.
+- **Opening a link.** A link to a pull request can name any host. revu has `gh` or `glab`
+  ask that host, with the sign-in you stored for it. A token in an environment variable,
+  such as `GITLAB_TOKEN`, only goes to the host of the git remote or the tool's default
+  host. A link that gets a token to another host, or adds arguments, is a valid report.
 - **The skill for coding agents.** `revu setup` installs a file that explains revu to
   an agent and lets it run a few revu commands without asking. A newer revu replaces
   that file by itself, but not when you edited it, and never with one that allows

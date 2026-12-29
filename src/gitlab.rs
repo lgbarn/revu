@@ -9,9 +9,10 @@ use serde_json::{json, Value};
 
 use crate::comments::{Comment, LinePos};
 use crate::diff::{DiffModel, LineKind};
-use crate::forge::{items, url_part, Forge, Verdict, Version};
+use crate::forge::{items, url_part, Forge, Repo, Verdict, Version};
 use crate::overview::{Check, Outcome, Overview, Remark, Thread};
 use crate::render::{parse_hunk_new_start, parse_hunk_old_start};
+use crate::requests::{Request, LIST_LIMIT};
 
 /// Where a merge request lives, and the commits its diff compares.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,28 +22,101 @@ pub struct Refs {
     start: String,
 }
 
-fn glab(args: &[&str], input: &str) -> Result<String> {
-    Forge::GitLab.run(args, input)
+fn glab(repo: Option<&Repo>, args: &[&str], input: &str) -> Result<String> {
+    Forge::GitLab.run(repo, args, input)
 }
 
 /// `glab mr view`, by default for the current branch.
-fn view(number: Option<u64>) -> Result<Value> {
+fn view(repo: Option<&Repo>, number: Option<u64>) -> Result<Value> {
     let number = number.map(|number| number.to_string());
     let mut args = vec!["mr", "view"];
     args.extend(number.as_deref());
     args.extend(["--output", "json"]);
-    serde_json::from_str(&glab(&args, "")?).context("`glab mr view` printed no JSON")
+    serde_json::from_str(&glab(repo, &args, "")?).context("`glab mr view` printed no JSON")
 }
 
 /// The number of the current branch's merge request.
 pub fn current_number() -> Result<u64> {
-    view(None)?["iid"]
+    view(None, None)?["iid"]
         .as_u64()
         .context("`glab mr view` printed no merge request number")
 }
 
-pub fn version(number: u64) -> Result<Version> {
-    let view = view(Some(number))?;
+/// The open merge requests of this project, those that changed last first.
+/// <https://docs.gitlab.com/api/merge_requests/#list-project-merge-requests>
+pub fn open_requests() -> Result<Vec<Request>> {
+    let path = format!(
+        "projects/:fullpath/merge_requests?state=opened&order_by=updated_at&per_page={LIST_LIMIT}"
+    );
+    let found = items(&glab(None, &["api", &path], "")?)?;
+    let request = |item: &Value| {
+        Request::new(
+            item["web_url"].as_str()?,
+            item["title"].as_str(),
+            item["author"]["username"].as_str(),
+            item["draft"] == true,
+            item["updated_at"].as_str(),
+        )
+    };
+    Ok(found.iter().filter_map(request).collect())
+}
+
+/// Only GraphQL tells whether a reviewer has reviewed already.
+/// <https://docs.gitlab.com/api/graphql/reference/#currentuser>
+const WAITING: &str = "query { currentUser { username
+  reviewRequestedMergeRequests(state: opened, first: 50, sort: UPDATED_DESC) { nodes { ...listed
+    reviewers(first: 20) { nodes { username mergeRequestInteraction { reviewState } } } } }
+  assignedMergeRequests(state: opened, first: 50, sort: UPDATED_DESC) { nodes { ...listed } }
+} }
+fragment listed on MergeRequest { title draft webUrl updatedAt author { username } }";
+
+/// The merge requests in any project that wait for this user: to review, or
+/// assigned by someone else.
+pub fn waiting_requests() -> Result<Vec<Request>> {
+    let query = format!("query={WAITING}");
+    let text = glab(None, &["api", "graphql", "--raw-field", &query], "")?;
+    let answer: Value =
+        serde_json::from_str(&text).context("GitLab did not answer the query with JSON")?;
+    if let Some(problem) = answer["errors"][0]["message"].as_str() {
+        bail!("GitLab: {problem}");
+    }
+    let user = &answer["data"]["currentUser"];
+    let me = user["username"].as_str();
+    let me = me.context("GitLab does not say who you are: sign in with `glab auth login`")?;
+    Ok(waiting(user, me))
+}
+
+fn waiting(user: &Value, me: &str) -> Vec<Request> {
+    let nodes = |value: &Value| value["nodes"].as_array().cloned().unwrap_or_default();
+    // It stays with its reviewers after they are done.
+    let is_done = |item: &Value| {
+        let reviewers = nodes(&item["reviewers"]);
+        let mine = reviewers.iter().find(|reviewer| reviewer["username"] == me);
+        let state = mine.and_then(|mine| mine["mergeRequestInteraction"]["reviewState"].as_str());
+        matches!(state, Some("REVIEWED" | "REQUESTED_CHANGES" | "APPROVED"))
+    };
+    let to_review = nodes(&user["reviewRequestedMergeRequests"]);
+    let (done, to_review): (Vec<_>, Vec<_>) = to_review.into_iter().partition(is_done);
+    let assigned = nodes(&user["assignedMergeRequests"]);
+    let assigned = assigned.into_iter().filter(|item| {
+        let same = |other: &Value| other["webUrl"] == item["webUrl"];
+        item["author"]["username"] != me && !done.iter().any(same) && !to_review.iter().any(same)
+    });
+    let request = |item: &Value| {
+        Request::new(
+            item["webUrl"].as_str()?,
+            item["title"].as_str(),
+            item["author"]["username"].as_str(),
+            item["draft"] == true,
+            item["updatedAt"].as_str(),
+        )
+    };
+    let all: Vec<Value> = to_review.iter().cloned().chain(assigned).collect();
+    all.iter().filter_map(request).collect()
+}
+
+pub fn version(repo: Option<&Repo>, number: u64) -> Result<Version> {
+    let view = view(repo, Some(number))?;
     let commit = |name: &str| view["diff_refs"][name].as_str().map(str::to_string);
     let version = || {
         Some(Version {
@@ -57,16 +131,16 @@ pub fn version(number: u64) -> Result<Version> {
     version().context("GitLab is still preparing this merge request")
 }
 
-pub fn diff(number: u64) -> Result<String> {
+pub fn diff(repo: Option<&Repo>, number: u64) -> Result<String> {
     // Without `--raw`, GitLab leaves out the lines of large files.
     let number = number.to_string();
-    glab(&["mr", "diff", &number, "--raw", "--color=never"], "")
+    glab(repo, &["mr", "diff", &number, "--raw", "--color=never"], "")
 }
 
 /// <https://docs.gitlab.com/api/discussions/#list-all-merge-request-discussion-items>
 /// <https://docs.gitlab.com/api/jobs/#list-all-jobs-for-a-pipeline>
-pub fn overview(number: u64, label: String) -> Result<Overview> {
-    let about = view(Some(number))?;
+pub fn overview(repo: Option<&Repo>, number: u64, label: String) -> Result<Overview> {
+    let about = view(repo, Some(number))?;
     let mut overview = Overview::new(label);
     let state = match (about["state"].as_str(), about["draft"].as_bool()) {
         (Some("opened"), Some(true)) => "draft",
@@ -84,11 +158,11 @@ pub fn overview(number: u64, label: String) -> Result<Overview> {
     let pipeline = &about["head_pipeline"];
     let all = |path: String| {
         let path = format!("{path}?per_page=100");
-        items(&glab(&["api", "--paginate", &path], "")?)
+        items(&glab(repo, &["api", "--paginate", &path], "")?)
     };
     let request = format!("projects/{project}/merge_requests/{number}");
     let (discussions, jobs, approvals) = std::thread::scope(|scope| {
-        let approvals = scope.spawn(|| call("GET", &format!("{request}/approvals"), None));
+        let approvals = scope.spawn(|| call(repo, "GET", &format!("{request}/approvals"), None));
         let jobs = scope.spawn(|| {
             let Some(id) = pipeline["id"].as_u64() else {
                 return Ok(Vec::new());
@@ -171,11 +245,11 @@ fn discuss(overview: &mut Overview, discussion: &Value, head: &Value) {
 }
 
 /// <https://docs.gitlab.com/api/repository_files/#retrieve-a-raw-file-from-a-repository>
-pub fn file(refs: &Refs, commit: &str, path: &str) -> Result<String> {
+pub fn file(repo: Option<&Repo>, refs: &Refs, commit: &str, path: &str) -> Result<String> {
     let (path, commit) = (url_part(path), url_part(commit));
     let project = refs.project;
     let path = format!("projects/{project}/repository/files/{path}/raw?ref={commit}");
-    glab(&["api", &path], "")
+    glab(repo, &["api", &path], "")
 }
 
 /// A line as GitLab names it, with its number on each side. For an added or
@@ -276,13 +350,13 @@ fn draft(comment: &Comment, model: &DiffModel, version: &Version) -> Value {
     draft
 }
 
-fn call(method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+fn call(repo: Option<&Repo>, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
     let mut args = vec!["api", "--method", method, path];
     let body = body.map(Value::to_string);
     if body.is_some() {
         args.extend(["--header", "Content-Type: application/json", "--input", "-"]);
     }
-    let text = glab(&args, body.as_deref().unwrap_or_default())?;
+    let text = glab(repo, &args, body.as_deref().unwrap_or_default())?;
     // Some calls answer with nothing.
     if text.trim().is_empty() {
         return Ok(Value::Null);
@@ -291,6 +365,7 @@ fn call(method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
 }
 
 pub fn submit(
+    repo: Option<&Repo>,
     number: u64,
     version: &Version,
     verdict: Verdict,
@@ -300,8 +375,8 @@ pub fn submit(
     let refs = version.gitlab.as_ref().context("no GitLab project")?;
     let request = format!("projects/{}/merge_requests/{number}", refs.project);
     if !comments.is_empty() {
-        let author = publish(&request, version, verdict, comments, model)?;
-        if verdict == Verdict::RequestChanges && !changes_requested(&request, author) {
+        let author = publish(repo, &request, version, verdict, comments, model)?;
+        if verdict == Verdict::RequestChanges && !changes_requested(repo, &request, author) {
             return Ok(Some(
                 "GitLab shows no request for changes from you: set it on the merge request".into(),
             ));
@@ -310,7 +385,7 @@ pub fn submit(
     if verdict == Verdict::Approve {
         // GitLab checks the commit too, so nothing unseen gets approved.
         let approve = json!({"sha": version.head});
-        let approved = call("POST", &format!("{request}/approve"), Some(&approve));
+        let approved = call(repo, "POST", &format!("{request}/approve"), Some(&approve));
         if let Err(error) = approved {
             if comments.is_empty() {
                 return Err(error);
@@ -323,6 +398,7 @@ pub fn submit(
 
 /// Publish the comments together. Returns the reviewer's user id.
 fn publish(
+    repo: Option<&Repo>,
     request: &str,
     version: &Version,
     verdict: Verdict,
@@ -331,7 +407,7 @@ fn publish(
 ) -> Result<Option<u64>> {
     let drafts = format!("{request}/draft_notes");
     // Publishing takes every draft of the user, so it would send those as well.
-    let waiting = call("GET", &drafts, None)?;
+    let waiting = call(repo, "GET", &drafts, None)?;
     if waiting.as_array().is_some_and(|drafts| !drafts.is_empty()) {
         bail!("you have unpublished comments on this merge request in GitLab: submit or delete them there first");
     }
@@ -340,7 +416,7 @@ fn publish(
     let result = (|| {
         for comment in comments {
             let draft = draft(comment, model, version);
-            let answer = call("POST", &drafts, Some(&draft))?;
+            let answer = call(repo, "POST", &drafts, Some(&draft))?;
             created.push(answer["id"].as_u64().context("GitLab returned no id")?);
             author = answer["author_id"].as_u64();
             if draft.get("position").is_some() && answer["position"]["new_path"].is_null() {
@@ -352,12 +428,17 @@ fn publish(
             Verdict::Comment => json!({"reviewer_state": "reviewed"}),
             Verdict::Approve => json!({}),
         };
-        call("POST", &format!("{drafts}/bulk_publish"), Some(&state))
+        call(
+            repo,
+            "POST",
+            &format!("{drafts}/bulk_publish"),
+            Some(&state),
+        )
     })();
     if let Err(error) = result {
         // Leave nothing behind, so that the next try starts afresh.
         for id in created {
-            let _ = call("DELETE", &format!("{drafts}/{id}"), None);
+            let _ = call(repo, "DELETE", &format!("{drafts}/{id}"), None);
         }
         return Err(error);
     }
@@ -366,8 +447,8 @@ fn publish(
 
 /// Whether the request for changes arrived. Older versions of GitLab ignore it,
 /// and newer ones too when the user may not approve.
-fn changes_requested(request: &str, author: Option<u64>) -> bool {
-    let reviewers = call("GET", &format!("{request}/reviewers"), None).unwrap_or_default();
+fn changes_requested(repo: Option<&Repo>, request: &str, author: Option<u64>) -> bool {
+    let reviewers = call(repo, "GET", &format!("{request}/reviewers"), None).unwrap_or_default();
     let mut reviewers = reviewers.as_array().into_iter().flatten();
     author.is_some()
         && reviewers.any(|reviewer| {
@@ -543,5 +624,36 @@ rename to new.rs
             sha1_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
         );
+    }
+
+    #[test]
+    fn a_finished_review_no_longer_waits() {
+        let item = |number: u64, author: &str, state: Option<&str>| {
+            json!({
+                "title": "Bump", "draft": false, "author": {"username": author},
+                "webUrl": format!("https://git.corp.test/a/b/-/merge_requests/{number}"),
+                "updatedAt": "2026-12-29T10:00:00Z",
+                "reviewers": {"nodes": [
+                    {"username": "sam", "mergeRequestInteraction": {"reviewState": "APPROVED"}},
+                    {"username": "me", "mergeRequestInteraction": {"reviewState": state}},
+                ]},
+            })
+        };
+        let user = json!({
+            "reviewRequestedMergeRequests": {"nodes": [
+                item(1, "dana", Some("UNREVIEWED")),
+                item(2, "dana", Some("APPROVED")),
+                item(3, "dana", None),
+                item(4, "dana", Some("REQUESTED_CHANGES")),
+            ]},
+            "assignedMergeRequests": {"nodes": [
+                item(1, "dana", None),
+                item(4, "dana", None),
+                item(5, "me", None),
+                item(6, "dana", None),
+            ]},
+        });
+        let numbers: Vec<u64> = waiting(&user, "me").iter().map(|r| r.link.number).collect();
+        assert_eq!(numbers, [1, 3, 6]);
     }
 }

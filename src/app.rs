@@ -343,7 +343,7 @@ fn deliver_comments(comments: &mut Comments, model: &DiffModel, file: Option<&Pa
     Ok(())
 }
 
-fn install_mouse_cleanup_panic_hook() {
+pub fn install_mouse_cleanup_panic_hook() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
         let previous = std::panic::take_hook();
@@ -355,7 +355,7 @@ fn install_mouse_cleanup_panic_hook() {
 }
 
 #[cfg(unix)]
-fn register_termination_signals() -> Result<Arc<AtomicUsize>> {
+pub fn register_termination_signals() -> Result<Arc<AtomicUsize>> {
     use signal_hook::consts::{SIGHUP, SIGTERM};
 
     let signal = Arc::new(AtomicUsize::new(0));
@@ -381,7 +381,7 @@ fn register_termination_signals() -> Result<Arc<AtomicUsize>> {
 /// Set while crossterm looks for input, which takes one tick at most.
 static WAITING_FOR_INPUT: AtomicBool = AtomicBool::new(false);
 
-enum Input {
+pub enum Input {
     Ready,
     /// Nothing within the time given.
     None,
@@ -394,7 +394,7 @@ enum Input {
 /// Once its terminal is gone, crossterm 0.29 reads the end of input over and over
 /// and never returns, on a full CPU core. So the wait happens here, and crossterm
 /// is only asked when it can answer.
-fn wait_for_input(timeout: Duration) -> Result<Input> {
+pub fn wait_for_input(timeout: Duration) -> Result<Input> {
     // It may hold more than one event from its last read.
     #[cfg(unix)]
     let timeout = {
@@ -442,7 +442,7 @@ fn poll_crossterm(timeout: Duration) -> Result<bool> {
 }
 
 #[cfg(not(unix))]
-fn register_termination_signals() -> Result<Arc<AtomicUsize>> {
+pub fn register_termination_signals() -> Result<Arc<AtomicUsize>> {
     Ok(Arc::new(AtomicUsize::new(0)))
 }
 
@@ -453,7 +453,7 @@ fn register_termination_signals() -> Result<Arc<AtomicUsize>> {
 ///
 /// The panic hook ratatui installs restores the screen, but leaves mouse capture and
 /// bracketed paste on. [`install_mouse_cleanup_panic_hook`] turns them off.
-fn init_review_terminal() -> DefaultTerminal {
+pub fn init_review_terminal() -> DefaultTerminal {
     let terminal = crate::tui::init();
     // Best-effort: a terminal that rejects mouse capture just won't wheel-scroll;
     // the keyboard path is unaffected.
@@ -470,7 +470,7 @@ fn init_review_terminal() -> DefaultTerminal {
 ///
 /// ratatui only shows the cursor when its `Terminal` is dropped. That is too late
 /// for an editor or a Ctrl-Z, and never happens when a signal ends the process.
-fn restore_review_terminal() {
+pub fn restore_review_terminal() {
     let _ = write_input_modes_disable(std::io::stdout());
     let _ = execute!(std::io::stdout(), Show);
     // `restore` prints an error, and that panics once the terminal is gone.
@@ -1655,7 +1655,9 @@ fn run_loop(
                 KeyCode::Char('e') => {
                     if let Some(summary) = summaries.get(active_file) {
                         let path = review_path(&context, summary);
-                        notice = if summary.status == FileStatus::Deleted {
+                        notice = if context.pr.is_some() && context.repo_root.is_none() {
+                            Some(" its files are in another repository ".to_string())
+                        } else if summary.status == FileStatus::Deleted {
                             Some(format!(" {} is deleted ", summary.path))
                         } else {
                             let end = file_starts.get(active_file + 1).copied();
@@ -2392,7 +2394,7 @@ struct ReviewFrame<'a> {
 
 /// The last check on what reaches the terminal: ratatui passes control characters
 /// on. Diff text has none left by now; this covers whatever else came from outside.
-fn keep_terminal_safe(buffer: &mut crate::tui::buffer::Buffer) {
+pub fn keep_terminal_safe(buffer: &mut crate::tui::buffer::Buffer) {
     for cell in &mut buffer.content {
         if cell.symbol().contains(char::is_control) {
             let safe: String = cell.symbol().chars().filter(|c| !c.is_control()).collect();

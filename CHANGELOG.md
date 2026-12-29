@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `revu pr` (or `revu mr`) lists the pull or merge requests that wait for your review, in
+  any repository, and the others that are open in this one. It opens when the current
+  branch has none of its own, and `revu pr list` always shows it.
+- A link to a pull or merge request opens it: `revu <link>`, or paste it into the list.
+  That works from any directory, without a clone.
+
 ## [0.6.1] - 2026-12-29
 
 ### Changed
