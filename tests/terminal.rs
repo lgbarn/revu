@@ -1,0 +1,592 @@
+//! End-to-end tests: run the real `revu` binary in a pseudo-terminal, press
+//! keys, and check what appears on the screen.
+//!
+//! The unit tests cover the pure logic (parsing, layout, scrolling math). These
+//! cover the wiring they cannot reach: the CLI entry points, the event loop, and
+//! handing the terminal back. Every wait polls for a condition with a generous
+//! timeout, so nothing depends on how fast the machine is.
+//!
+//! Ctrl-Z is not covered: it needs a job-control shell. See CONTRIBUTING.md.
+#![cfg(unix)]
+
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rustix::process::{kill_process, kill_process_group, Pid, Signal};
+
+const REVU: &str = env!("CARGO_BIN_EXE_revu");
+const ROWS: u16 = 40;
+const COLS: u16 = 140;
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Runs its arguments, then reports how they left the terminal. The final `read`
+/// keeps the terminal open until the test has looked at it.
+const WRAPPER: &str = r#""$@"; echo "exit=$?"; stty -a; echo wrapper-done; read _"#;
+
+/// A scratch directory with its own home, so the developer's git and revu
+/// configuration cannot affect a test.
+struct Sandbox {
+    root: tempfile::TempDir,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let root = tempfile::tempdir().expect("create sandbox");
+        for dir in ["work", "home/revu", "bin"] {
+            fs::create_dir_all(root.path().join(dir)).expect("create sandbox directory");
+        }
+        Self { root }
+    }
+
+    /// A repository whose working tree changes `alpha.txt` and `beta.txt`.
+    ///
+    /// `alpha.txt` gains a line near the top, so old and new line numbers differ
+    /// by one below it, and changes again further down.
+    fn with_changes() -> Self {
+        let sandbox = Self::new();
+        let lines =
+            |name: &str| -> Vec<String> { (1..=60).map(|n| format!("{name} line {n}")).collect() };
+        let (mut alpha, mut beta) = (lines("alpha"), lines("beta"));
+        sandbox.git(&["init", "-q"]);
+        sandbox.write("alpha.txt", &(alpha.join("\n") + "\n"));
+        sandbox.write("beta.txt", &(beta.join("\n") + "\n"));
+        sandbox.git(&["add", "."]);
+        sandbox.git(&["commit", "-qm", "First commit"]);
+        alpha[4] = "alpha needle one\nalpha needle extra".into();
+        alpha[13] = "alpha needle two".into();
+        beta[29] = "beta changed".into();
+        sandbox.write("alpha.txt", &(alpha.join("\n") + "\n"));
+        sandbox.write("beta.txt", &(beta.join("\n") + "\n"));
+        sandbox
+    }
+
+    fn work(&self) -> PathBuf {
+        self.root.path().join("work")
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        fs::write(self.work().join(name), text).expect("write file");
+    }
+
+    /// Read a file by its path in the sandbox. Scripts leave their notes above
+    /// `work`, where revu does not see them as untracked files.
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.root.path().join(name)).expect("read file")
+    }
+
+    /// Put an executable shell script first on `PATH`.
+    fn script(&self, name: &str, body: &str) {
+        let path = self.root.path().join("bin").join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write script");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("make executable");
+    }
+
+    fn command(&self, program: &str) -> Command {
+        let bin = self.root.path().join("bin");
+        let path = std::env::var("PATH").expect("PATH is set");
+        let mut command = Command::new(program);
+        command
+            .current_dir(self.work())
+            .env_clear()
+            .env("PATH", format!("{}:{path}", bin.display()))
+            .env("HOME", self.root.path().join("home"))
+            .env("XDG_CONFIG_HOME", self.root.path().join("home"))
+            .env("TERM", "xterm-256color")
+            // Answers "is the background dark?" without querying the terminal.
+            .env("COLORFGBG", "15;0")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        for role in ["AUTHOR", "COMMITTER"] {
+            command
+                .env(format!("GIT_{role}_NAME"), "Test")
+                .env(format!("GIT_{role}_EMAIL"), "test@example.com");
+        }
+        // Lets `just coverage` count what these runs execute.
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", profile);
+        }
+        command
+    }
+
+    fn git(&self, args: &[&str]) {
+        let output = self.command("git").args(args).output().expect("run git");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    }
+
+    /// Run a command with no terminal at all.
+    fn piped(&self, program: &str, args: &[&str], input: &str) -> Output {
+        let mut child = self
+            .command(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn command");
+        let mut stdin = child.stdin.take().expect("child stdin");
+        stdin.write_all(input.as_bytes()).expect("write stdin");
+        drop(stdin);
+        child.wait_with_output().expect("wait for command")
+    }
+
+    fn revu(&self, args: &[&str]) -> Terminal {
+        let mut argv = vec![REVU];
+        argv.extend(args);
+        self.terminal(&argv)
+    }
+
+    /// Run a command in a new terminal.
+    fn terminal(&self, argv: &[&str]) -> Terminal {
+        let mut command = self.command("sh");
+        command.args(["-c", WRAPPER, "sh"]).args(argv);
+        Terminal::spawn(command)
+    }
+}
+
+/// Everything the terminal has received, raw and as a screen.
+struct Display {
+    parser: vt100::Parser,
+    raw: Vec<u8>,
+}
+
+struct Terminal {
+    child: Child,
+    keyboard: File,
+    display: Arc<Mutex<Display>>,
+    // Held so the terminal stays open while programs come and go.
+    _device: OwnedFd,
+}
+
+impl Terminal {
+    fn spawn(mut command: Command) -> Self {
+        use rustix::fs::{Mode, OFlags};
+        use rustix::io::{fcntl_setfd, FdFlags};
+        use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
+
+        let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("open pty");
+        fcntl_setfd(&controller, FdFlags::CLOEXEC).expect("set close-on-exec");
+        grantpt(&controller).expect("grant pty");
+        unlockpt(&controller).expect("unlock pty");
+        let name = ptsname(&controller, Vec::new()).expect("name pty");
+        let flags = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
+        let device = rustix::fs::open(name.as_c_str(), flags, Mode::empty()).expect("open device");
+        let size = rustix::termios::Winsize {
+            ws_row: ROWS,
+            ws_col: COLS,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        rustix::termios::tcsetwinsize(&device, size).expect("size pty");
+
+        let stdio = || Stdio::from(device.try_clone().expect("clone device"));
+        command.stdin(stdio()).stdout(stdio()).stderr(stdio());
+        // SAFETY: the closure runs between fork and exec and makes only two
+        // system calls, both async-signal-safe. It gives the child its own
+        // session with this terminal, so `/dev/tty` and Ctrl-C work as usual.
+        unsafe {
+            command.pre_exec(|| {
+                rustix::process::setsid()?;
+                rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())?;
+                Ok(())
+            });
+        }
+        let child = command.spawn().expect("spawn in terminal");
+
+        let keyboard = File::from(controller);
+        let display = Arc::new(Mutex::new(Display {
+            parser: vt100::Parser::new(ROWS, COLS, 0),
+            raw: Vec::new(),
+        }));
+        let mut output = keyboard.try_clone().expect("clone pty");
+        let sink = Arc::clone(&display);
+        std::thread::spawn(move || {
+            let mut buffer = [0; 8192];
+            // Reading fails or ends once the last program closes the terminal.
+            while let Ok(count @ 1..) = output.read(&mut buffer) {
+                let mut display = sink.lock().expect("display lock");
+                display.parser.process(&buffer[..count]);
+                display.raw.extend_from_slice(&buffer[..count]);
+            }
+        });
+        Self {
+            child,
+            keyboard,
+            display,
+            _device: device,
+        }
+    }
+
+    fn press(&mut self, keys: &str) {
+        self.keyboard.write_all(keys.as_bytes()).expect("send keys");
+    }
+
+    /// Send a mouse event (SGR encoding) at a zero-based cell.
+    fn mouse(&mut self, button: u8, column: u16, row: u16, end: char) {
+        self.press(&format!("\x1b[<{button};{};{}{end}", column + 1, row + 1));
+    }
+
+    fn screen(&self) -> String {
+        self.display
+            .lock()
+            .expect("display lock")
+            .parser
+            .screen()
+            .contents()
+    }
+
+    fn raw(&self) -> String {
+        String::from_utf8_lossy(&self.display.lock().expect("display lock").raw).into_owned()
+    }
+
+    #[track_caller]
+    fn wait_until(&self, what: &str, done: impl Fn(&str) -> bool) -> String {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let screen = self.screen();
+            if done(&screen) {
+                return screen;
+            }
+            assert!(Instant::now() < deadline, "no {what} on screen:\n{screen}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[track_caller]
+    fn wait_for(&self, text: &str) -> String {
+        self.wait_until(&format!("{text:?}"), |screen| screen.contains(text))
+    }
+
+    #[track_caller]
+    fn wait_gone(&self, text: &str) -> String {
+        self.wait_until(&format!("screen without {text:?}"), |screen| {
+            !screen.contains(text)
+        })
+    }
+
+    /// Wait for the program to exit with `status`, and check it gave the
+    /// terminal back: normal screen, no mouse reporting, line editing on.
+    #[track_caller]
+    fn expect_exit(&self, status: i32) -> String {
+        let screen = self.wait_for("wrapper-done");
+        assert!(screen.contains(&format!("exit={status}")), "{screen}");
+        assert!(!screen.contains("-icanon"), "still in raw mode:\n{screen}");
+        assert!(!screen.contains("-echo "), "echo is still off:\n{screen}");
+        let display = self.display.lock().expect("display lock");
+        let state = display.parser.screen();
+        assert!(!state.alternate_screen(), "still on the alternate screen");
+        assert!(!state.hide_cursor(), "cursor is still hidden");
+        assert_eq!(
+            state.mouse_protocol_mode(),
+            vt100::MouseProtocolMode::None,
+            "mouse reporting is still on"
+        );
+        screen
+    }
+
+    #[track_caller]
+    fn quit(mut self) {
+        self.press("q");
+        self.expect_exit(0);
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        // The child leads its own process group, so this takes revu with it.
+        let _ = kill_process_group(Pid::from_child(&self.child), Signal::Kill);
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn diff_opens_navigates_and_quits_cleanly() {
+    let sandbox = Sandbox::with_changes();
+    let mut revu = sandbox.revu(&["diff", "--mode", "stack"]);
+    let screen = revu.wait_for("file 1/2");
+    assert!(screen.contains("+alpha needle one"), "{screen}");
+    assert!(screen.contains("+beta changed"), "{screen}");
+
+    revu.press("\t");
+    let screen = revu.wait_for("file 2/2");
+    assert!(!screen.contains("alpha needle"), "{screen}");
+    revu.press("g");
+    revu.wait_for("file 1/2");
+
+    revu.press("?");
+    revu.wait_for("toggle line numbers");
+    // In help, `q` closes the overlay and must not quit.
+    revu.press("q");
+    revu.wait_gone("toggle line numbers");
+    revu.quit();
+}
+
+#[test]
+fn search_counts_and_steps_through_matches() {
+    let sandbox = Sandbox::with_changes();
+    let mut revu = sandbox.revu(&["diff", "--mode", "stack"]);
+    revu.wait_for("file 1/2");
+    revu.press("/needle");
+    revu.wait_for("/needle  3 matches");
+    revu.press("\r");
+    revu.wait_for("/needle  1/3");
+    revu.press("n");
+    revu.wait_for("/needle  2/3");
+    revu.press("N");
+    revu.wait_for("/needle  1/3");
+    // The first Esc only clears the search.
+    revu.press("\x1b");
+    revu.wait_for("file 1/2");
+    revu.quit();
+}
+
+#[test]
+fn split_view_keeps_line_numbers_right_across_a_fold() {
+    let sandbox = Sandbox::with_changes();
+    let mut revu = sandbox.revu(&["diff", "--mode", "split"]);
+    // One line was added above, so the new side runs one ahead of the old side.
+    let numbered = |screen: &str, old: usize| {
+        let text = format!("alpha line {old}");
+        screen.lines().any(|row| {
+            let cells: Vec<&str> = row.split('│').map(str::trim).collect();
+            cells.contains(&format!("{old}  {text}").as_str())
+                && cells.contains(&format!("{}  {text}", old + 1).as_str())
+        })
+    };
+    let screen = revu.wait_for("[SPLIT");
+    assert!(screen.contains("▼ 2 unchanged lines"), "{screen}");
+    assert!(numbered(&screen, 11), "after a collapsed fold:\n{screen}");
+
+    revu.press("O");
+    let screen = revu.wait_gone("▼ 2 unchanged lines");
+    for old in 9..=11 {
+        assert!(
+            numbered(&screen, old),
+            "line {old} when expanded:\n{screen}"
+        );
+    }
+    revu.press("C");
+    revu.wait_for("▼ 2 unchanged lines");
+    revu.quit();
+}
+
+#[test]
+fn display_toggles_are_remembered_next_time() {
+    let sandbox = Sandbox::with_changes();
+    let mut revu = sandbox.revu(&["diff", "--mode", "stack"]);
+    revu.wait_for("[LN HDR]");
+    revu.press("nw");
+    revu.wait_for("[WRAP HDR]");
+    revu.quit();
+
+    let revu = sandbox.revu(&["diff", "--mode", "stack"]);
+    revu.wait_for("[WRAP HDR]");
+    revu.quit();
+}
+
+#[test]
+fn live_refresh_picks_up_an_edit() {
+    let sandbox = Sandbox::with_changes();
+    let config = sandbox.root.path().join("home/revu/config.toml");
+    fs::write(config, "live_interval_ms = 250\n").expect("write config");
+    let revu = sandbox.revu(&["diff", "--mode", "stack"]);
+    revu.wait_for("beta changed");
+    let beta = sandbox.read("work/beta.txt");
+    sandbox.write("beta.txt", &beta.replace("beta changed", "beta rewritten"));
+    revu.wait_for("beta rewritten");
+    revu.quit();
+}
+
+#[test]
+fn reload_key_rereads_the_source() {
+    let sandbox = Sandbox::with_changes();
+    let diff = sandbox.piped("git", &["diff"], "");
+    let patch = String::from_utf8(diff.stdout).expect("utf-8 diff");
+    sandbox.write("change.patch", &patch);
+    // A patch file never refreshes by itself, so only `r` can change the view.
+    let mut revu = sandbox.revu(&["patch", "change.patch", "--mode", "stack"]);
+    revu.wait_for("beta changed");
+    sandbox.write(
+        "change.patch",
+        &patch.replace("beta changed", "beta reloaded"),
+    );
+    revu.press("r");
+    revu.wait_for("beta reloaded");
+
+    fs::remove_file(sandbox.work().join("change.patch")).expect("remove patch");
+    revu.press("r");
+    let screen = revu.wait_for("reload failed");
+    assert!(screen.contains("beta reloaded"), "view was lost:\n{screen}");
+    revu.quit();
+}
+
+#[test]
+fn editor_opens_the_file_on_screen_and_returns() {
+    let sandbox = Sandbox::with_changes();
+    sandbox.script("nvim", r#"printf '%s\n' "$@" > ../editor-args"#);
+    let mut revu = sandbox.terminal(&["env", "VISUAL=nvim", REVU, "diff", "--mode", "stack"]);
+    revu.wait_for("file 1/2");
+    revu.press("]");
+    revu.wait_for("file 2/2");
+    revu.press("e");
+    // The second switch to the alternate screen is revu coming back.
+    revu.wait_until("return from the editor", |_| {
+        revu.raw().matches("\x1b[?1049h").count() == 2
+    });
+    revu.wait_for("file 2/2");
+    let raw = revu.raw();
+    let before_return = &raw[..raw.rfind("\x1b[?1049h").expect("returned")];
+    assert!(
+        before_return.rfind("\x1b[?25h") > before_return.rfind("\x1b[?25l"),
+        "the editor started with a hidden cursor"
+    );
+
+    let args = sandbox.read("editor-args");
+    let args: Vec<&str> = args.lines().collect();
+    assert_eq!(args[0], "+27", "first line of beta.txt on screen");
+    assert!(args[1].ends_with("/work/beta.txt"), "{args:?}");
+    assert_eq!(args.len(), 2, "{args:?}");
+    revu.quit();
+}
+
+#[test]
+fn mouse_selects_a_file_and_copies_dragged_lines() {
+    let sandbox = Sandbox::with_changes();
+    let mut revu = sandbox.revu(&["diff", "--mode", "stack"]);
+    revu.wait_for("file 1/2");
+    // Row 0 is the sidebar's border, so the second file is on row 2.
+    revu.mouse(0, 3, 2, 'M');
+    revu.mouse(0, 3, 2, 'm');
+    revu.wait_for("file 2/2");
+    assert!(!revu.raw().contains("\x1b]52;"), "a click must not copy");
+
+    revu.mouse(0, 60, 3, 'M');
+    revu.mouse(32, 60, 5, 'M');
+    revu.mouse(0, 60, 5, 'm');
+    revu.wait_for("copied 3 lines to clipboard");
+    assert!(revu.raw().contains("\x1b]52;c;"), "no clipboard sequence");
+    revu.quit();
+}
+
+#[test]
+fn show_reviews_the_named_commit_or_head() {
+    let sandbox = Sandbox::with_changes();
+    sandbox.git(&["commit", "-qam", "Second commit"]);
+    let revu = sandbox.revu(&["show"]);
+    let screen = revu.wait_for("file 1/2");
+    assert!(screen.contains("Second commit"), "{screen}");
+    revu.quit();
+
+    let revu = sandbox.revu(&["show", "HEAD~1"]);
+    let screen = revu.wait_for("file 1/2");
+    assert!(screen.contains("First commit"), "{screen}");
+    revu.quit();
+}
+
+#[test]
+fn stash_show_reviews_the_latest_stash() {
+    let sandbox = Sandbox::with_changes();
+    sandbox.git(&["stash"]);
+    let revu = sandbox.revu(&["stash", "show"]);
+    let screen = revu.wait_for("file 1/2");
+    assert!(screen.contains("alpha needle one"), "{screen}");
+    revu.quit();
+}
+
+#[test]
+fn difftool_compares_two_files_outside_a_repository() {
+    let sandbox = Sandbox::new();
+    sandbox.write("left.txt", "same\nbefore\n");
+    sandbox.write("right.txt", "same\nafter\n");
+    let revu = sandbox.revu(&["difftool", "left.txt", "right.txt", "--mode", "stack"]);
+    let screen = revu.wait_for("file 1/1");
+    assert!(screen.contains("-before"), "{screen}");
+    assert!(screen.contains("+after"), "{screen}");
+    revu.quit();
+}
+
+/// The diff arrives on stdin, so revu has to find the keyboard elsewhere. That
+/// path differs on macOS, where it once failed outright.
+#[test]
+fn git_pager_reads_keys_from_the_terminal() {
+    let sandbox = Sandbox::with_changes();
+    let pager = format!("core.pager='{REVU}' pager --mode stack");
+    let mut git = sandbox.terminal(&["git", "-c", &pager, "diff"]);
+    git.wait_for("file 1/2");
+    git.press("]");
+    git.wait_for("file 2/2");
+    git.quit();
+}
+
+#[test]
+fn pager_hands_other_text_on() {
+    let sandbox = Sandbox::with_changes();
+    sandbox.script("fake-pager", "echo fake-pager-start; cat");
+    let pipeline = r#"echo plain words | REVU_TEXT_PAGER=fake-pager "$0" pager"#;
+    let revu = sandbox.terminal(&["sh", "-c", pipeline, REVU]);
+    let screen = revu.expect_exit(0);
+    assert!(screen.contains("fake-pager-start\nplain words"), "{screen}");
+
+    // With its output redirected it must pass even a diff through untouched.
+    let diff = sandbox.piped("git", &["diff", "--color=always"], "");
+    let text = String::from_utf8(diff.stdout).expect("utf-8 diff");
+    let output = sandbox.piped(REVU, &["pager"], &text);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), text);
+}
+
+#[test]
+fn pr_diff_comes_from_the_gh_command() {
+    let sandbox = Sandbox::with_changes();
+    sandbox.script("gh", r#"echo "$@" > ../gh-args; git diff"#);
+    let revu = sandbox.revu(&["diff", "--pr", "7"]);
+    revu.wait_for("beta changed");
+    assert_eq!(sandbox.read("gh-args"), "pr diff 7\n");
+    revu.quit();
+
+    sandbox.script("gh", "echo no such pull request >&2; exit 1");
+    let revu = sandbox.revu(&["diff", "--pr", "7"]);
+    let screen = revu.expect_exit(1);
+    assert!(screen.contains("no such pull request"), "{screen}");
+}
+
+#[test]
+fn interrupts_restore_the_terminal() {
+    let sandbox = Sandbox::with_changes();
+    let mut revu = sandbox.revu(&["diff"]);
+    revu.wait_for("file 1/2");
+    revu.press("\x03");
+    revu.expect_exit(0);
+
+    let record_pid = r#"echo $$ > ../pid; exec "$0" diff"#;
+    let revu = sandbox.terminal(&["sh", "-c", record_pid, REVU]);
+    revu.wait_for("file 1/2");
+    let pid = sandbox.read("pid").trim().parse().expect("pid");
+    let pid = Pid::from_raw(pid).expect("nonzero pid");
+    kill_process(pid, Signal::Term).expect("send SIGTERM");
+    // 128 + 15: it still reports dying from the signal.
+    revu.expect_exit(143);
+}
+
+#[test]
+fn errors_are_reported_without_opening_the_ui() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.piped(REVU, &["diff"], "");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.starts_with("revu: "), "{stderr}");
+    assert!(stderr.contains("not a git repository"), "{stderr}");
+
+    let sandbox = Sandbox::with_changes();
+    let output = sandbox.piped(REVU, &["diff"], "");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("output is not a terminal"), "{stderr}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+}

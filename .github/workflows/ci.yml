@@ -66,6 +66,18 @@ jobs:
       # network/telemetry crate enters the dependency tree.
       - run: cargo test --all-targets
 
+  # macOS reads the keyboard through different code (`terminal_path` in app.rs)
+  # and is a release target, so the suite runs there too.
+  test-macos:
+    name: test (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+      - run: cargo test --all-targets
+
   crate-budget:
     name: transitive-crate budget
     runs-on: ubuntu-latest

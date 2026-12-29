@@ -38,6 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Help scrolls on short terminals and no longer cuts off long lines.
 - `Ctrl-C` and `Ctrl-Z` work in the theme picker and in help.
 - Search starts from the current position; `Esc` in the prompt returns to it.
+- The cursor is visible again after `Ctrl-Z`, in the editor `e` opens, and when a
+  signal ends revu.
 
 ### Changed
 
