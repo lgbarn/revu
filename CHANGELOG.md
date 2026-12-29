@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-29
+
 ### Changed
 
 - `line_numbers`, `wrap_lines`, and `hunk_headers` in `config.toml` apply to every
@@ -371,7 +373,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   detection; configuration via `~/.config/revu/config.toml` and a repo-local
   `.revu/config.toml`. No telemetry and zero network calls.
 
-[Unreleased]: https://github.com/lgbarn/revu/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/lgbarn/revu/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/lgbarn/revu/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/lgbarn/revu/compare/v0.5.2...v0.6.0
 [0.5.2]: https://github.com/lgbarn/revu/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/lgbarn/revu/compare/v0.5.0...v0.5.1
