@@ -37,9 +37,21 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if ! gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            # The notes are this version's section of CHANGELOG.md. Wrapped lines
+            # are joined, because GitHub shows each line break in a release.
+            awk -v heading="## [${GITHUB_REF_NAME#v}]" '
+              index($0, "## [") == 1 || /^\[[^]]+\]: / { on = (index($0, heading) == 1); next }
+              !on { next }
+              /^  [^ ]/ { sub(/^ +/, ""); line = line " " $0; next }
+              { if (started) print line; line = $0; started = 1 }
+              END { if (started) print line }
+            ' CHANGELOG.md > notes.md
+            if ! grep -q '[^[:space:]]' notes.md; then
+              echo "revu ${GITHUB_REF_NAME}" > notes.md
+            fi
             gh release create "${GITHUB_REF_NAME}" \
               --title "${GITHUB_REF_NAME}" \
-              --notes "revu ${GITHUB_REF_NAME}"
+              --notes-file notes.md
           fi
 
   upload-binaries:
