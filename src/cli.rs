@@ -2,11 +2,14 @@
 //! arguments, plus the shared `DisplayFlags` that carry display overrides into
 //! config resolution.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use clap::{Args, Parser, Subcommand};
 
 use crate::config::ConfigOverrides;
+use crate::forge::PrRef;
 
 #[derive(Parser)]
 #[command(name = "revu", version, about = "Terminal diff/review tool")]
@@ -30,11 +33,11 @@ pub struct DiffArgs {
     #[arg(long)]
     pub exclude_untracked: bool,
 
-    /// Review a pull or merge request by number, via your already-authenticated
-    /// `gh` or `glab`; revu makes no network call itself. Ignores the other
-    /// arguments.
-    #[arg(long, visible_alias = "mr", value_name = "N")]
-    pub pr: Option<u64>,
+    /// Review a pull or merge request by number or link, via your
+    /// already-authenticated `gh` or `glab`; revu makes no network call itself.
+    /// Ignores the other arguments.
+    #[arg(long, visible_alias = "mr", value_name = "N|LINK")]
+    pub pr: Option<PrRef>,
 
     /// Revisions to compare (`main`, `main...HEAD`, `v1 v2`), then paths to
     /// limit the review to. Exactly two existing paths are diffed against
@@ -59,8 +62,8 @@ impl DiffArgs {
         if self.exclude_untracked {
             args.push("--exclude-untracked".into());
         }
-        if let Some(number) = self.pr {
-            args.extend(["--pr".into(), number.to_string()]);
+        if let Some(pr) = &self.pr {
+            args.extend(["--pr".into(), pr.to_string()]);
         }
         args.extend(self.targets.iter().cloned());
         if !self.paths.is_empty() {
@@ -69,6 +72,33 @@ impl DiffArgs {
         }
         args
     }
+}
+
+/// What `revu pr` shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Which {
+    List,
+    One(PrRef),
+}
+
+impl FromStr for Which {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> anyhow::Result<Self> {
+        match text {
+            "list" => Ok(Self::List),
+            other => Ok(Self::One(other.parse()?)),
+        }
+    }
+}
+
+/// The command line, where a link alone stands for `pr` and the link.
+pub fn with_link(mut args: Vec<OsString>) -> Vec<OsString> {
+    let first = args.get(1).and_then(|arg| arg.to_str());
+    if first.is_some_and(|arg| arg.starts_with("https://") || arg.starts_with("http://")) {
+        args.insert(1, "pr".into());
+    }
+    args
 }
 
 /// Display flags shared by every subcommand that renders a diff interactively.
@@ -164,11 +194,14 @@ pub enum Command {
     /// Review a pull request or merge request, on GitHub or GitLab
     ///
     /// `revu pr` and `revu mr` do the same. The git remote tells which host it is.
-    /// Uses your `gh` or `glab` CLI.
+    /// Uses your `gh` or `glab` CLI. A link works from any directory, and
+    /// `revu LINK` is short for `revu pr LINK`.
     #[command(visible_alias = "mr")]
     Pr {
-        /// Its number (default: the one of the current branch)
-        number: Option<u64>,
+        /// Its number or its link, or `list` to choose from those that wait for
+        /// your review (default: the one of the current branch, else the list)
+        #[arg(value_name = "N|LINK|list")]
+        which: Option<Which>,
         #[command(flatten)]
         display: DisplayFlags,
     },
@@ -206,8 +239,13 @@ pub enum Command {
         /// The note; read from stdin when left out
         text: Vec<String>,
         /// The pull or merge request it is about (default: the review that is open)
-        #[arg(long, visible_alias = "mr", value_name = "N", conflicts_with = "diff")]
-        pr: Option<u64>,
+        #[arg(
+            long,
+            visible_alias = "mr",
+            value_name = "N|LINK",
+            conflicts_with = "diff"
+        )]
+        pr: Option<PrRef>,
         /// The revisions it is about, such as `main...HEAD`
         #[arg(long, value_name = "REVISIONS")]
         diff: Option<String>,
@@ -287,7 +325,7 @@ mod tests {
     fn parses_diff_pr_number() {
         let cli = Cli::parse_from(["revu", "diff", "--pr", "123"]);
         match cli.command.unwrap() {
-            Command::Diff { what, .. } => assert_eq!(what.pr, Some(123)),
+            Command::Diff { what, .. } => assert_eq!(what.pr, Some(PrRef::Number(123))),
             _ => panic!("expected Diff"),
         }
         // Absent by default.
@@ -421,6 +459,7 @@ mod tests {
             vec!["diff", "--staged", "--exclude-untracked"],
             vec!["diff", "main...HEAD", "src", "--", "main"],
             vec!["diff", "--pr", "12"],
+            vec!["diff", "--pr", "https://github.com/acme/app/pull/12"],
         ] {
             let argv = std::iter::once("revu").chain(args.iter().copied());
             let Some(Command::Diff { what, .. }) = Cli::parse_from(argv).command else {
@@ -438,5 +477,24 @@ mod tests {
             .err()
             .expect("bogus mode must not parse");
         assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn a_link_alone_opens_it() {
+        let link = "https://git.corp.test/ops/tf/-/merge_requests/7";
+        let which = |args: &[&str]| {
+            let args = args.iter().map(OsString::from).collect();
+            match Cli::try_parse_from(with_link(args)).ok()?.command {
+                Some(Command::Pr { which, .. }) => which,
+                _ => None,
+            }
+        };
+        let expected = Some(Which::One(link.parse().unwrap()));
+        assert_eq!(which(&["revu", link]), expected);
+        assert_eq!(which(&["revu", link, "--no-wrap"]), expected);
+        assert_eq!(which(&["revu", "mr", link]), expected);
+        assert_eq!(which(&["revu", "pr", "list"]), Some(Which::List));
+        assert_eq!(which(&["revu", "pr"]), None);
+        assert!(Cli::try_parse_from(["revu", "pr", "main"]).is_err());
     }
 }

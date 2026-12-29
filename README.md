@@ -56,11 +56,12 @@ trust:
 - **Works with coding agents**: your agent opens the review, waits for your
   comments, acts on them, and answers next to them
   (see [Reviewing with a coding agent](#reviewing-with-a-coding-agent)).
-- **Comments** on a line, a range, or the whole change, kept between sessions
+- **Comments and suggested edits** on a line, a range, or the whole change, kept between
+  sessions
   (see [Comments](#comments)).
 - **Reviewed marks**: `R` folds a file away until it changes again.
 - **Pull and merge requests**, on GitHub and GitLab with the same commands:
-  `revu pr` shows the description, the checks, and the discussion with the diff,
+  `revu pr` lists what waits for your review, shows the description, the checks, and the discussion with the diff,
   and `S` submits your comments, an approval, or a request for changes
   (see [Pull and merge requests](#pull-and-merge-requests)).
 - **Search, blame, and reload**: in-diff search (`/`), an optional `git blame`
@@ -119,8 +120,10 @@ revu diff main...HEAD         # what this branch changed, as in a pull request
 revu diff v1.0 v1.1           # between two revisions
 revu diff -- src/             # scope to a path
 revu diff old.txt new.txt     # compare two arbitrary files
-revu pr                       # this branch's pull or merge request
+revu pr                       # this branch's pull or merge request, else the list
+revu pr list                  # the ones that wait for your review
 revu pr 123                   # number 123 (`revu mr` does the same)
+revu https://...              # the one with this link, from any directory
 revu show                     # review HEAD
 revu show <commit>            # review a specific commit
 revu stash show               # review the latest stash
@@ -223,7 +226,14 @@ with `j` / `k`, and press `Enter` to write a comment. It appears below its line.
 `v` starts a range of lines instead, and `A` comments on the change as a whole.
 `Enter` on a commented line edits the comment, or replies once an agent has read
 it. `x` deletes it with its replies, and `Esc` puts the cursor away. In the split
-layout, `Left` / `Right` choose the old or new side.
+layout, `Left` / `Right` choose the old or new side. `Ctrl-J` starts a new line in a
+comment.
+
+**To suggest an edit**, press `E` on a line, or on a range from `v`. The lines open in
+your editor: change them, save, and close it. The edit shows below the lines, and
+`Enter` adds words to it. On GitHub and GitLab the author gets a suggestion to apply
+with a click; an agent gets the new code. An empty file means: delete the lines. Removed
+lines cannot be edited, nor can lines with hidden characters.
 
 Quitting prints your new comments, `y` copies all of them to the clipboard at any
 time, and `--comments <FILE>` saves the new ones to a file on exit instead:
@@ -255,6 +265,15 @@ Why was this check dropped?
 choose where your comments go: to your agent, or to the host as plain comments, with
 an approval, or with a request for changes. Nothing is posted until you choose. If
 new commits arrived since you opened it, revu refuses; press `r` to load them.
+
+If the branch has none, `revu pr` shows a list instead, and `revu pr list` always does:
+first what waits for your review in any repository, then what else is open in this one.
+On GitLab, the first part also has what others assigned to you, and leaves out what you
+have reviewed. Press `Enter` or click to open one, and `q` to come back to the list.
+
+A link opens too, whichever page of the request it leads to: paste it into the list, or
+run `revu <link>`. That needs no clone. In another repository's request, `e` and blame
+have no files to work with.
 
 Above the diff are the title, the checks (failed ones by name), the description, and
 the comments on the whole request. Other people's comments on a line are below that
@@ -288,7 +307,7 @@ What to compare, for `diff`, `ask`, and `changes`:
 | --- | --- |
 | `--staged` (alias `--cached`) | Only staged changes |
 | `--exclude-untracked` | Leave out untracked files |
-| `--pr <N>` (alias `--mr`) | The same as `revu pr <N>` |
+| `--pr <N or link>` (alias `--mr`) | The same as `revu pr <N or link>` |
 
 How to show it, for `diff`, `pr`, `show`, `stash show`, `difftool`, `pager`, and
 `patch`:
@@ -348,6 +367,7 @@ configuration.
 | --- | --- |
 | `a`, or click a line | put the cursor on a line; then `j` / `k` move it |
 | `v` | the same, for a range of lines |
+| `E` | suggest an edit of the line or the range, in your editor |
 | `Enter` | at the cursor: write, edit, or reply |
 | `x` | at the cursor: delete the comment, or dismiss the agent's finding |
 | `f` | at the cursor: have the agent's finding fixed |
@@ -360,8 +380,8 @@ configuration.
 | `S` | send the comments to the agent, GitHub, or GitLab |
 | `y` | copy all comments |
 
-While you write, `Enter` saves, `Esc` cancels, `Ctrl-W` deletes a word, and `Ctrl-U`
-deletes everything.
+While you write, `Enter` saves, `Ctrl-J` starts a new line, `Esc` cancels, `Ctrl-W`
+deletes a word, and `Ctrl-U` deletes everything.
 
 **Other**
 
@@ -461,7 +481,7 @@ any TextMate scope, such as `"storage.type"` for the `fn` and `let` of Rust.
 
 | Variable | Used for |
 | --- | --- |
-| `VISUAL`, else `EDITOR` | the editor that `e` opens; `vi` if neither is set |
+| `VISUAL`, else `EDITOR` | the editor that `e` and `E` open; `vi` if neither is set |
 | `REVU_TEXT_PAGER`, else `PAGER` | output without a diff in `revu pager`; `less -R` if neither is set |
 | `COLORFGBG` | whether `auto` picks a light or dark theme; if not set, revu asks the terminal |
 | `XDG_CONFIG_HOME` | the directory that holds `revu/config.toml`, instead of `~/.config` |

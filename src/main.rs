@@ -23,7 +23,9 @@ mod open_window;
 mod osc;
 mod overview;
 mod pager;
+mod picker;
 mod render;
+mod requests;
 mod search;
 mod skill;
 mod source;
@@ -36,8 +38,9 @@ mod worddiff;
 
 use clap::Parser;
 
-use cli::{Cli, Command, DiffArgs, StashCmd};
+use cli::{with_link, Cli, Command, DiffArgs, StashCmd, Which};
 use config::ConfigOverrides;
+use forge::PrRef;
 
 fn main() {
     if let Err(e) = run() {
@@ -50,7 +53,7 @@ fn main() {
 }
 
 fn run() -> anyhow::Result<()> {
-    let command = Cli::parse().command;
+    let command = Cli::parse_from(with_link(std::env::args_os().collect())).command;
     // Not where git runs revu, maybe once for each file.
     let by_git = matches!(
         command,
@@ -67,13 +70,20 @@ fn run() -> anyhow::Result<()> {
         Command::Diff { what, display } => {
             source::load_diff(what)?.review(&display.into_overrides())
         }
-        Command::Pr { number, display } => {
-            let pr = Some(number.map_or_else(forge::current_number, Ok)?);
-            let what = DiffArgs {
-                pr,
-                ..DiffArgs::default()
+        Command::Pr { which, display } => {
+            let overrides = display.into_overrides();
+            let current = || forge::current_number().ok().map(PrRef::Number);
+            let one = match which {
+                Some(Which::List) => None,
+                Some(Which::One(one)) => Some(one),
+                // No pull request, or none that can be found. If that is because
+                // of the connection, the list says why.
+                None => current(),
             };
-            source::load_diff(what)?.review(&display.into_overrides())
+            match one {
+                Some(one) => source::load_pr(one)?.review(&overrides),
+                None => picker::run(&overrides),
+            }
         }
         Command::Ask { wait, what } => agent::run_ask(what, wait),
         Command::Reply { id, text } => agent::run_reply(id, text),

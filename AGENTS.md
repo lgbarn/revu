@@ -34,13 +34,14 @@ revu is a single Rust binary: a terminal diff/review tool. Data flows
 | `expand.rs` | The unchanged lines that a diff leaves out: notices them, and for a pull request counts them and puts them in once the file is loaded. |
 | `worddiff.rs` | Intra-line word-level emphasis on modified lines. |
 | `highlight.rs` | syntect syntax highlighting (pure-Rust fancy-regex engine) with `two-face`'s syntax definitions. |
-| `comments.rs` | Comment threads and reviewed marks: anchoring to a diff line, following it across a refresh, plain-text export. `render.rs` shows them; `app.rs` owns the cursor, the prompt, and delivery. |
+| `comments.rs` | Comment threads, suggested edits, and reviewed marks: anchoring to a diff line, following it across a refresh, plain-text export. `render.rs` shows them; `app.rs` owns the cursor, the prompt, and delivery. |
 | `store.rs` | Saved reviews in `<git dir>/revu/`, and the lock files by which the reviewer's revu and an agent's `revu ask` notice each other. No server. |
 | `agent.rs` | The commands a coding agent runs. |
 | `skill.rs` | `revu setup`: installs `skill.md` for coding agents, and replaces an unedited older copy when revu runs. Keep `skill.md` in step with `agent.rs`. |
 | `open_window.rs` | Opens revu in a new pane or window for `revu ask`. |
-| `forge.rs` | Pull and merge requests: finds the host from the git remote, runs `gh` or `glab`, refuses to submit when the request changed. |
+| `forge.rs` | Pull and merge requests: finds the host from the git remote or a link, runs `gh` or `glab`, refuses to submit when the request changed. |
 | `github.rs` / `gitlab.rs` | What differs per host: fetching the diff, its files, and its discussion, and submitting a review. |
+| `requests.rs` / `picker.rs` | The list behind `revu pr`: what waits for the user's review and what is open here / the screen to choose one. |
 | `overview.rs` | A pull request's description, checks, and discussion: cleans what others wrote and lays it out. |
 | `search.rs` | In-diff text search over the rendered lines. |
 | `blame.rs` | `git blame --porcelain` parsing for the blame gutter. |

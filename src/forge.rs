@@ -3,8 +3,10 @@
 //! makes no network call of its own. `github.rs` and `gitlab.rs` do the parts
 //! that differ.
 
+use std::fmt;
 use std::io::{ErrorKind, Write};
 use std::process::{Command, Output, Stdio};
+use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -27,6 +29,8 @@ pub enum Forge {
 #[derive(Debug, Clone)]
 pub struct PullRequest {
     pub forge: Forge,
+    /// Where it is, unless in the repository that revu runs in.
+    repo: Option<Repo>,
     pub number: u64,
     /// What the diff on screen was made from, when the host could tell.
     pub version: Arc<Mutex<Option<Version>>>,
@@ -45,6 +49,131 @@ pub enum Verdict {
     Comment,
     Approve,
     RequestChanges,
+}
+
+/// A repository on a host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Repo {
+    /// With its port, when it has an unusual one.
+    pub host: String,
+    pub path: String,
+}
+
+/// The address of a pull request. Its form tells which host it is, so opening one
+/// needs no clone and asks nobody.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    pub forge: Forge,
+    pub repo: Repo,
+    pub number: u64,
+}
+
+/// How the user names a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrRef {
+    /// Of the repository that revu runs in.
+    Number(u64),
+    /// Of another one.
+    Link(Link),
+}
+
+impl FromStr for Link {
+    type Err = anyhow::Error;
+
+    /// A link as a browser shows it, whichever page of the pull request it is.
+    fn from_str(text: &str) -> Result<Self> {
+        let parsed = || {
+            let (scheme, rest) = text.split_once("://")?;
+            let rest = rest.split(['?', '#']).next()?;
+            let (host, page) = rest.split_once('/')?;
+            let (forge, path, number) = match page.split_once("/-/merge_requests/") {
+                Some((path, number)) => (Forge::GitLab, path, number),
+                None => {
+                    let (path, number) = page.split_once("/pull/")?;
+                    (Forge::GitHub, path, number)
+                }
+            };
+            // All of this ends up in arguments and in what `gh` and `glab` read.
+            let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
+            let word = |part: &str| {
+                let name = part.chars().all(plain) && part.contains(char::is_alphanumeric);
+                name && !part.starts_with('-')
+            };
+            let (name, port) = host.split_once(':').unwrap_or((host, "1"));
+            let parts = path.split('/').count();
+            let usable = matches!(scheme, "http" | "https")
+                && word(name)
+                && port.parse::<u16>().is_ok()
+                && path.split('/').all(word)
+                && (parts == 2 || parts > 2 && forge == Forge::GitLab);
+            let number = number.split('/').next()?.parse().ok()?;
+            usable.then(|| Self {
+                forge,
+                repo: Repo {
+                    host: host.to_lowercase(),
+                    path: path.to_string(),
+                },
+                number,
+            })
+        };
+        parsed().context("not a link to a pull or merge request")
+    }
+}
+
+impl fmt::Display for Link {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let page = match self.forge {
+            Forge::GitHub => "pull",
+            Forge::GitLab => "-/merge_requests",
+        };
+        let Repo { host, path } = &self.repo;
+        write!(f, "https://{host}/{path}/{page}/{}", self.number)
+    }
+}
+
+impl Link {
+    /// Whether it is in the repository that revu runs in.
+    pub fn is_here(&self) -> bool {
+        let host = self.repo.host.split(':').next().map(str::to_string);
+        let Some(url) = GitAdapter::new().remote_url() else {
+            return false;
+        };
+        host_of(&url) == host && path_of(&url).eq_ignore_ascii_case(&self.repo.path)
+    }
+}
+
+impl FromStr for PrRef {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        let text = text.trim();
+        if text.contains("://") {
+            return Ok(Self::Link(text.parse()?));
+        }
+        let number = text.strip_prefix(['#', '!']).unwrap_or(text);
+        let number = number.parse().ok().filter(|&number| number > 0);
+        let number = number.context("not a number or a link to a pull or merge request")?;
+        Ok(Self::Number(number))
+    }
+}
+
+impl fmt::Display for PrRef {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Number(number) => number.fmt(f),
+            Self::Link(link) => link.fmt(f),
+        }
+    }
+}
+
+impl PrRef {
+    /// A link to this very repository means the same as the number.
+    pub fn simplified(self) -> Self {
+        match self {
+            Self::Link(link) if link.is_here() => Self::Number(link.number),
+            other => other,
+        }
+    }
 }
 
 impl Forge {
@@ -70,11 +199,16 @@ impl Forge {
         }
     }
 
-    /// Run its tool with `input` on stdin. An argument vector, never a shell.
-    pub fn run(self, args: &[&str], input: &str) -> Result<String> {
+    /// Run its tool with `input` on stdin, by default for the repository that
+    /// revu runs in. An argument vector, never a shell.
+    pub fn run(self, repo: Option<&Repo>, args: &[&str], input: &str) -> Result<String> {
         let program = self.program();
         let run = || -> std::io::Result<Output> {
-            let mut child = Command::new(program)
+            let mut command = Command::new(program);
+            if let Some(repo) = repo {
+                self.point_at(repo, &mut command);
+            }
+            let mut child = command
                 .args(args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -92,7 +226,7 @@ impl Forge {
             ErrorKind::NotFound => anyhow!(
                 "this needs {}'s command line tool: install `{program}`, then run `{}`",
                 self.name(),
-                self.login()
+                self.login(repo)
             ),
             _ => anyhow!("could not run `{program}`: {error}"),
         })?;
@@ -109,10 +243,40 @@ impl Forge {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
-    /// The command that signs in to the host of this repository.
-    fn login(self) -> String {
+    /// Make its tool ask about `repo`, wherever it runs.
+    fn point_at(self, repo: &Repo, command: &mut Command) {
+        let Repo { host, path } = repo;
+        // `GH_TOKEN` is not among the tokens, because `gh` keeps it to GitHub's own hosts.
+        let (host_name, default, tokens): (_, _, &[_]) = match self {
+            Forge::GitHub => {
+                command.env("GH_REPO", format!("{host}/{path}"));
+                let tokens = &["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"];
+                ("GH_HOST", "github.com", tokens)
+            }
+            Forge::GitLab => {
+                command.env("GITLAB_REPO", format!("https://{host}/{path}"));
+                let tokens = &["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN"];
+                ("GITLAB_HOST", "gitlab.com", tokens)
+            }
+        };
+        // These tokens go to whatever host is asked. A link can name any host, so
+        // they are only for the one they were set up for.
+        let usual = std::env::var(host_name).unwrap_or_else(|_| default.to_string());
+        let usual = usual.rsplit("://").next().unwrap_or_default();
+        let bare = |host: &str| host.split([':', '/']).next().map(str::to_lowercase);
+        let known = bare(host) == bare(usual) || bare(host) == remote_host();
+        if !known {
+            tokens.iter().for_each(|name| {
+                command.env_remove(name);
+            });
+        }
+        command.env(host_name, host);
+    }
+
+    /// The command that signs in to the host of `repo`, by default of this one.
+    fn login(self, repo: Option<&Repo>) -> String {
         let program = self.program();
-        match remote_host() {
+        match repo.map(|repo| repo.host.clone()).or_else(remote_host) {
             Some(host) => format!("{program} auth login --hostname {host}"),
             None => format!("{program} auth login"),
         }
@@ -124,13 +288,13 @@ impl Forge {
             Forge::GitHub => "repos/{owner}/{repo}",
             Forge::GitLab => "projects/:fullpath",
         };
-        self.run(&["api", path], "").is_ok()
+        self.run(None, &["api", path], "").is_ok()
     }
 
     /// Say how to sign in when that is what a failed command needs.
-    fn explain(self, error: anyhow::Error) -> anyhow::Error {
+    pub fn explain(self, repo: Option<&Repo>, error: anyhow::Error) -> anyhow::Error {
         let mut status = vec!["auth", "status"];
-        let host = remote_host();
+        let host = repo.map(|repo| repo.host.clone()).or_else(remote_host);
         if let Some(host) = &host {
             status.extend(["--hostname", host]);
         }
@@ -138,19 +302,19 @@ impl Forge {
             .arg("--version")
             .output()
             .is_ok();
-        if !installed || self.run(&status, "").is_ok() {
+        if !installed || self.run(repo, &status, "").is_ok() {
             return error;
         }
         anyhow!(
             "{error:#}\nIf you are not signed in, run `{}`",
-            self.login()
+            self.login(repo)
         )
     }
 }
 
 /// The host of the remote that this branch uses, else of `origin`, else of the
 /// first one.
-fn remote_host() -> Option<String> {
+pub fn remote_host() -> Option<String> {
     host_of(&GitAdapter::new().remote_url()?)
 }
 
@@ -176,6 +340,16 @@ fn host_of(url: &str) -> Option<String> {
     usable.then_some(host)
 }
 
+/// The path in a remote's URL, such as `group/app`.
+fn path_of(url: &str) -> &str {
+    let path = match url.split_once("://") {
+        Some((_, rest)) => rest.split_once('/'),
+        None => url.split_once(':'),
+    };
+    let path = path.map_or("", |(_, path)| path).trim_matches('/');
+    path.strip_suffix(".git").unwrap_or(path)
+}
+
 /// Which host it is, when its name says so.
 fn forge_named(host: &str) -> Option<Forge> {
     let gitlab = host.contains("gitlab");
@@ -190,7 +364,7 @@ fn forge_named(host: &str) -> Option<Forge> {
 /// The host of this repository. A company's own address may not say what runs
 /// there. Then the tool that finds this repository there decides, else the files
 /// that only one of the hosts reads.
-fn current() -> Result<Forge> {
+pub fn current() -> Result<Forge> {
     static FOUND: OnceLock<Forge> = OnceLock::new();
     if let Some(forge) = FOUND.get() {
         return Ok(*forge);
@@ -218,8 +392,8 @@ fn current() -> Result<Forge> {
         bail!(
             "cannot tell what runs at {host}. Install its command line tool and sign in once:\n  \
              GitLab: {}\n  GitHub: {}",
-            Forge::GitLab.login(),
-            Forge::GitHub.login()
+            Forge::GitLab.login(None),
+            Forge::GitHub.login(None)
         );
     };
     Ok(*FOUND.get_or_init(|| forge))
@@ -232,30 +406,43 @@ pub fn current_number() -> Result<u64> {
         Forge::GitHub => github::current_number(),
         Forge::GitLab => gitlab::current_number(),
     };
-    number.map_err(|error| forge.explain(error))
+    number.map_err(|error| forge.explain(None, error))
 }
 
 impl PullRequest {
-    pub fn new(number: u64) -> Result<Self> {
+    pub fn new(which: &PrRef) -> Result<Self> {
+        let (forge, repo, number) = match which {
+            PrRef::Number(number) => (current()?, None, *number),
+            PrRef::Link(link) => (link.forge, Some(link.repo.clone()), link.number),
+        };
         Ok(Self {
-            forge: current()?,
+            forge,
+            repo,
             number,
             version: Arc::default(),
         })
     }
 
-    /// Such as `PR 12`, or `MR 12` on GitLab.
+    /// Such as `PR 12`, or `MR 12` on GitLab. One of another repository names it.
     pub fn label(&self) -> String {
-        match self.forge {
+        let label = match self.forge {
             Forge::GitHub => format!("PR {}", self.number),
             Forge::GitLab => format!("MR {}", self.number),
+        };
+        match &self.repo {
+            Some(repo) => format!("{label} of {}", repo.path),
+            None => label,
         }
+    }
+
+    fn repo(&self) -> Option<&Repo> {
+        self.repo.as_ref()
     }
 
     fn newest_version(&self) -> Result<Version> {
         match self.forge {
-            Forge::GitHub => github::version(self.number),
-            Forge::GitLab => gitlab::version(self.number),
+            Forge::GitHub => github::version(self.repo(), self.number),
+            Forge::GitLab => gitlab::version(self.repo(), self.number),
         }
     }
 
@@ -265,10 +452,10 @@ impl PullRequest {
         // not put comments on lines of a diff that nobody has seen.
         let version = self.newest_version().ok();
         let text = match self.forge {
-            Forge::GitHub => github::diff(self.number),
-            Forge::GitLab => gitlab::diff(self.number),
+            Forge::GitHub => github::diff(self.repo(), self.number),
+            Forge::GitLab => gitlab::diff(self.repo(), self.number),
         };
-        let text = text.map_err(|error| self.forge.explain(error))?;
+        let text = text.map_err(|error| self.forge.explain(self.repo(), error))?;
         *self.version.lock().expect("no panic while held") = version;
         Ok(text)
     }
@@ -284,8 +471,8 @@ impl PullRequest {
                 return Ok(text);
             }
             match &version.gitlab {
-                Some(refs) => gitlab::file(refs, &version.head, path),
-                None => github::file(&version.head, path),
+                Some(refs) => gitlab::file(self.repo(), refs, &version.head, path),
+                None => github::file(self.repo(), &version.head, path),
             }
         };
         let mut texts = Vec::new();
@@ -303,8 +490,8 @@ impl PullRequest {
     /// it beside the review. A part that fails to load is named in the result.
     pub fn overview(&self) -> Overview {
         let loaded = match self.forge {
-            Forge::GitHub => github::overview(self.number, self.label()),
-            Forge::GitLab => gitlab::overview(self.number, self.label()),
+            Forge::GitHub => github::overview(self.repo(), self.number, self.label()),
+            Forge::GitLab => gitlab::overview(self.repo(), self.number, self.label()),
         };
         loaded.unwrap_or_else(|error| {
             let mut failed = Overview::noting(self.label(), "its description did not load");
@@ -336,12 +523,19 @@ impl PullRequest {
         }
         match self.forge {
             Forge::GitHub => {
-                github::submit(self.number, version.as_ref(), verdict, comments, model)?;
+                github::submit(
+                    self.repo(),
+                    self.number,
+                    version.as_ref(),
+                    verdict,
+                    comments,
+                    model,
+                )?;
                 Ok(None)
             }
             Forge::GitLab => {
                 let version = version.context("the version was checked")?;
-                gitlab::submit(self.number, &version, verdict, comments, model)
+                gitlab::submit(self.repo(), self.number, &version, verdict, comments, model)
             }
         }
     }
@@ -377,6 +571,7 @@ pub fn items(text: &str) -> Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
 
     #[test]
     fn hosts_are_read_from_every_kind_of_url() {
@@ -414,5 +609,101 @@ mod tests {
         assert_eq!(forge_named("github.com"), Some(Forge::GitHub));
         assert_eq!(forge_named("gitlab.example.com"), Some(Forge::GitLab));
         assert_eq!(forge_named("git.example.com"), None);
+    }
+
+    #[test]
+    fn a_link_names_its_repository_and_host() {
+        for (text, clean) in [
+            (
+                "https://github.com/acme/app/pull/12",
+                "https://github.com/acme/app/pull/12",
+            ),
+            (
+                "https://GitHub.com/acme/app.js/pull/12/files?w=1#diff-3",
+                "https://github.com/acme/app.js/pull/12",
+            ),
+            (
+                "http://git.corp.test:8443/ops/infra/tf/-/merge_requests/7/diffs#note_5",
+                "https://git.corp.test:8443/ops/infra/tf/-/merge_requests/7",
+            ),
+        ] {
+            let which: PrRef = text.parse().unwrap();
+            assert_eq!(which.to_string(), clean);
+            assert!(matches!(which, PrRef::Link(_)));
+        }
+        for text in ["12", "#12", "!12", " 12\n"] {
+            assert_eq!(text.parse::<PrRef>().unwrap(), PrRef::Number(12));
+        }
+    }
+
+    #[test]
+    fn a_link_cannot_smuggle_anything_into_a_command() {
+        for text in [
+            "",
+            "0",
+            "-1",
+            "https://github.com/acme/app",
+            "https://github.com/acme/app/issues/12",
+            "https://github.com/acme/deep/app/pull/12",
+            "https://github.com/../app/pull/12",
+            "https://github.com/acme/-app/pull/12",
+            "https://github.com/acme/a%2Fb/pull/12",
+            "https://github.com/acme/a b/pull/12",
+            "https://me@github.com/acme/app/pull/12",
+            "https://-host/acme/app/pull/12",
+            "https://github.com:x/acme/app/pull/12",
+            "https:///acme/app/pull/12",
+            "file://github.com/acme/app/pull/12",
+            "https://git.corp.test/app/-/merge_requests/7",
+            "https://git.corp.test/team/app/-/merge_requests/seven",
+        ] {
+            assert!(text.parse::<PrRef>().is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn paths_are_read_from_every_kind_of_url() {
+        for (url, path) in [
+            ("git@github.com:me/x.git", "me/x"),
+            ("https://git.example.com/a/b/c", "a/b/c"),
+            ("https://me:pw@git.example.com:8443/a/x.git/", "a/x"),
+            ("ssh://git@code.example.com:2222/a/b.git", "a/b"),
+            ("/srv/git/x.git", ""),
+        ] {
+            assert_eq!(path_of(url), path, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_link_to_a_strange_host_does_not_get_the_token() {
+        let told = |forge: Forge, host: &str| {
+            let mut command = Command::new("true");
+            let (host, path) = (host.to_string(), "a/b".to_string());
+            forge.point_at(&Repo { host, path }, &mut command);
+            let envs = command.get_envs();
+            let text = |name: &OsStr| name.to_string_lossy().into_owned();
+            let envs = envs.map(|(name, value)| (text(name), value.map(text)));
+            envs.collect::<Vec<_>>()
+        };
+        let set = |name: &str, value: &str| (name.to_string(), Some(value.to_string()));
+        let gone = |name: &str| (name.to_string(), None);
+        assert_eq!(
+            told(Forge::GitLab, "evil.example"),
+            [
+                gone("GITLAB_ACCESS_TOKEN"),
+                set("GITLAB_HOST", "evil.example"),
+                set("GITLAB_REPO", "https://evil.example/a/b"),
+                gone("GITLAB_TOKEN"),
+                gone("OAUTH_TOKEN"),
+            ]
+        );
+        assert!(told(Forge::GitHub, "evil.example").contains(&gone("GH_ENTERPRISE_TOKEN")));
+        assert_eq!(
+            told(Forge::GitHub, "github.com"),
+            [
+                set("GH_HOST", "github.com"),
+                set("GH_REPO", "github.com/a/b")
+            ]
+        );
     }
 }

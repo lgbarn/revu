@@ -17,6 +17,7 @@ use crate::diff::{
 use crate::expand::{self, Gap};
 use crate::fold::{compute_hunk_folds, file_fold_id, gap_id, is_expanded, is_generated, FoldId};
 use crate::highlight::{Highlighter, Paint};
+use crate::overview::said;
 use crate::theme::Theme;
 
 /// The layout the renderer emits. `Copy` so it lives cheaply on
@@ -403,24 +404,46 @@ fn thread_rows(comment: &Comment, side: &str, theme: &Theme, width: u16) -> Vec<
     let text_width = (width as usize).saturating_sub(30).clamp(20, 100);
     let state = if comment.outdated { "outdated: " } else { "" };
     let author = if comment.from_agent { "agent: " } else { "" };
-    let first = format!("{state}{side}{author}{}", comment.text);
+    let words = match (&comment.suggestion, comment.text.as_str()) {
+        (Some(_), "") => "suggested edit:",
+        (_, text) => text,
+    };
+    let first = format!("{state}{side}{author}{words}");
     let mut texts = vec![(comment.from_agent, first)];
     for reply in &comment.replies {
         let author = if reply.from_agent { "agent" } else { "you" };
         texts.push((reply.from_agent, format!("{author}: {}", reply.text)));
     }
-    let rows = texts.iter().flat_map(|(from_agent, text)| {
+    let edit = comment.suggestion.iter().flat_map(|suggestion| {
+        let added = suggestion.to.iter();
+        let style = Style::default().fg(theme.add);
+        let mut rows: Vec<Line> = added
+            .map(|line| Line::styled(format!("{INDENT}+ {line}"), style))
+            .collect();
+        if rows.is_empty() {
+            let deleted = format!("{INDENT}- (nothing in its place)");
+            rows.push(Line::styled(deleted, Style::default().fg(theme.remove)));
+        }
+        rows
+    });
+    let mut rows = texts.iter().map(|(from_agent, text)| {
         let color = if *from_agent {
             theme.moved_add
         } else {
             theme.file_header
         };
         let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
-        wrap_words(text, text_width)
+        said(text, text_width)
             .into_iter()
             .map(move |text| Line::styled(format!("{INDENT}{text}"), style))
+            .collect::<Vec<_>>()
     });
-    rows.collect()
+    let first = rows.next().unwrap_or_default();
+    first
+        .into_iter()
+        .chain(edit)
+        .chain(rows.flatten())
+        .collect()
 }
 
 /// Break `text` into lines at most `width` columns wide, at spaces where it can.

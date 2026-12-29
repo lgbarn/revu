@@ -927,9 +927,17 @@ fn pasted_text_never_runs_as_commands() {
     revu.wait_for("file 1/2");
     revu.press("\x1b[200~q\x1b[201~");
     revu.press("aa\x1b[200~first\nq\nlast\x1b[201~");
-    revu.wait_for("first q last█");
+    let screen = revu.wait_for("last█");
+    assert!(
+        screen.contains("\n  first") && screen.contains("\n  q "),
+        "{screen}"
+    );
     revu.press("\r");
-    revu.wait_for("┃ first q last");
+    let screen = revu.wait_for("┃ first");
+    assert!(
+        screen.contains("┃   q") && screen.contains("┃   last"),
+        "{screen}"
+    );
     revu.press("\x1b/\x1b[200~needle\x1b[201~");
     revu.wait_for("/needle  3 matches");
     revu.press("\r\x1b");
@@ -1556,4 +1564,164 @@ esac"#;
     revu.press("o");
     revu.wait_for("alpha.txt did not load: the file does not match the diff");
     revu.quit();
+}
+
+#[test]
+fn requests_that_wait_for_a_review_are_listed_and_opened() {
+    let sandbox = Sandbox::with_changes();
+    let url = "git@git.example.com:team/app.git";
+    sandbox.git(&["remote", "add", "origin", url]);
+    sandbox.script("gh", "echo no >&2; exit 1");
+    let glab = r#"echo "$GITLAB_REPO $@" >> ../glab-args
+mr() { echo "{\"title\": \"$2\", \"draft\": false, \"author\": {\"username\": \"dana\"},
+  \"web_url\": \"https://git.example.com/$1\", \"webUrl\": \"https://git.example.com/$1\",
+  \"updatedAt\": \"2026-12-29T10:00:00Z\", \"reviewers\": {\"nodes\": []}}"; }
+case "$*" in
+"api projects/:fullpath") echo "{}";;
+"mr view --output json") echo "no open merge request" >&2; exit 1;;
+"api graphql"*) [ ! -e ../done ] || { echo '{"data": {"currentUser": {"username": "me"}}}'; exit; }
+  echo '{"data": {"currentUser": {"username": "me", "reviewRequestedMergeRequests": {"nodes": ['
+  mr ops/tf/-/merge_requests/9 "Resize the pool"; echo ']}}}}';;
+"api projects/:fullpath/merge_requests"*) echo "["; mr team/app/-/merge_requests/7 "Pin the runner"; echo "]";;
+"mr view "*) echo '{"iid": 9, "project_id": 3, "diff_refs": {"base_sha": "b", "start_sha": "s", "head_sha": "h"}}';;
+"mr diff 7 "*) git diff alpha.txt;;
+"mr diff 9 "*) git diff beta.txt;;
+*) echo "unexpected: $*" >&2; exit 1;;
+esac"#;
+    sandbox.script("glab", glab);
+
+    let mut revu = sandbox.revu(&["mr"]);
+    let screen = revu.wait_for("Pin the runner");
+    let waiting = screen.find("ops/tf!9 Resize the pool");
+    assert!(waiting < screen.find("!7       Pin the runner"), "{screen}");
+    assert!(waiting.is_some(), "{screen}");
+    revu.press("\r");
+    revu.wait_for("beta changed");
+    let calls = sandbox.read("glab-args");
+    let call = "https://git.example.com/ops/tf mr diff 9 ";
+    assert!(calls.contains(call), "{calls}");
+    // The file is in another repository, so there is nothing here to edit.
+    revu.press("e");
+    revu.wait_for("its files are in another repository");
+
+    // Back to the list, which is up to date.
+    fs::write(sandbox.root.path().join("done"), "").expect("write marker");
+    revu.press("q");
+    revu.wait_for("none");
+    revu.press("\r");
+    revu.wait_for("alpha needle one");
+    assert!(sandbox.read("glab-args").contains("\n mr diff 7 "));
+    revu.press("q");
+    revu.wait_for("Pin the runner");
+
+    revu.press("\x1b[200~hello\x1b[201~");
+    revu.wait_for("`hello` is not a number or a link");
+    revu.press("\x1b[200~https://git.example.com/team/app/-/merge_requests/9/diffs\x1b[201~");
+    revu.wait_for("beta changed");
+    revu.press("q");
+    revu.wait_for("Pin the runner");
+    revu.quit();
+
+    let text = sandbox.agent(&["pr", "list"]);
+    assert!(text.contains("  !7  Pin the runner  @dana\n"), "{text}");
+}
+
+#[test]
+fn a_link_opens_from_any_directory() {
+    let sandbox = Sandbox::with_changes();
+    let gh = r#"echo "$GH_HOST $GH_REPO $GH_ENTERPRISE_TOKEN $@" >> ../gh-args
+case "$1 $2" in
+"pr diff") git -C ../work diff;;
+"pr view") echo '{"headRefOid": "abc"}';;
+esac"#;
+    sandbox.script("gh", gh);
+    let outside = sandbox.root.path().join("home");
+    let mut command = sandbox.command("sh");
+    let link = "https://git.example.com/acme/app/pull/12/files#diff-1";
+    command.args(["-c", WRAPPER, "sh", REVU, link]);
+    command
+        .current_dir(outside)
+        .env("GH_ENTERPRISE_TOKEN", "secret");
+    let mut revu = Terminal::spawn(command);
+    revu.wait_for("beta changed");
+    revu.press("aj\rwhy?\r");
+    revu.wait_for("┃ why?");
+    let calls = sandbox.read("gh-args");
+    let call = "git.example.com git.example.com/acme/app  pr diff 12\n";
+    assert!(calls.contains(call), "{calls}");
+    assert!(!calls.contains("secret"), "{calls}");
+    revu.press("q");
+    let screen = revu.expect_exit(0);
+    assert!(screen.contains("why?"), "{screen}");
+}
+
+#[test]
+fn an_edit_is_suggested_from_the_editor() {
+    let sandbox = with_company_gitlab();
+    // Stands in for an editor: changes a word, and notes what it was given.
+    let editor = r#"cat "$1" >> ../edited; echo "$1" >> ../names
+sed 's/needle/thread/' "$1" > ../new && cat ../new > "$1""#;
+    sandbox.script("nvim", editor);
+    let mut revu = sandbox.terminal(&["env", "EDITOR=nvim", REVU, "pr", "--mode", "stack"]);
+    revu.wait_for("file 1/2");
+    // Two added lines, below a removed one.
+    revu.press("avjj");
+    revu.wait_for("lines to line 6");
+    revu.press("E");
+    revu.wait_for("suggestion saved");
+    let screen = revu.wait_for("┃ suggested edit:");
+    assert!(screen.contains("┃ + alpha thread one"), "{screen}");
+    assert!(screen.contains("┃ + alpha thread extra"), "{screen}");
+    assert_eq!(
+        sandbox.read("edited"),
+        "alpha needle one\nalpha needle extra\n"
+    );
+    assert!(sandbox.read("names").ends_with("/suggestion.txt\n"));
+
+    // Words go with it, on several lines. Another edit starts from this one.
+    revu.press("\rUse one\nword.\r");
+    let screen = revu.wait_for("┃ Use one");
+    assert!(screen.contains("┃   word."), "{screen}");
+    sandbox.script("nvim", r#"cat "$1" > ../edited; echo "alpha done" > "$1""#);
+    revu.press("E");
+    revu.wait_for("┃ + alpha done");
+    assert_eq!(
+        sandbox.read("edited"),
+        "alpha thread one\nalpha thread extra\n"
+    );
+
+    revu.press("S\r");
+    revu.wait_for("submitted 1 comment to MR 7");
+    let sent = sandbox.read("sent");
+    let note = r#""note":"Use one\nword.\n\n```suggestion:-1+0\nalpha done\n```""#;
+    assert!(sent.contains(note), "{sent}");
+    assert!(sent.contains(r#""new_line":6"#), "{sent}");
+
+    // An editor that changes nothing leaves nothing behind.
+    sandbox.script("nvim", "");
+    revu.press("\x1b");
+    revu.wait_gone("j/k move");
+    revu.press("a");
+    revu.wait_for("removed line 5");
+    revu.press("E");
+    revu.wait_for("removed lines cannot be edited");
+    revu.press("jE");
+    revu.wait_for("nothing changed");
+    assert!(!revu.screen().contains('┃'));
+    revu.quit();
+}
+
+#[test]
+fn an_agent_gets_a_suggested_edit_as_code() {
+    let sandbox = Sandbox::with_changes();
+    sandbox.script("nvim", r#"echo "alpha done" > "$1""#);
+    let mut revu = sandbox.terminal(&["env", "EDITOR=nvim", REVU]);
+    revu.wait_for("file 1/2");
+    revu.press("ajE");
+    revu.wait_for("┃ + alpha done");
+    revu.quit();
+    let text = sandbox.agent(&["ask"]);
+    let told = "#1 alpha.txt:5\n> alpha needle one\n\
+                Replace this line with:\n```\nalpha done\n```\n";
+    assert!(text.contains(told), "{text}");
 }

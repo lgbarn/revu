@@ -2,7 +2,7 @@
 //! shows a diff (via [`review_text`]).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::IsTerminal;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -26,7 +26,10 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use crate::agent;
 use crate::cells::{self, Fit};
-use crate::comments::{self, count_label, printable, Anchor, Comment, Comments, LinePos};
+use crate::comments::{
+    self, count_label, new_lines, printable, printable_lines, Anchor, Comment, Comments, LinePos,
+    Suggestion,
+};
 use crate::config::{Config, ConfigOverrides, SetInFile};
 use crate::diff::{
     parse_unified_diff_colored, reveal_invisible, DiffLine, DiffModel, FileDiff, FileStatus,
@@ -343,7 +346,7 @@ fn deliver_comments(comments: &mut Comments, model: &DiffModel, file: Option<&Pa
     Ok(())
 }
 
-fn install_mouse_cleanup_panic_hook() {
+pub fn install_mouse_cleanup_panic_hook() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
         let previous = std::panic::take_hook();
@@ -355,7 +358,7 @@ fn install_mouse_cleanup_panic_hook() {
 }
 
 #[cfg(unix)]
-fn register_termination_signals() -> Result<Arc<AtomicUsize>> {
+pub fn register_termination_signals() -> Result<Arc<AtomicUsize>> {
     use signal_hook::consts::{SIGHUP, SIGTERM};
 
     let signal = Arc::new(AtomicUsize::new(0));
@@ -381,7 +384,7 @@ fn register_termination_signals() -> Result<Arc<AtomicUsize>> {
 /// Set while crossterm looks for input, which takes one tick at most.
 static WAITING_FOR_INPUT: AtomicBool = AtomicBool::new(false);
 
-enum Input {
+pub enum Input {
     Ready,
     /// Nothing within the time given.
     None,
@@ -394,7 +397,7 @@ enum Input {
 /// Once its terminal is gone, crossterm 0.29 reads the end of input over and over
 /// and never returns, on a full CPU core. So the wait happens here, and crossterm
 /// is only asked when it can answer.
-fn wait_for_input(timeout: Duration) -> Result<Input> {
+pub fn wait_for_input(timeout: Duration) -> Result<Input> {
     // It may hold more than one event from its last read.
     #[cfg(unix)]
     let timeout = {
@@ -442,7 +445,7 @@ fn poll_crossterm(timeout: Duration) -> Result<bool> {
 }
 
 #[cfg(not(unix))]
-fn register_termination_signals() -> Result<Arc<AtomicUsize>> {
+pub fn register_termination_signals() -> Result<Arc<AtomicUsize>> {
     Ok(Arc::new(AtomicUsize::new(0)))
 }
 
@@ -453,7 +456,7 @@ fn register_termination_signals() -> Result<Arc<AtomicUsize>> {
 ///
 /// The panic hook ratatui installs restores the screen, but leaves mouse capture and
 /// bracketed paste on. [`install_mouse_cleanup_panic_hook`] turns them off.
-fn init_review_terminal() -> DefaultTerminal {
+pub fn init_review_terminal() -> DefaultTerminal {
     let terminal = crate::tui::init();
     // Best-effort: a terminal that rejects mouse capture just won't wheel-scroll;
     // the keyboard path is unaffected.
@@ -470,7 +473,7 @@ fn init_review_terminal() -> DefaultTerminal {
 ///
 /// ratatui only shows the cursor when its `Terminal` is dropped. That is too late
 /// for an editor or a Ctrl-Z, and never happens when a signal ends the process.
-fn restore_review_terminal() {
+pub fn restore_review_terminal() {
     let _ = write_input_modes_disable(std::io::stdout());
     let _ = execute!(std::io::stdout(), Show);
     // `restore` prints an error, and that panics once the terminal is gone.
@@ -1072,6 +1075,10 @@ fn run_loop(
             if std::mem::take(&mut reveal_cursor) || comment_input.is_some() {
                 if let Some(line) = line_rows.iter().find(|line| line.shows(pos)) {
                     let rows = 1 + comment_rows(comments, line, &theme, main_width).len();
+                    // The prompt covers the last rows when it has several lines.
+                    let typed = comment_input.as_deref();
+                    let typed = typed.map_or(0, |text| typed_rows(text, term_width).len());
+                    let view_h = view_h.saturating_sub(typed.min(view_h / 2));
                     offset = offset_showing(line.row, rows, &visual_rows, offset, view_h);
                 }
             }
@@ -1111,6 +1118,7 @@ fn run_loop(
                 None => anchor.label(),
             });
         let prompt_pos = cursor.filter(|_| !on_whole);
+        let mut prompt_above = Vec::new();
         let search_status = match (&comment_input, &cursor_label) {
             (Some(text), label) => {
                 let place = match label {
@@ -1123,7 +1131,10 @@ fn run_loop(
                 };
                 let replying = replying.is_some_and(|comment| !comment.is_editable());
                 let action = if replying { "Reply on" } else { "Comment on" };
-                Some(comment_prompt(action, place, text, term_width))
+                let (above, prompt) = comment_prompt(action, place, text, term_width);
+                prompt_above = above;
+                prompt_above.drain(..prompt_above.len().saturating_sub(view_h / 2));
+                Some(prompt)
             }
             _ => search_status_text(search_input.as_deref(), search.as_ref()),
         };
@@ -1131,10 +1142,13 @@ fn run_loop(
             cursor_label.map(
                 |label| match cursor.and_then(|pos| comments.at(pos).next()) {
                     _ if range_start.is_some() => {
-                        format!(" {label}  j/k extend  Enter comment  Esc one line ")
+                        format!(" {label}  j/k extend  Enter comment  E edit  Esc one line ")
+                    }
+                    Some(comment) if comment.suggestion.is_some() && comment.is_editable() => {
+                        format!(" {label}  E change edit  Enter add words  x delete it  Esc done ")
                     }
                     Some(comment) if comment.is_editable() => {
-                        format!(" {label}  Enter edit comment  x delete it  Esc done ")
+                        format!(" {label}  Enter edit comment  E edit  x delete it  Esc done ")
                     }
                     Some(comment) if comment.is_finding() => {
                         let left = comments.findings().0;
@@ -1143,7 +1157,9 @@ fn run_loop(
                         )
                     }
                     Some(_) => format!(" {label}  Enter reply  x delete thread  Esc done "),
-                    None => format!(" {label}  j/k move  Enter comment  v more lines  Esc done "),
+                    None => format!(
+                        " {label}  j/k move  Enter comment  E edit  v more lines  Esc done "
+                    ),
                 },
             );
         let mut cursor_cells = Vec::new();
@@ -1191,6 +1207,7 @@ fn run_loop(
             search_matches,
             search_current,
             search_status,
+            prompt_above: &prompt_above,
             selection,
             notice: notice.clone(),
             reload_notice: reload_notice.clone().or(cursor_hint),
@@ -1403,7 +1420,9 @@ fn run_loop(
         }
         if let Event::Paste(text) = &ev {
             if let Some(input) = comment_input.as_mut() {
-                input.push_str(&printable(text));
+                // Terminals paste a line break as Enter sends it.
+                let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                input.push_str(&printable_lines(&text));
             } else if let Some(input) = search_input.as_mut() {
                 input.push_str(&printable(text));
                 let mut s = Search::new(input.clone(), &line_texts);
@@ -1544,6 +1563,12 @@ fn run_loop(
             if let Some(input) = comment_input.as_mut() {
                 match key.code {
                     KeyCode::Esc => comment_input = None,
+                    // Terminals differ in which of these they can tell from Enter.
+                    // Ctrl-J is a line break in all of them.
+                    KeyCode::Enter if !key.modifiers.is_empty() => input.push('\n'),
+                    KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        input.push('\n');
+                    }
                     KeyCode::Enter => {
                         let text = comment_input.take().unwrap_or_default();
                         let pos = prompt_pos;
@@ -1598,6 +1623,15 @@ fn run_loop(
                             Some(_) => None,
                             None => Some(pos),
                         };
+                        continue;
+                    }
+                    KeyCode::Char('E') => {
+                        let (start, end) = range_ends(range_start.take(), Some(pos));
+                        let end = end.unwrap_or(pos);
+                        notice = Some(suggest_edit(terminal, model, comments, start, end));
+                        cursor = Some(end);
+                        needs_render = true;
+                        reveal_cursor = true;
                         continue;
                     }
                     // The usual answer to a finding, without typing it.
@@ -1655,7 +1689,9 @@ fn run_loop(
                 KeyCode::Char('e') => {
                     if let Some(summary) = summaries.get(active_file) {
                         let path = review_path(&context, summary);
-                        notice = if summary.status == FileStatus::Deleted {
+                        notice = if context.pr.is_some() && context.repo_root.is_none() {
+                            Some(" its files are in another repository ".to_string())
+                        } else if summary.status == FileStatus::Deleted {
                             Some(format!(" {} is deleted ", summary.path))
                         } else {
                             let end = file_starts.get(active_file + 1).copied();
@@ -1667,7 +1703,7 @@ fn run_loop(
                 }
                 // Start commenting: put the cursor on the first change in view.
                 // `v` starts a range of lines there too.
-                KeyCode::Char('a' | 'v') => {
+                KeyCode::Char('a' | 'v' | 'E') => {
                     cursor = first_cursor(model, &line_rows, &visual_rows, offset, view_h);
                     if cursor.is_some() {
                         range_start = cursor.filter(|_| key.code == KeyCode::Char('v'));
@@ -2167,7 +2203,8 @@ fn edit_input(input: &mut String, key: KeyCode, modifiers: KeyModifiers) {
     match key {
         KeyCode::Char('u') if control => input.clear(),
         KeyCode::Char('w') if control => {
-            let kept = input.trim_end().rfind(' ').map_or(0, |space| space + 1);
+            let kept = input.trim_end().rfind([' ', '\n']);
+            let kept = kept.map_or(0, |space| space + 1);
             input.truncate(kept);
         }
         KeyCode::Char(c) if !control => input.push(c),
@@ -2178,16 +2215,35 @@ fn edit_input(input: &mut String, key: KeyCode, modifiers: KeyModifiers) {
     }
 }
 
-/// The comment prompt for the status line. Text too long for it loses its start,
-/// so the end being typed stays visible.
-fn comment_prompt(action: &str, label: &str, text: &str, width: u16) -> String {
-    let prompt = format!(" {action} {label} (Enter saves, Esc cancels): ");
-    let room = (width as usize).saturating_sub(prompt.len() + 1);
-    let mut start = 0;
-    while Span::raw(&text[start..]).width() > room {
-        start += text[start..].chars().next().map_or(1, char::len_utf8);
+/// The comment prompt for the status line, and the rows above it when the comment
+/// does not fit beside the prompt.
+fn comment_prompt(action: &str, label: &str, text: &str, width: u16) -> (Vec<String>, String) {
+    let prompt = format!(" {action} {label} (Enter saves, Ctrl-J new line, Esc cancels):");
+    let room = usize::from(width).saturating_sub(prompt.len() + 2);
+    if !text.contains('\n') && Span::raw(text).width() <= room {
+        return (Vec::new(), format!("{prompt} {text}█"));
     }
-    format!("{prompt}{}█", &text[start..])
+    let mut rows = typed_rows(text, width);
+    let last = rows.pop().unwrap_or_default();
+    rows.insert(0, prompt);
+    (rows, format!("{last}█"))
+}
+
+/// What is typed, broken into rows that fit. The end is always the last row.
+fn typed_rows(text: &str, width: u16) -> Vec<String> {
+    let room = usize::from(width).saturating_sub(3).max(2);
+    let mut rows = Vec::new();
+    for line in text.split('\n') {
+        let mut row = String::new();
+        for c in line.chars() {
+            if Span::raw(format!("{row}{c}")).width() > room {
+                rows.push(format!("  {}", std::mem::take(&mut row)));
+            }
+            row.push(c);
+        }
+        rows.push(format!("  {row}"));
+    }
+    rows
 }
 
 /// Resolve which editor to launch: `$VISUAL`, else `$EDITOR`, else `vi`. The
@@ -2230,7 +2286,7 @@ fn editor_invocation(
             "vi" | "vim" | "nvim" | "nano" | "emacs" | "emacsclient" | "kak" | "micro" => {
                 args.push(OsString::from(format!("+{line}")));
             }
-            "code" | "code-insiders" | "codium" | "cursor" | "windsurf" => {
+            _ if is_window_editor(name) && name != "subl" && name != "zed" => {
                 args.push(OsString::from("--goto"));
                 target.push(format!(":{line}"));
             }
@@ -2246,6 +2302,114 @@ fn editor_invocation(
     }
     args.push(target);
     (program, args)
+}
+
+/// Editors that open the file in a window and return at once, unless they are told
+/// to wait.
+fn is_window_editor(name: &str) -> bool {
+    let names = ["code", "code-insiders", "codium", "cursor", "windsurf"];
+    names.contains(&name) || matches!(name, "subl" | "zed")
+}
+
+/// The invocation for a file that revu reads back once the editor is done.
+fn waiting_editor(
+    visual: Option<&str>,
+    editor: Option<&str>,
+    path: &Path,
+) -> (String, Vec<OsString>) {
+    let (program, mut args) = editor_invocation(visual, editor, path, None);
+    let name = Path::new(&program).file_name().and_then(OsStr::to_str);
+    let waits = args.iter().any(|arg| arg == "--wait" || arg == "-w");
+    if name.is_some_and(is_window_editor) && !waits {
+        args.insert(0, "--wait".into());
+    }
+    (program, args)
+}
+
+/// Let the user edit the lines from `start` to `end` in their editor, and save the
+/// result as a suggestion on them. Returns what to tell the user.
+fn suggest_edit(
+    terminal: &mut DefaultTerminal,
+    model: &DiffModel,
+    comments: &mut Comments,
+    start: Option<LinePos>,
+    end: LinePos,
+) -> String {
+    // On a comment without a new range, the edit is for the lines it covers.
+    let covered = comments.at(end).next().and_then(|c| c.start.as_ref());
+    let covered = covered.and_then(|start| Some(start.locate(model)?.0));
+    let start = start.or(covered.filter(|s| (s.file, s.hunk) == (end.file, end.hunk)));
+    let Some((first, last, from)) = new_lines(model, start, end) else {
+        return " removed lines cannot be edited: choose a line of the new version ".into();
+    };
+    let existing = comments.at(last).next();
+    if existing.is_some_and(|comment| !comment.is_editable()) {
+        return " there is a thread on this line already: Enter replies to it ".into();
+    }
+    let suggestion = existing.and_then(|comment| comment.suggestion.as_ref());
+    // Go on from what it says.
+    let suggestion = suggestion.filter(|suggestion| suggestion.from == from);
+    let text = suggestion.map_or_else(|| from.clone(), |suggestion| suggestion.to.clone());
+    // In these the diff shows something else than the file has.
+    if from.iter().any(|l| l.contains("<U+") || printable(l) != *l) {
+        return " these lines have hidden characters, so they cannot be edited here ".into();
+    }
+    let started = Instant::now();
+    let to = match edit_lines(terminal, &model.files[last.file].path, &text) {
+        Ok(to) => to,
+        Err(error) => return format!(" no suggestion: {} ", printable(&format!("{error:#}"))),
+    };
+    if to.iter().any(|line| printable(line) != *line) {
+        return " not saved: the edit has hidden or control characters ".into();
+    }
+    if to == from {
+        comments.suggest(model, Some(first), last, None);
+        if started.elapsed() < Duration::from_millis(500) {
+            return " nothing changed. $EDITOR must wait until you close the file ".into();
+        }
+        return " nothing changed, so there is no suggestion ".into();
+    }
+    comments.suggest(model, Some(first), last, Some(Suggestion { from, to }));
+    " suggestion saved: Enter adds words, x deletes it ".into()
+}
+
+/// Open `lines` in the user's editor, and return what they are when it closes.
+fn edit_lines(terminal: &mut DefaultTerminal, path: &str, lines: &[String]) -> Result<Vec<String>> {
+    let dir = tempfile::tempdir().context("cannot create a temporary file")?;
+    let file = dir.path().join(edit_name(path));
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    std::fs::write(&file, text).context("cannot write a temporary file")?;
+    let visual = std::env::var("VISUAL").ok();
+    let editor = std::env::var("EDITOR").ok();
+    let (program, args) = waiting_editor(visual.as_deref(), editor.as_deref(), &file);
+    let status = run_in_terminal(terminal, &program, &args)
+        .with_context(|| format!("could not run editor `{program}`"))?;
+    if !status.success() {
+        bail!("the editor reported an error");
+    }
+    let text = std::fs::read_to_string(&file).context("cannot read the edited lines")?;
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    let line = |line: &str| line.strip_suffix('\r').unwrap_or(line).to_string();
+    Ok(text.split('\n').map(line).collect())
+}
+
+/// A name that tells the editor the language. The path is not to be trusted: a
+/// name such as `.exrc` could mean something to the editor.
+fn edit_name(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or_default();
+    let plain = |text: &str| {
+        let short = (1..=20).contains(&text.len());
+        short && text.chars().all(|c| c.is_ascii_alphanumeric())
+    };
+    match name.rsplit_once('.') {
+        Some((_, extension)) if plain(extension) => format!("suggestion.{extension}"),
+        // Such as `Dockerfile`.
+        None if plain(name) => name.to_string(),
+        _ => "suggestion".to_string(),
+    }
 }
 
 fn review_path(context: &ReviewContext, summary: &FileSummary) -> PathBuf {
@@ -2297,16 +2461,25 @@ fn open_in_editor(
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let (program, args) = editor_invocation(visual.as_deref(), editor.as_deref(), &path, line);
 
+    run_in_terminal(terminal, &program, &args)
+        .err()
+        .map(|error| format!(" could not run editor `{program}`: {error} "))
+}
+
+/// Run a program that takes over the terminal until it ends.
+fn run_in_terminal(
+    terminal: &mut DefaultTerminal,
+    program: &str,
+    args: &[OsString],
+) -> std::io::Result<std::process::ExitStatus> {
     // Leave the alternate screen + raw mode (and mouse capture) so the editor
     // owns the terminal.
     restore_review_terminal();
-    let result = std::process::Command::new(&program).args(&args).status();
+    let result = std::process::Command::new(program).args(args).status();
     // Re-enter our UI regardless of how (or whether) the editor ran. The next
     // loop iteration redraws.
     *terminal = init_review_terminal();
     result
-        .err()
-        .map(|error| format!(" could not run editor `{program}`: {error} "))
 }
 
 /// Suspend the process to the shell (Ctrl-Z semantics) with the terminal
@@ -2360,6 +2533,8 @@ struct ReviewFrame<'a> {
     search_current: Option<Match>,
     /// Prompt/counter text shown in place of the status bar while searching.
     search_status: Option<String>,
+    /// The first rows of a comment prompt with several lines.
+    prompt_above: &'a [String],
     /// Inclusive line range currently drag-selected, reversed for highlight.
     selection: Option<(usize, usize)>,
     /// Transient "copied N lines" notice shown in the status bar after a copy.
@@ -2392,7 +2567,7 @@ struct ReviewFrame<'a> {
 
 /// The last check on what reaches the terminal: ratatui passes control characters
 /// on. Diff text has none left by now; this covers whatever else came from outside.
-fn keep_terminal_safe(buffer: &mut crate::tui::buffer::Buffer) {
+pub fn keep_terminal_safe(buffer: &mut crate::tui::buffer::Buffer) {
     for cell in &mut buffer.content {
         if cell.symbol().contains(char::is_control) {
             let safe: String = cell.symbol().chars().filter(|c| !c.is_control()).collect();
@@ -2520,6 +2695,16 @@ fn draw_review(frame: &mut Frame, v: &ReviewFrame) {
     } else {
         chunks[1]
     };
+    let height = (v.prompt_above.len() as u16).min(body.height);
+    let above = Rect {
+        y: body.y + body.height - height,
+        height,
+        ..body
+    };
+    let rows = v.prompt_above.iter().map(|row| Line::from(row.as_str()));
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    frame.render_widget(Clear, above);
+    frame.render_widget(Paragraph::new(rows.collect::<Vec<_>>()).style(bold), above);
     if let Some(text) = status_notice(
         v.search_status.as_deref(),
         v.notice.as_deref(),
@@ -3195,6 +3380,8 @@ const HELP: &[&str] = &[
     "      Enter / x   edit / delete the comment on this line",
     "      Left / Right   old / new side in split layout",
     "      v   comment on several lines   (then j/k extend)",
+    "      E   suggest an edit of these lines, in $EDITOR",
+    "      Ctrl-J   start a new line in a comment",
     "  A   comment on the change as a whole",
     "  . / ,   next / previous comment",
     "      f / x   on your agent's finding: have it fixed / dismiss it",
@@ -3596,6 +3783,7 @@ index 5555555..6666666 100644
             search_matches: &[],
             search_current: None,
             search_status: None,
+            prompt_above: &[],
             selection: None,
             notice: None,
             reload_notice: None,
@@ -3672,6 +3860,7 @@ index 5555555..6666666 100644
             search_matches: &[],
             search_current: None,
             search_status: None,
+            prompt_above: &[],
             selection: None,
             notice: None,
             reload_notice: None,
@@ -4018,6 +4207,7 @@ index 5555555..6666666 100644
             search_matches: &[],
             search_current: None,
             search_status: None,
+            prompt_above: &[],
             selection: None,
             notice: None,
             reload_notice: None,
@@ -4197,5 +4387,54 @@ index 5555555..6666666 100644
         }
         // A terminal tall enough for everything does not scroll.
         assert_eq!(help_max_scroll(100), 0);
+    }
+
+    #[test]
+    fn an_edited_file_has_a_harmless_name_of_its_language() {
+        for (path, name) in [
+            (".gitlab-ci.yml", "suggestion.yml"),
+            ("infra/main.tf", "suggestion.tf"),
+            ("docker/Dockerfile", "Dockerfile"),
+            (".exrc", "suggestion.exrc"),
+            ("a/.vim rc", "suggestion"),
+            ("x.$(id)", "suggestion"),
+            ("-c quit", "suggestion"),
+            ("", "suggestion"),
+        ] {
+            assert_eq!(edit_name(path), name, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_window_editor_is_told_to_wait() {
+        let path = Path::new("/tmp/x.yml");
+        for (editor, expected) in [
+            ("code", vec!["--wait", "/tmp/x.yml"]),
+            ("/usr/bin/zed", vec!["--wait", "/tmp/x.yml"]),
+            ("code -w", vec!["-w", "/tmp/x.yml"]),
+            ("subl --wait", vec!["--wait", "/tmp/x.yml"]),
+            ("nvim", vec!["/tmp/x.yml"]),
+        ] {
+            let (_, args) = waiting_editor(None, Some(editor), path);
+            assert_eq!(args, expected, "{editor}");
+        }
+    }
+
+    #[test]
+    fn a_comment_of_several_lines_shows_above_the_status_line() {
+        let (above, last) = comment_prompt("Comment on", "line 4", "one\n\ntwo", 60);
+        assert!(above[0].starts_with(" Comment on line 4 (Enter saves"));
+        assert_eq!(above[1..], ["  one", "  "]);
+        assert_eq!(last, "  two█");
+        let (above, last) = comment_prompt("Comment on", "line 4", "word", 80);
+        assert!(above.is_empty() && last.ends_with("): word█"));
+        // So does one that is too long for it, in full.
+        let long = "a word ".repeat(12);
+        let (above, last) = comment_prompt("Comment on", "line 4", &long, 80);
+        let typed = format!("{}{last}", above[1]);
+        assert_eq!(
+            typed.replace("  ", ""),
+            format!("{long}█").replace("  ", "")
+        );
     }
 }

@@ -10,7 +10,7 @@ use clap::Parser;
 use crate::app::{review_text, ReloadFn, ReviewContext};
 use crate::cli::{Cli, Command, DiffArgs};
 use crate::config::ConfigOverrides;
-use crate::forge::PullRequest;
+use crate::forge::{PrRef, PullRequest};
 use crate::live::DiffSource;
 use crate::vcs::git::GitAdapter;
 use crate::vcs::{DiffOptions, VcsAdapter};
@@ -108,8 +108,8 @@ pub fn load_diff(what: DiffArgs) -> Result<Loaded> {
         paths,
     } = what;
     // A PR supersedes the working-tree arguments.
-    if let Some(number) = pr {
-        return load_pr(number);
+    if let Some(pr) = pr {
+        return load_pr(pr);
     }
     let two_file = targets.len() == 2
         && paths.is_empty()
@@ -187,15 +187,19 @@ pub fn load_diff(what: DiffArgs) -> Result<Loaded> {
 
 /// Review a pull or merge request by delegating the fetch to the user's `gh` or
 /// `glab`: revu itself makes no network call.
-fn load_pr(number: u64) -> Result<Loaded> {
-    let pr = PullRequest::new(number)?;
+pub fn load_pr(which: PrRef) -> Result<Loaded> {
+    let which = which.simplified();
+    let pr = PullRequest::new(&which)?;
     let fetched = pr.clone();
     let fetch: ReloadFn = Arc::new(move || fetched.fetch());
     let context = ReviewContext {
-        repo_root: GitAdapter::new().repo_root().ok(),
+        // The files of another repository are not here.
+        repo_root: matches!(which, PrRef::Number(_))
+            .then(|| GitAdapter::new().repo_root().ok())
+            .flatten(),
         saved: Some(ReviewTarget {
-            key: format!("pr {number}"),
-            args: vec!["diff".into(), "--pr".into(), number.to_string()],
+            key: format!("pr {which}"),
+            args: vec!["diff".into(), "--pr".into(), which.to_string()],
             partial: false,
         }),
         pr: Some(pr),

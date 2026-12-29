@@ -146,7 +146,7 @@ impl Entry {
 
 /// A remark's lines. All but the first are indented, so that none of them looks
 /// like the start of another remark.
-fn said(text: &str, width: usize) -> Vec<String> {
+pub fn said(text: &str, width: usize) -> Vec<String> {
     let mut rows = wrapped(text, width.saturating_sub(2).max(1));
     for row in rows.iter_mut().skip(1) {
         row.insert_str(0, "  ");
