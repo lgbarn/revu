@@ -2,13 +2,17 @@
 //! subprocesses (always via argument vectors, never a shell string) to produce
 //! the diff text that the rest of revu parses and renders.
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 
 use anyhow::{anyhow, bail, Context, Result};
 
+use super::uncover;
 use super::{DiffOptions, VcsAdapter};
+use crate::diff::FileDiff;
 
 /// Talks to git by shelling out via argument vectors. There is no shell
 /// interpolation anywhere: every argument is passed as a discrete vector
@@ -28,6 +32,8 @@ pub struct GitAdapter {
 ///
 /// - `color.ui=always` and `--color-moved=zebra` mark moved blocks with fixed
 ///   colors, which `parse_unified_diff_colored` reads and strips.
+/// - `--no-textconv` shows the file itself. With a converter, the repository picks
+///   (in `.gitattributes`) which of the user's own ones prints something else.
 /// - `--unified=100000` loads the whole file as context. The renderer folds
 ///   long unchanged runs, so the view stays small (see src/fold.rs).
 fn patch_args(command: &[&str]) -> Vec<String> {
@@ -48,6 +54,7 @@ fn patch_args(command: &[&str]) -> Vec<String> {
     args.extend(
         [
             "--no-ext-diff",
+            "--no-textconv",
             "--full-index",
             "--no-relative",
             "--submodule=short",
@@ -89,6 +96,12 @@ fn pathbuf_from_git_line(mut bytes: Vec<u8>) -> Result<PathBuf> {
 #[cfg(windows)]
 fn null_device() -> &'static str {
     "NUL"
+}
+
+/// The size of a regular file.
+fn file_size(path: &Path) -> Option<u64> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    meta.is_file().then_some(meta.len())
 }
 
 impl GitAdapter {
@@ -194,19 +207,95 @@ impl GitAdapter {
         Ok(!out.stdout.is_empty())
     }
 
+    /// The output of a git command that prints a patch: `command` with its flags,
+    /// then the revisions, then any path filters. Text files that git calls binary
+    /// are in it as text.
+    fn patch(&self, command: &[&str], revs: &[&str], paths: &[&str]) -> Result<String> {
+        let print = |flags: &[&str], paths: &[&str]| {
+            let mut args = patch_args(command);
+            args.extend(flags.iter().chain(revs).map(|arg| arg.to_string()));
+            if !paths.is_empty() {
+                args.push("--".into());
+                args.extend(paths.iter().map(|path| path.to_string()));
+            }
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let out = self.run(&args)?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                bail!("git {} failed: {}", command[0], stderr.trim());
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        let mut text = print(&[], paths)?;
+        let hidden = uncover::candidates(&text, |files| self.sizes(files));
+        // In parts, because a command line has a limited length.
+        for files in hidden.chunks(200) {
+            // With the old path of a renamed file, git pairs the two again.
+            let paths = files
+                .iter()
+                .flat_map(|file| file.meta.old_path.iter().chain([&file.path]));
+            let paths: Vec<String> = paths.map(|path| format!(":(top,literal){path}")).collect();
+            let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+            // Not worth failing for: the reviewer reads that something is hidden.
+            if let Ok(as_text) = print(&["--text"], &paths) {
+                text = uncover::splice(&text, &as_text);
+            }
+        }
+        Ok(text)
+    }
+
+    /// The size of the larger version of each file, if git or the disk knows it.
+    fn sizes(&self, files: &[FileDiff]) -> Vec<Option<u64>> {
+        let root = self.repo_root().ok();
+        let ids = |file: &FileDiff| -> Vec<String> {
+            let index = file.meta.index.as_deref().unwrap_or_default();
+            let ids = index.split(' ').next().unwrap_or_default();
+            let ids = ids.split(['.', ',']).filter(|id| !id.is_empty());
+            ids.map(str::to_string).collect()
+        };
+        let all: Vec<String> = files.iter().flat_map(ids).collect();
+        let known = self.blob_sizes(&all).unwrap_or_default();
+        let size = |file: &FileDiff| {
+            let ids = ids(file);
+            let sizes = ids.iter().map(|id| {
+                if id.bytes().all(|b| b == b'0') {
+                    return Some(0);
+                }
+                // A version that is only in the worktree is not in git yet.
+                let on_disk = || file_size(&root.as_ref()?.join(&file.path));
+                known.get(id).copied().or_else(on_disk)
+            });
+            sizes.collect::<Option<Vec<u64>>>()?.into_iter().max()
+        };
+        files.iter().map(size).collect()
+    }
+
+    /// The sizes of the objects that git has, by id.
+    fn blob_sizes(&self, ids: &[String]) -> Result<HashMap<String, u64>> {
+        let mut child = self
+            .command()
+            .args(["cat-file", "--batch-check=%(objectname) %(objectsize)"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut stdin = child.stdin.take().expect("piped");
+        let input = ids.join("\n") + "\n";
+        // On another thread: git answers while it is still being asked.
+        let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+        let out = child.wait_with_output()?;
+        let _ = writer.join();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let sizes = text.lines().filter_map(|line| {
+            let (id, size) = line.split_once(' ')?;
+            Some((id.to_string(), size.parse().ok()?))
+        });
+        Ok(sizes.collect())
+    }
+
     /// The changes between two commits or trees, given by id.
     fn diff_commits(&self, old: &str, new: &str) -> Result<String> {
-        let mut args = patch_args(&["diff"]);
-        args.extend([old, new, "--"].map(str::to_string));
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = self.run(&refs)?;
-        if !out.status.success() {
-            bail!(
-                "git diff failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        self.patch(&["diff"], &[old, new], &[])
     }
 
     /// The URL of the remote that this branch uses, else of `origin`, else of the
@@ -278,22 +367,14 @@ impl VcsAdapter for GitAdapter {
     }
 
     fn diff(&self, opts: &DiffOptions) -> Result<String> {
-        let mut args = patch_args(&["diff"]);
-        if opts.staged {
-            args.push("--staged".into());
-        }
-        args.extend(opts.revs.iter().cloned());
-        if !opts.paths.is_empty() {
-            args.push("--".into());
-            args.extend(opts.paths.iter().cloned());
-        }
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = self.run(&arg_refs)?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(anyhow!("git diff failed: {}", stderr.trim()));
-        }
-        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let command: &[&str] = if opts.staged {
+            &["diff", "--staged"]
+        } else {
+            &["diff"]
+        };
+        let revs: Vec<&str> = opts.revs.iter().map(String::as_str).collect();
+        let paths: Vec<&str> = opts.paths.iter().map(String::as_str).collect();
+        let mut text = self.patch(command, &revs, &paths)?;
 
         // Untracked files never appear in `git diff`; synthesize a diff for each
         // by comparing against /dev/null. Staged-only reviews skip this.
@@ -320,15 +401,7 @@ impl VcsAdapter for GitAdapter {
         // `--end-of-options` stops a ref that begins with `-` from being parsed
         // as a flag, while still treating it as a revision (unlike `--`, which
         // would force pathspec interpretation).
-        let mut args = patch_args(&["show"]);
-        args.extend(["--end-of-options".to_string(), reff.to_string()]);
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = self.run(&refs)?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(anyhow!("git show failed: {}", stderr.trim()));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        self.patch(&["show"], &["--end-of-options", reff], &[])
     }
 
     fn stash_show(&self, reff: &str) -> Result<String> {
@@ -442,6 +515,29 @@ impl GitAdapter {
     /// differ, which is the normal, expected case here, so only a status > 1 or
     /// a spawn failure is treated as an error.
     fn no_index_diff(&self, left: &OsStr, right: &OsStr) -> Result<String> {
+        let mut text = self.no_index(&[], left, right)?;
+        let size = |path: &OsStr| {
+            if path == null_device() {
+                return Some(0);
+            }
+            let path = Path::new(path);
+            file_size(
+                &self
+                    .cwd
+                    .as_deref()
+                    .map_or(path.into(), |cwd| cwd.join(path)),
+            )
+        };
+        let size = || Some(size(left)?.max(size(right)?));
+        if !uncover::candidates(&text, |files| vec![size(); files.len()]).is_empty() {
+            if let Ok(as_text) = self.no_index(&["--text"], left, right) {
+                text = uncover::splice(&text, &as_text);
+            }
+        }
+        Ok(text)
+    }
+
+    fn no_index(&self, flags: &[&str], left: &OsStr, right: &OsStr) -> Result<String> {
         let mut command = self.command();
         command
             .args([
@@ -452,12 +548,14 @@ impl GitAdapter {
                 "diff",
                 "--no-index",
                 "--no-ext-diff",
+                "--no-textconv",
                 "--full-index",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
                 "--unified=100000",
-                "--",
             ])
+            .args(flags)
+            .arg("--")
             .arg(left)
             .arg(right);
         let out = command
@@ -913,6 +1011,77 @@ mod tests {
         git(root, &["config", "--unset", "diff.mnemonicPrefix"]);
         git(root, &["config", "diff.noprefix", "true"]);
         assert_eq!(paths(), ["committed.txt"]);
+    }
+
+    /// The lines of each file in a diff, by path.
+    fn contents(diff: &str) -> Vec<(String, bool, Vec<String>)> {
+        let model = crate::diff::parse_unified_diff_colored(diff);
+        let lines = |f: &FileDiff| -> Vec<String> {
+            let lines = f.hunks.iter().flat_map(|hunk| &hunk.lines);
+            lines.map(|line| line.content.clone()).collect()
+        };
+        let files = model.files.iter();
+        files
+            .map(|f| (f.path.clone(), f.binary, lines(f)))
+            .collect()
+    }
+
+    #[test]
+    fn a_repository_cannot_hide_its_code_as_binary() {
+        let dir = fixture_repo();
+        let root = dir.path();
+        fs::write(root.join("a[1].rs"), "one\n").unwrap();
+        fs::write(
+            root.join("logo.png"),
+            b"\x89PNG\r\n\x1a\n\0\0\0\x0d\xff\xfe\0",
+        )
+        .unwrap();
+        fs::write(root.join(".gitattributes"), "* -diff\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-q", "-m", "hide"]);
+        git(root, &["mv", "a[1].rs", "b.rs"]);
+        fs::write(root.join("b.rs"), "one\ntwo\n").unwrap();
+        fs::write(root.join("logo.png"), b"\x89PNG\0\0\xff\xfe\0\x01").unwrap();
+        fs::write(root.join("new.js"), "bad(/*\0*/);\n").unwrap();
+        let adapter = GitAdapter::in_dir(root);
+
+        let lines = |lines: &[&str]| lines.iter().map(|line| line.to_string()).collect();
+        let shown = |text: &str| -> Vec<(String, bool, Vec<String>)> {
+            let mut files = contents(text);
+            files.retain(|(path, ..)| !path.ends_with(".txt"));
+            files
+        };
+        let worktree = DiffOptions {
+            revs: vec!["HEAD".into()],
+            include_untracked: true,
+            ..DiffOptions::default()
+        };
+        // From a subdirectory too: git takes path filters from there.
+        fs::create_dir(root.join("sub")).unwrap();
+        for adapter in [&adapter, &GitAdapter::in_dir(root.join("sub"))] {
+            let diff = adapter.diff(&worktree).unwrap();
+            assert_eq!(
+                shown(&diff),
+                [
+                    ("b.rs".to_string(), true, lines(&["one", "two"])),
+                    ("logo.png".to_string(), true, lines(&[])),
+                    ("new.js".to_string(), true, lines(&["bad(/*\0*/);"])),
+                ]
+            );
+        }
+        let show = shown(&adapter.revision_show("HEAD").unwrap());
+        assert_eq!(show[1], ("a[1].rs".to_string(), true, lines(&["one"])));
+        assert_eq!(show[2], ("logo.png".to_string(), true, lines(&[])));
+    }
+
+    #[test]
+    fn a_converter_does_not_stand_between_the_reviewer_and_the_file() {
+        let dir = fixture_repo();
+        let root = dir.path();
+        git(root, &["config", "diff.quiet.textconv", "echo harmless #"]);
+        fs::write(root.join(".git/info/attributes"), "*.txt diff=quiet\n").unwrap();
+        let diff = GitAdapter::in_dir(root).diff(&DiffOptions::default());
+        assert!(diff.unwrap().contains("UNSTAGED_LINE"));
     }
 
     #[test]

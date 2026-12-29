@@ -6,11 +6,13 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
+use crate::tui::style::{Color, Modifier, Style};
+use crate::tui::text::{Line, Span};
 
 use crate::comments::{Comment, Comments, LinePos};
-use crate::diff::{revealed, DiffLine, DiffModel, FileDiff, FileStatus, Hunk, LineKind};
+use crate::diff::{
+    binary_note, revealed, DiffLine, DiffModel, FileDiff, FileStatus, Hunk, LineKind,
+};
 use crate::expand::{self, Gap};
 use crate::fold::{compute_hunk_folds, file_fold_id, gap_id, is_expanded, is_generated, FoldId};
 use crate::highlight::{Highlighter, Paint};
@@ -32,7 +34,7 @@ pub enum LayoutMode {
 }
 
 /// Display toggles that change what `render_lines` emits. Distinct from the
-/// app's `wrap` toggle, which is a [`Paragraph`](ratatui::widgets::Paragraph)
+/// app's `wrap` toggle, which is a [`Paragraph`](crate::tui::widgets::Paragraph)
 /// property (line wrapping is not a line-content concern).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderOptions {
@@ -1510,11 +1512,15 @@ fn push_file_header(out: &mut Vec<Line<'static>>, file: &FileDiff, theme: &Theme
         header.push(Span::styled(note, Style::default().fg(theme.gutter)));
     }
     out.push(Line::from(header));
-    if file.binary {
-        out.push(Line::from(Span::styled(
-            "  (binary file differs)",
-            Style::default().fg(theme.gutter),
-        )));
+    if let Some(note) = binary_note(file) {
+        // Git's word is what the reader expects of an image, and news elsewhere.
+        let color = if note.starts_with("(WARNING") {
+            theme.remove
+        } else {
+            theme.gutter
+        };
+        let style = Style::default().fg(color);
+        out.push(Line::styled(format!("  {note}"), style));
     }
 }
 
@@ -1557,9 +1563,9 @@ mod tests {
 
     use super::*;
     use crate::diff::parse_unified_diff;
-    use ratatui::backend::TestBackend;
-    use ratatui::widgets::Paragraph;
-    use ratatui::Terminal;
+    use crate::tui::backend::TestBackend;
+    use crate::tui::widgets::Paragraph;
+    use crate::tui::Terminal;
 
     const SAMPLE: &str = "\
 diff --git a/src/main.rs b/src/main.rs

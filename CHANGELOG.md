@@ -27,6 +27,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `O` stays with the file you are looking at. It used to jump when files above it grew.
 
+### Security
+
+- A repository can no longer hide code by making git call a file binary, which
+  takes a line in `.gitattributes` or a stray NUL byte. revu shows such files as
+  text and says so. Where it cannot, as in pull requests, for large files, and for
+  piped diffs, a warning says that changes are hidden, also to agents. Files with a
+  usual binary extension, such as images, show as before.
+- `textconv` converters from your git config no longer run. The repository could
+  choose which files went through them, and the diff then showed something else
+  than the file.
+- Release binaries come with a signed record of the commit and the workflow that
+  built them, and are built with exactly the dependency versions that were tested.
+  A release is published only once all its files are there.
+- Updated ratatui, which removes a dependency with two security advisories (`lru`,
+  not reachable from revu) and one that is unmaintained (`paste`). `yaml-rust`,
+  also unmaintained, is gone too.
+- Dependencies are checked for new vulnerabilities every week.
+
 ## [0.5.2] - 2026-12-29
 
 ### Security

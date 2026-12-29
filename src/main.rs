@@ -29,6 +29,7 @@ mod source;
 mod state;
 mod store;
 mod theme;
+mod tui;
 mod vcs;
 mod worddiff;
 

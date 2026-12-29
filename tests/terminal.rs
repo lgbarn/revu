@@ -26,6 +26,10 @@ use rustix::process::{kill_process, kill_process_group, Pid, Signal};
 const REVU: &str = env!("CARGO_BIN_EXE_revu");
 const ROWS: u16 = 40;
 const COLS: u16 = 140;
+
+fn nonzero(cells: u16) -> std::num::NonZero<u16> {
+    cells.try_into().expect("not zero")
+}
 const TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Runs its arguments, then reports how they left the terminal. The final `read`
@@ -227,7 +231,7 @@ impl Terminal {
 
         let keyboard = File::from(controller);
         let display = Arc::new(Mutex::new(Display {
-            parser: vt100::Parser::new(ROWS, COLS, 0),
+            parser: vt100::Parser::new(nonzero(ROWS), nonzero(COLS), 0),
             raw: Vec::new(),
         }));
         let mut output = keyboard.try_clone().expect("clone pty");
@@ -235,12 +239,16 @@ impl Terminal {
         let closing = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&closing);
         let reader = std::thread::spawn(move || {
-            use rustix::event::{poll, PollFd, PollFlags};
+            use rustix::event::{poll, PollFd, PollFlags, Timespec};
 
+            let tick = Timespec {
+                tv_sec: 0,
+                tv_nsec: 20_000_000,
+            };
             let mut buffer = [0; 8192];
             while !stop.load(Ordering::Relaxed) {
                 let mut fds = [PollFd::new(&output, PollFlags::IN)];
-                if !matches!(poll(&mut fds, 20), Ok(1..)) {
+                if !matches!(poll(&mut fds, Some(&tick)), Ok(1..)) {
                     continue;
                 }
                 // Reading fails or ends once the last program closes the terminal.
@@ -356,7 +364,7 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         // The child leads its own process group, so this takes revu with it.
-        let _ = kill_process_group(Pid::from_child(&self.child), Signal::Kill);
+        let _ = kill_process_group(Pid::from_child(&self.child), Signal::KILL);
         let _ = self.child.wait();
     }
 }
@@ -667,7 +675,7 @@ fn interrupts_restore_the_terminal() {
     revu.wait_for("file 1/2");
     let pid = sandbox.read("pid").trim().parse().expect("pid");
     let pid = Pid::from_raw(pid).expect("nonzero pid");
-    kill_process(pid, Signal::Term).expect("send SIGTERM");
+    kill_process(pid, Signal::TERM).expect("send SIGTERM");
     // 128 + 15: it still reports dying from the signal.
     revu.expect_exit(143);
 }
@@ -687,7 +695,7 @@ fn closing_the_terminal_ends_the_review() {
     let deadline = Instant::now() + TIMEOUT;
     while rustix::process::test_kill_process(pid).is_ok() {
         if Instant::now() > deadline {
-            let _ = kill_process(pid, Signal::Kill);
+            let _ = kill_process(pid, Signal::KILL);
             panic!("revu still runs without its terminal");
         }
         std::thread::sleep(Duration::from_millis(20));

@@ -11,14 +11,6 @@ version = 2
 # unmaintained advisories are denied by default. `ignore` lists the advisories
 # we have consciously accepted, each with a justification.
 ignore = [
-    # paste 1.0.15 - unmaintained (RUSTSEC-2024-0436). Pulled transitively by
-    # ratatui; it is a build-time proc-macro only, with no runtime or network
-    # surface. No maintained drop-in replacement exists yet.
-    "RUSTSEC-2024-0436",
-    # yaml-rust 0.4.5 - unmaintained (RUSTSEC-2024-0320). Pulled transitively by
-    # syntect to load its bundled syntax/theme definitions; no network surface.
-    # syntect has not yet migrated off it.
-    "RUSTSEC-2024-0320",
     # bincode 1.x - unmaintained (RUSTSEC-2025-0141). Pulled transitively by
     # syntect to (de)serialize its bundled syntax/theme dumps at build time; no
     # runtime or network surface. syntect has not yet migrated to bincode 2.

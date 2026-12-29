@@ -43,6 +43,9 @@ The security-relevant surfaces are:
   of checks get the same treatment, and each row starts with a mark, so that none of
   them can pass for revu's own rows or for your agent. They are not passed on to
   agents. Text that gets around this is a valid report.
+- **Showing the whole change.** The author of a change must not be able to keep
+  code out of the reviewer's sight, or make it look like other code, without revu
+  saying so. For example, `.gitattributes` can make git call a source file binary.
 - **Invoking external programs** — `git`, `gh`, `glab`, `$EDITOR`/`$VISUAL`,
   `$PAGER`/`$REVU_TEXT_PAGER`, and for `revu ask` the terminal that opens the
   review (`tmux`, `zellij`, `kitten`, `wezterm`, `osascript`, `open`). revu builds these as argument vectors (never a

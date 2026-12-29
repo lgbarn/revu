@@ -8,8 +8,8 @@
 
 use std::collections::HashSet;
 
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
+use crate::tui::style::{Color, Modifier, Style};
+use crate::tui::text::{Line, Span};
 
 use crate::comments::{line_at, printable, printable_lines, LinePos};
 use crate::diff::DiffModel;

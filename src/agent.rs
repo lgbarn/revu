@@ -14,7 +14,7 @@ use anyhow::{bail, Context, Result};
 use crate::app::{apply_context, build_model};
 use crate::cli::DiffArgs;
 use crate::comments::{count_label, printable, Comment, Comments, LinePos, Reply, Stage};
-use crate::diff::{DiffLine, DiffModel, Hunk, LineKind};
+use crate::diff::{binary_note, DiffLine, DiffModel, Hunk, LineKind};
 use crate::fold::{is_generated, FOLD_MARGIN};
 use crate::open_window;
 use crate::render::{parse_hunk_new_start, parse_hunk_old_start};
@@ -268,12 +268,11 @@ fn numbered_diff(model: &DiffModel) -> String {
     let mut text = String::new();
     for file in &model.files {
         text.push_str(&format!("\n== {}\n", printable(&file.path)));
-        if file.binary {
-            text.push_str("(binary file)\n");
-            continue;
+        if let Some(note) = binary_note(file) {
+            text.push_str(&format!("{note}\n"));
         }
         if is_generated(&file.path) {
-            text.push_str("(generated, not shown)\n");
+            text.push_str("(generated, not shown; the reviewer sees it folded)\n");
             continue;
         }
         for hunk in &file.hunks {

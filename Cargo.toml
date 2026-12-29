@@ -17,16 +17,22 @@ pkg-fmt = "tgz"
 bin-dir = "{ bin }{ binary-ext }"
 
 [dependencies]
-# clap: CLI parsing. ratatui: TUI rendering (re-exports crossterm, so no
-# separate crossterm dependency). anyhow: ergonomic error propagation.
+# clap: CLI parsing. anyhow: ergonomic error propagation.
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
+#
+# ratatui: TUI rendering, as its three parts instead of the `ratatui` crate. That
+# one lists every optional backend, and Cargo.lock then holds tokio and some 90
+# other crates that are never built. crossterm comes with ratatui-crossterm. See
+# src/tui.rs.
+ratatui-core = { version = "0.1.2", features = ["std"] }
+ratatui-crossterm = "0.1.2"
+ratatui-widgets = { version = "0.3.2", default-features = false, features = ["std", "unstable-rendered-line-info"] }
 
-# syntect: syntax highlighting. `default-features = false` + `default-fancy`
-# selects the pure-Rust fancy-regex engine (NOT the C-linked oniguruma default)
-# while still bundling the default SyntaxSet + ThemeSet. Keeps the core C-free.
-syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
+# syntect: syntax highlighting. `regex-fancy` is the pure-Rust regex engine (NOT
+# the C-linked oniguruma default) and keeps the core C-free. The syntaxes and
+# themes come prebuilt, so the loaders for YAML and plist files stay out.
+syntect = { version = "5.3.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 #
 # two-face: bat's syntax definitions. syntect's own set has no TypeScript, TOML,
 # Dockerfile, Kotlin, or Swift. One crate, data only, and `syntect-fancy` keeps
@@ -55,10 +61,10 @@ terminal-colorsaurus = "1.0.3"
 # rustix (pure Rust, no libc) for three unix needs: `event` notices that the
 # terminal is gone; `stdio` dup2's /dev/tty onto
 # stdin when a diff is piped in (pager mode); `process` raises SIGTSTP on our own
-# pid for Ctrl-Z suspend in the TUI. Same 0.38 version crossterm already links,
+# pid for Ctrl-Z suspend in the TUI. Same 1.x version crossterm already links,
 # so this only enables features on the existing copy rather than adding a crate.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "0.38", features = ["event", "stdio", "process"] }
+rustix = { version = "1", features = ["event", "stdio", "process"] }
 # signal-hook: graceful SIGTERM/SIGHUP notification so terminal cleanup runs
 # outside the signal handler before the default signal action is restored.
 # Crossterm already brings this exact crate family into the dependency graph.
@@ -67,17 +73,16 @@ signal-hook = "0.3"
 # macOS only: `fs::getpath` names the real terminal device, because the macOS
 # event queue cannot watch the /dev/tty alias.
 [target.'cfg(target_os = "macos")'.dependencies]
-rustix = { version = "0.38", features = ["fs"] }
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 # insta: snapshot testing of rendered terminal buffers.
 insta = "1"
 # vt100: turns the bytes revu writes to a terminal into a screen of text, so
-# tests/terminal.rs can assert on what a user would see. 0.15 because later
-# releases need a newer unicode-width than ratatui 0.29 allows.
-vt100 = "0.15"
+# tests/terminal.rs can assert on what a user would see.
+vt100 = "0.18"
 
 # tests/terminal.rs opens a pseudo-terminal per test. This only enables features
 # on the rustix copy already in the tree; a dedicated pty crate would add 13.
 [target.'cfg(unix)'.dev-dependencies]
-rustix = { version = "0.38", features = ["event", "fs", "process", "pty", "stdio", "termios"] }
+rustix = { version = "1", features = ["event", "fs", "process", "pty", "stdio", "termios"] }
