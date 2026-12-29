@@ -12,6 +12,33 @@ use syntect::highlighting::{
 };
 use syntect::parsing::{SyntaxReference, SyntaxSet};
 
+/// Whether to color content by syntax. Highlighting is by far the slowest part
+/// of rendering, so the app lays out the whole diff `Plain` and repaints only
+/// the files on screen with `Syntax`. Both produce the same text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Paint {
+    Plain,
+    Syntax,
+}
+
+/// Turns the consecutive lines of one hunk into colored tokens.
+pub struct Painter<'a> {
+    highlighter: &'a Highlighter,
+    /// Syntax state carried from line to line; `None` paints plain.
+    state: Option<HighlightLines<'a>>,
+}
+
+impl Painter<'_> {
+    /// Color one line of content (no trailing newline) as `(color, text)` runs.
+    pub fn paint(&mut self, line: &str) -> Vec<(Color, String)> {
+        match &mut self.state {
+            Some(state) => self.highlighter.highlight_line(state, line),
+            None if line.is_empty() => Vec::new(),
+            None => vec![(self.highlighter.foreground(), line.to_string())],
+        }
+    }
+}
+
 /// Owns the loaded syntax + theme sets and the active theme. Construct once
 /// (the default sets parse embedded `.sublime-syntax`/`.tmTheme` data on build,
 /// which is not cheap) and reuse for every file.
@@ -31,7 +58,7 @@ impl Highlighter {
     /// Build the highlighter on a named bundled syntect theme, injecting any
     /// custom `[custom_theme.syntax]` token overrides.
     ///
-    /// `load_defaults_newlines` is used (rather than `load_defaults_nonewlines`)
+    /// The newline variant of the syntax set is used
     /// because we feed the highlighter one line at a time with its trailing
     /// newline re-appended, which the newline-aware syntaxes expect. An unknown
     /// `syntect_theme_name` falls back to `base16-ocean.dark`, then to any
@@ -39,7 +66,7 @@ impl Highlighter {
     /// color pairs (already hex-validated by [`crate::theme`]) layered on top of
     /// the base theme.
     pub fn with_theme(syntect_theme_name: &str, syntax_overrides: &[(String, Color)]) -> Self {
-        let syntax_set = SyntaxSet::load_defaults_newlines();
+        let syntax_set = two_face::syntax::extra_newlines();
         let mut theme_set = ThemeSet::load_defaults();
         let mut theme = theme_set
             .themes
@@ -54,22 +81,40 @@ impl Highlighter {
     /// Pick a syntax by file path/extension, falling back to plain text for
     /// unknown or extension-less paths so every file highlights without error.
     pub fn syntax_for_path(&self, path: &str) -> &SyntaxReference {
-        // Try the extension first (cheap, no I/O); `find_syntax_for_file` would
-        // read the file off disk, which we deliberately avoid here.
-        let ext = std::path::Path::new(path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("");
-        self.syntax_set
-            .find_syntax_by_extension(ext)
+        // The whole file name goes first, so `Makefile`, `Dockerfile`, and
+        // `.bashrc` match; syntax definitions list those beside extensions.
+        // `find_syntax_for_file` would read the file off disk, which we avoid.
+        let path = std::path::Path::new(path);
+        [path.file_name(), path.extension()]
+            .into_iter()
+            .flatten()
+            .filter_map(|name| name.to_str())
+            .find_map(|name| self.syntax_set.find_syntax_by_extension(name))
             .unwrap_or_else(|| self.syntax_set.find_syntax_plain_text())
+    }
+
+    /// The theme's default text color, used for content painted plain.
+    fn foreground(&self) -> Color {
+        self.theme
+            .settings
+            .foreground
+            .map_or(Color::Reset, syn_color_to_ratatui)
+    }
+
+    /// A painter for one hunk. Syntax state (open strings, comments) carries
+    /// across its lines, so feed it every line in order.
+    pub fn painter<'a>(&'a self, syntax: &'a SyntaxReference, paint: Paint) -> Painter<'a> {
+        Painter {
+            highlighter: self,
+            state: (paint == Paint::Syntax).then(|| self.line_highlighter(syntax)),
+        }
     }
 
     /// Construct a fresh per-file [`HighlightLines`] for `syntax`. Highlight
     /// state (open strings, comments) carries across calls on the same
     /// instance, so the renderer makes one per file/hunk and feeds lines in
     /// order.
-    pub fn line_highlighter<'a>(&'a self, syntax: &'a SyntaxReference) -> HighlightLines<'a> {
+    fn line_highlighter<'a>(&'a self, syntax: &'a SyntaxReference) -> HighlightLines<'a> {
         HighlightLines::new(syntax, &self.theme)
     }
 
@@ -78,7 +123,7 @@ impl Highlighter {
     /// syntaxes match end-of-line; it is stripped from the returned text so the
     /// rendered layout is unchanged. Only the foreground color is mapped —
     /// syntect backgrounds are ignored in favor of the terminal background.
-    pub fn highlight_line(
+    fn highlight_line(
         &self,
         hl: &mut HighlightLines,
         line_no_newline: &str,
@@ -306,5 +351,22 @@ mod tests {
         let spans = h.highlight_line(&mut hl, line);
         let joined: String = spans.iter().map(|(_, t)| t.as_str()).collect();
         assert_eq!(joined, line, "reassembled spans must equal input text");
+    }
+
+    #[test]
+    fn common_languages_and_bare_file_names_have_a_syntax() {
+        let highlighter = Highlighter::new();
+        for (path, syntax) in [
+            ("src/app.ts", "TypeScript"),
+            ("Cargo.toml", "TOML"),
+            ("docker/Dockerfile", "Dockerfile"),
+            ("Makefile", "Makefile"),
+            ("App.kt", "Kotlin"),
+            ("App.swift", "Swift"),
+            ("main.rs", "Rust"),
+            ("notes.unknown", "Plain Text"),
+        ] {
+            assert_eq!(highlighter.syntax_for_path(path).name, syntax, "{path}");
+        }
     }
 }

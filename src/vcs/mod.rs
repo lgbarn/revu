@@ -15,6 +15,9 @@ use anyhow::Result;
 pub struct DiffOptions {
     /// Diff the index against HEAD (staged changes) instead of the working tree.
     pub staged: bool,
+    /// Revisions or one range to compare (`main`, `main...HEAD`, `v1 v2`). Empty
+    /// compares the working tree (or index) as plain `git diff` does.
+    pub revs: Vec<String>,
     /// Restrict the diff to these pathspecs. Empty means no path filter.
     pub paths: Vec<String>,
     /// Include untracked files in the working-tree diff. Ignored when `staged`.

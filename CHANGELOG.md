@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `revu diff` accepts revisions and ranges: `revu diff main`,
+  `revu diff main...HEAD`, `revu diff v1 v2`, each with optional paths. An
+  argument that is neither a revision nor a path is now an error; it used to show
+  an empty review.
+- Renames, copies, mode changes, new files, and deleted files are labelled in the
+  file header, and the sidebar shows git's status letter for each file.
+- Click a sidebar file to jump to it, or a fold bar to toggle it.
+- `e` opens the editor at the line on screen (vi family, nano, emacs, kakoune,
+  micro, helix, VS Code family, Sublime Text, Zed) and reports an editor that
+  cannot be started.
+- Syntax highlighting for TypeScript, TOML, Dockerfile, Kotlin, Swift, and others
+  (via `two-face`), and for files known by name, such as `Makefile`.
+
+### Fixed
+
+- `revu pager` now works as git's pager. It did not recognize git's colored
+  output and passed diffs to the plain-text pager, and on macOS it failed with
+  "Failed to initialize input reader".
+- `Tab`, `]`, and `}` reach the last files and hunks of a diff. They used to stop
+  once the end of the diff was on screen, so `e` opened the wrong file.
+- An external diff tool, `diff.noprefix`, `diff.mnemonicPrefix`, or
+  `diff.relative` in git config no longer empties the review or alters its paths.
+- Merge and conflict diffs show the right path, markers, and counts, and
+  `git log -p` keeps the header of a commit that has no diff.
+- Live refresh no longer blocks input while git runs, takes git's index lock, or
+  loses your place and open folds when files are added or removed above.
+- Help scrolls on short terminals and no longer cuts off long lines.
+- `Ctrl-C` and `Ctrl-Z` work in the theme picker and in help.
+- Search starts from the current position; `Esc` in the prompt returns to it.
+
+### Changed
+
+- Only the files on screen are syntax-highlighted, and each frame draws only the
+  visible rows. A 150-file, 150,000-line diff opens in about 1 second, was 12.
+- `o` / `Enter` toggles the first fold on screen, not one scrolled off above.
+- `q` in the help overlay closes help instead of quitting.
+- `--mode` rejects unknown values, and revu reports an error when its output is
+  not a terminal.
+
+### Security
+
+- Updated `serde_json` (RUSTSEC-2026-0649, -0650, -0659) and `rustix`
+  (RUSTSEC-2026-0486).
+
 ## [0.3.1] - 2026-06-28
 
 ### Fixed

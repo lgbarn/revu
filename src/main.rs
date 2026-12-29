@@ -44,11 +44,13 @@ fn run() -> anyhow::Result<()> {
             pr,
             display,
             targets,
+            paths,
         } => app::run_diff(
             staged,
             exclude_untracked,
             pr,
             targets,
+            paths,
             display.into_overrides(),
         ),
         Command::Show { reff, display } => app::run_show(reff, display.into_overrides()),
