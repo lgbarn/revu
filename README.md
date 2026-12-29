@@ -317,14 +317,15 @@ and PRs welcome. See [CHANGELOG.md](CHANGELOG.md) for the release history and
 Pushing a `v*` tag triggers the release workflow, which:
 
 1. runs every CI check on the tagged commit and stops there if one fails,
-2. creates the GitHub Release,
+2. creates the GitHub Release, with this version's section of `CHANGELOG.md` as
+   the notes,
 3. builds and uploads static binaries for all four targets, and
 4. regenerates the Homebrew formula (from `packaging/homebrew/revu.rb`) with the
    new version + checksums and pushes it to the tap — so `brew upgrade` just
    works, no manual formula edits.
 
 ```sh
-# bump version in Cargo.toml first, then:
+# bump version in Cargo.toml and date the changelog section first, then:
 git tag -a vX.Y.Z -m "revu vX.Y.Z" && git push origin vX.Y.Z
 ```
 

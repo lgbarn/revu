@@ -7,17 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-29
+
 ### Added
 
 - Reviews with a coding agent. `revu ask` opens the review in a pane or window
   next to the agent, waits, and prints the comments when the reviewer presses `S`
   or quits. `revu reply` answers a comment and `revu note` explains a line; both
   appear in an open revu. `revu setup` installs the skill that teaches this to
-  Claude Code, Codex, and agents that read `~/.agents/skills`.
+  Claude Code, Codex, and agents that read `~/.agents/skills`; run it again after
+  an upgrade to update the skill.
 - An agent can review first, when asked to (`/revu check`). `revu changes` prints
   the diff with line numbers for it, and `revu note` leaves its findings on the
-  lines. revu opens at the first one. The reviewer goes through them with `.` and `,`, has one fixed with `f`,
-  dismisses it with `x`, or hides them all with `F`.
+  lines. revu opens at the first one. The reviewer goes through them with `.` and
+  `,`, has one fixed with `f`, dismisses it with `x`, or hides them all with `F`.
 - Comments on a line (`a` or a click), a range of lines (`v`), or the whole change
   (`A`). They are kept in the git directory between sessions. Quitting prints new
   ones as plain text with their file, line number, and code; `y` copies them, and
@@ -206,7 +209,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   detection; configuration via `~/.config/revu/config.toml` and a repo-local
   `.revu/config.toml`. No telemetry and zero network calls.
 
-[Unreleased]: https://github.com/lgbarn/revu/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/lgbarn/revu/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/lgbarn/revu/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/lgbarn/revu/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/lgbarn/revu/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/lgbarn/revu/compare/v0.1.5...v0.3.0
