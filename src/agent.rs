@@ -1,14 +1,12 @@
 //! The commands a coding agent runs: `ask` opens the review for the person and
 //! waits for their comments, and `reply` answers them. `changes` prints a diff for
 //! the agent to review itself, and `note` leaves what it found on the lines.
-//! `comments` lists, and `setup` teaches installed agents about all of this.
+//! `comments` lists. `skill.rs` teaches installed agents about all of this.
 //!
 //! None of these needs a terminal. They reach the reviewer's revu through
 //! `store.rs`.
 
-use std::fs;
 use std::io::{IsTerminal, Read, Write};
-use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -433,59 +431,6 @@ fn find_line(model: &DiffModel, place: &str) -> Result<LinePos> {
     bail!("`{place}` is not a changed line or next to one; `revu changes` prints those")
 }
 
-/// Marks a skill file as ours to replace.
-const SKILL_MARK: &str = "<!-- Written by `revu setup`, which replaces this file. -->";
-
-const SKILL: &str = include_str!("skill.md");
-
-/// `revu setup`: give the coding agents on this machine the revu skill.
-pub fn run_setup() -> Result<()> {
-    let set = |name| std::env::var_os(name).filter(|value| !value.is_empty());
-    let home = PathBuf::from(set("HOME").context("$HOME is not set")?);
-    let claude = set("CLAUDE_CONFIG_DIR").map_or_else(|| home.join(".claude"), PathBuf::from);
-    let agents = home.join(".agents");
-    let mut written = 0;
-    // Codex and several others read ~/.agents/skills.
-    let others = agents.is_dir() || home.join(".codex").is_dir();
-    for (name, dir, installed) in [
-        ("Claude Code", &claude, claude.is_dir()),
-        ("Codex and others", &agents, others),
-    ] {
-        if installed {
-            let path = dir.join("skills/revu/SKILL.md");
-            install_skill(&path)?;
-            say(&format!("{name}: wrote {}\n", path.display()));
-            written += 1;
-        }
-    }
-    if written == 0 {
-        bail!(
-            "found no coding agent (looked for {}, ~/.codex, and ~/.agents); \
-             any agent can use revu if you tell it to run `revu ask`",
-            claude.display()
-        );
-    }
-    say(
-        "\nIn a new agent session, type /revu (Codex: $revu) to review the \
-         changes, or /revu check to have the agent review them first.\n",
-    );
-    Ok(())
-}
-
-fn install_skill(path: &Path) -> Result<()> {
-    if fs::read_to_string(path).is_ok_and(|text| !text.contains(SKILL_MARK)) {
-        bail!(
-            "{} was not written by revu; move it away first",
-            path.display()
-        );
-    }
-    let write = || {
-        fs::create_dir_all(path.parent().expect("a file in a directory"))?;
-        fs::write(path, format!("{SKILL}\n{SKILL_MARK}\n"))
-    };
-    write().with_context(|| format!("cannot write {}", path.display()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,23 +511,5 @@ diff --git a/a.rs b/a.rs
         let text = by_hand(&["diff", "main...HEAD"].map(String::from));
         assert!(text.contains("`revu diff main...HEAD`"), "{text}");
         assert!(text.contains("`revu ask --wait main...HEAD`"), "{text}");
-    }
-
-    #[test]
-    fn the_skill_has_the_required_front_matter() {
-        assert!(SKILL.starts_with("---\nname: revu\ndescription: "));
-        assert!(SKILL[4..].contains("\n---\n"));
-    }
-
-    #[test]
-    fn setup_replaces_its_own_skill_but_no_other() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("skills/revu/SKILL.md");
-        install_skill(&path).unwrap();
-        install_skill(&path).unwrap();
-        assert!(fs::read_to_string(&path).unwrap().contains("revu ask"));
-        fs::write(&path, "mine").unwrap();
-        assert!(install_skill(&path).is_err());
-        assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
     }
 }

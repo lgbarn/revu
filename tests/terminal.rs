@@ -1127,6 +1127,35 @@ fn setup_teaches_the_agents_that_are_installed() {
 }
 
 #[test]
+fn an_installed_skill_stays_current_unless_it_was_edited() {
+    let sandbox = Sandbox::with_changes();
+    let file = sandbox
+        .root
+        .path()
+        .join("home/.claude/skills/revu/SKILL.md");
+    sandbox.agent(&["comments"]);
+    assert!(!file.exists(), "only `revu setup` installs it");
+    fs::create_dir(sandbox.root.path().join("home/.claude")).expect("create directory");
+    sandbox.agent(&["setup"]);
+    let current = fs::read_to_string(&file).expect("read skill");
+
+    // As an older version would have written it.
+    let old = "Old skill.\n";
+    let sum = "0b52f44da503e3992c361f72e657a74f7d257a2c";
+    let (_, mark) = current.split_once("\n<!-- Written by").expect("mark");
+    let (mark, _) = mark.split_once("<!-- revu ").expect("stamp");
+    let installed = format!("{old}\n<!-- Written by{mark}<!-- revu 0.5.0 {sum} -->\n");
+    fs::write(&file, &installed).expect("write skill");
+    sandbox.agent(&["comments"]);
+    assert_eq!(fs::read_to_string(&file).expect("read skill"), current);
+
+    let edited = installed.replace("Old", "My");
+    fs::write(&file, &edited).expect("write skill");
+    sandbox.agent(&["comments"]);
+    assert_eq!(fs::read_to_string(&file).expect("read skill"), edited);
+}
+
+#[test]
 fn the_agent_reviews_first_and_the_user_decides() {
     let sandbox = Sandbox::with_changes();
     let changes = sandbox.agent(&["changes"]);
