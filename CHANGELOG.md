@@ -29,6 +29,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A line that goes past the edge of the window is marked there with `›`. It used to
   end without a sign, so a change could hide code behind a long run of spaces.
+- Colors in a repository's `.revu/config.toml` no longer count. A branch that you
+  check out could bring some that made its code invisible. Set `theme`,
+  `transparent_background`, and `[custom_theme]` in your own
+  `~/.config/revu/config.toml`.
+- Without hunk headers, `⋮` marks where a patch leaves lines out. Two distant changes
+  could look like one, and a repository's `.revu/config.toml` can hide the headers.
+- `live_interval_ms` is at most a minute. A repository could make it so long that the
+  status bar said `LIVE` while the view never changed.
 - An accent is no longer left out where the color changes just before it, as after the
   opening quote of a string. Two different strings could look the same.
 

@@ -24,19 +24,41 @@ pub fn mark(model: &mut DiffModel) {
     }
 }
 
-/// The line numbers that a hunk covers, on the old and on the new side.
+/// The line numbers that a hunk covers on the old side.
+fn old_side(hunk: &Hunk) -> Option<Range<usize>> {
+    covered(hunk, parse_hunk_old_start(&hunk.header)?, LineKind::Add)
+}
+
+/// The line numbers that a hunk covers on the new side.
+fn new_side(hunk: &Hunk) -> Option<Range<usize>> {
+    covered(hunk, parse_hunk_new_start(&hunk.header)?, LineKind::Remove)
+}
+
+/// The line numbers on the side that starts at `start` and has no `absent` lines.
+fn covered(hunk: &Hunk, start: usize, absent: LineKind) -> Option<Range<usize>> {
+    let count = hunk.lines.iter().filter(|l| l.kind != absent).count();
+    // A side without lines carries the number of the line above it.
+    let start = start.checked_add(usize::from(count == 0))?;
+    // Lines count from 1. The numbers are the host's word, so check them.
+    (start > 0).then_some(start..start.checked_add(count)?)
+}
+
 fn sides(hunk: &Hunk) -> Option<[Range<usize>; 2]> {
-    let side = |start: usize, absent: LineKind| {
-        let count = hunk.lines.iter().filter(|l| l.kind != absent).count();
-        // A side without lines carries the number of the line above it.
-        let start = start.checked_add(usize::from(count == 0))?;
-        // Lines count from 1. The numbers are the host's word, so check them.
-        (start > 0).then_some(start..start.checked_add(count)?)
+    Some([old_side(hunk)?, new_side(hunk)?])
+}
+
+/// Whether a diff leaves out lines above the `hunk`-th hunk, as patches and the
+/// diffs that git sends to its pager do. Also when its line numbers make no sense.
+pub fn skips_lines_above(file: &FileDiff, hunk: usize) -> bool {
+    let skipped = |side: fn(&Hunk) -> Option<Range<usize>>| {
+        let above = match hunk.checked_sub(1) {
+            Some(previous) => side(&file.hunks[previous])?.end,
+            None => 1,
+        };
+        Some(side(&file.hunks[hunk])?.start != above)
     };
-    Some([
-        side(parse_hunk_old_start(&hunk.header)?, LineKind::Add)?,
-        side(parse_hunk_new_start(&hunk.header)?, LineKind::Remove)?,
-    ])
+    // The diff of a merge only has numbers for the new side.
+    skipped(new_side).unwrap_or(true) || skipped(old_side).unwrap_or(false)
 }
 
 /// The unchanged lines left out above the `hunk`-th hunk, or below the last one
@@ -134,6 +156,29 @@ pub fn fill(file: &mut FileDiff, whole: Vec<DiffLine>) -> Result<Vec<usize>> {
 mod tests {
     use super::*;
     use crate::app::{build_model, whole_file};
+
+    #[test]
+    fn skipped_lines_are_noticed_on_either_side() {
+        let skips = |hunks: &str| -> Vec<bool> {
+            let model = build_model(&format!("--- a/f\n+++ b/f\n{hunks}"));
+            let file = &model.files[0];
+            let hunks = 0..file.hunks.len();
+            hunks.map(|hunk| skips_lines_above(file, hunk)).collect()
+        };
+        let change = "-a\n+b\n";
+        let two = |first, second| skips(&format!("{first}\n{change}{second}\n{change}"));
+        assert_eq!(two("@@ -1 +1 @@", "@@ -2 +2 @@"), [false, false]);
+        assert_eq!(two("@@ -5 +5 @@", "@@ -9 +9 @@"), [true, true]);
+        assert_eq!(two("@@ -1 +1 @@", "@@ -9 +2 @@"), [false, true]);
+        assert_eq!(two("@@ -1 +1 @@", "@@ -2 +9 @@"), [false, true]);
+        assert_eq!(two("@@ -9 +9 @@", "@@ -1 +1 @@"), [true, true]);
+        // New and deleted files, which only have one side.
+        assert_eq!(skips("@@ -0,0 +1 @@\n+a\n"), [false]);
+        assert_eq!(skips("@@ -1 +0,0 @@\n-a\n"), [false]);
+        // Merges, which have no single old side.
+        assert_eq!(skips("@@@ -1 -1 +1 @@@\n--a\n++b\n"), [false]);
+        assert_eq!(skips("@@@ -1 -1 +7 @@@\n--a\n++b\n"), [true]);
+    }
 
     /// `n` lines, of which the diff changes 10 and removes the one after 20.
     fn case(n: usize) -> (DiffModel, String) {

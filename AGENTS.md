@@ -31,7 +31,7 @@ revu is a single Rust binary: a terminal diff/review tool. Data flows
 | `cells.rs` | Draws the rows on screen: wraps or cuts each cell to its width. Every cut gets a mark, so that a long line cannot hide code. |
 | `diff.rs` | Pure unified-diff parser (ANSI-aware, including combined merge diffs and file status/mode headers); text in, `DiffModel` out. |
 | `fold.rs` | Collapsible "N unchanged lines" fold computation, and which folds stay open on a refresh. |
-| `expand.rs` | The unchanged lines that a pull request's diff leaves out: counts them, and puts them in once the file is loaded. |
+| `expand.rs` | The unchanged lines that a diff leaves out: notices them, and for a pull request counts them and puts them in once the file is loaded. |
 | `worddiff.rs` | Intra-line word-level emphasis on modified lines. |
 | `highlight.rs` | syntect syntax highlighting (pure-Rust fancy-regex engine) with `two-face`'s syntax definitions. |
 | `comments.rs` | Comment threads and reviewed marks: anchoring to a diff line, following it across a refresh, plain-text export. `render.rs` shows them; `app.rs` owns the cursor, the prompt, and delivery. |
@@ -47,7 +47,7 @@ revu is a single Rust binary: a terminal diff/review tool. Data flows
 | `live.rs` | Which diff sources can be reloaded, and which refresh live by default. |
 | `osc.rs` | OSC 52 clipboard copy of selected lines and comments. |
 | `theme.rs` | Theme catalog, custom-theme parsing, terminal light/dark detection. |
-| `config.rs` | Layered config (global + repo-local TOML) + CLI overrides. |
+| `config.rs` | Layered config (global + repo-local TOML) + CLI overrides. The repo-local file cannot set colors, because it may be a stranger's. |
 | `state.rs` | View-state (`state.json`) persistence across runs, for what no config file sets. |
 | `pager.rs` | `pager`/`patch` entrypoints; stdin/tty + plain-text pager fallback. |
 | `vcs/mod.rs` | `VcsAdapter` trait + `DiffOptions`. |

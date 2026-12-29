@@ -287,7 +287,7 @@ How to show it, for `diff`, `pr`, `show`, `stash show`, `difftool`, `pager`, and
 | `--mode <MODE>` | Layout: `auto` (split in a wide terminal, else stack), `split`, `stack` (or `unified`), or `vertical` (old above new) |
 | `--line-numbers` / `--no-line-numbers` | Show / hide the line-number gutter |
 | `--wrap` / `--no-wrap` | Wrap long lines / cut them at the edge, marked with `›` |
-| `--hunk-headers` / `--no-hunk-headers` | Show / hide `@@` hunk headers |
+| `--hunk-headers` / `--no-hunk-headers` | Show / hide `@@` hunk headers; without them, `⋮` marks where lines are left out |
 | `--live` / `--no-live` | Refresh the diff by itself / only with `r` |
 | `--comments <FILE>` | Save new comments to `<FILE>` on exit, replacing its contents (empty when there are none) |
 
@@ -368,8 +368,11 @@ and every other program in it set the clipboard.
 ## Configuration
 
 revu reads `~/.config/revu/config.toml`, then `.revu/config.toml` at the root of the
-repository, which wins where both set a key. Flags win over both. Every key is
-optional; these are the defaults:
+repository, which wins where both set a key. Flags win over both. Colors are the
+exception: `theme`, `transparent_background`, and `[custom_theme]` only count in your
+own file, because a repository could make code invisible with them.
+
+Every key is optional; these are the defaults:
 
 ```toml
 theme = "auto"                  # a built-in theme, or "auto": light or dark like your terminal
@@ -379,7 +382,7 @@ wrap_lines = false
 hunk_headers = true
 transparent_background = false  # true: no color behind added and removed lines
 live = true                     # refresh reviews of uncommitted changes by themselves
-live_interval_ms = 1000         # how often to look for changes; at least 250
+live_interval_ms = 1000         # how often to look for changes, from 250 to 60000
 ```
 
 `vcs` is accepted too, but does nothing yet: git is the only system revu supports.
@@ -440,8 +443,7 @@ Colors are written as `#rrggbb`. These can be set in `[custom_theme]`:
 `type`, `constant`, `variable`, `operator`, `punctuation`, `tag`, and `attribute`, or
 any TextMate scope, such as `"storage.type"` for the `fn` and `let` of Rust.
 
-`--theme` replaces `base`, and a repository's `[custom_theme]` replaces yours as a
-whole.
+`--theme` replaces `base`.
 
 ### Environment variables
 

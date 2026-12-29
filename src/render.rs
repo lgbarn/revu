@@ -11,9 +11,7 @@ use crate::tui::style::{Color, Modifier, Style};
 use crate::tui::text::{Line, Span};
 
 use crate::comments::{Comment, Comments, LinePos};
-use crate::diff::{
-    binary_note, revealed, DiffLine, DiffModel, FileDiff, FileStatus, Hunk, LineKind,
-};
+use crate::diff::{binary_note, revealed, DiffLine, DiffModel, FileDiff, FileStatus, LineKind};
 use crate::expand::{self, Gap};
 use crate::fold::{compute_hunk_folds, file_fold_id, gap_id, is_expanded, is_generated, FoldId};
 use crate::highlight::{Highlighter, Paint};
@@ -569,8 +567,7 @@ fn stack_rows(
             // Record where this hunk starts (its header row, or first body row
             // when headers are off) for `{`/`}` navigation.
             hunk_starts.push(out.len());
-            push_hunk_header(&mut out, hunk, opts, theme);
-            push_gap(
+            push_hunk_start(
                 &mut out,
                 &mut fold_bars,
                 file,
@@ -748,6 +745,31 @@ fn stack_rows(
     }
 }
 
+/// What goes above a hunk: its `@@` header, if those are on, and the bar for lines
+/// that were left out. Without either, a mark shows that lines are missing here, or
+/// two distant changes would look like one.
+fn push_hunk_start(
+    out: &mut Vec<Line<'static>>,
+    fold_bars: &mut Vec<(usize, FoldId)>,
+    file: &FileDiff,
+    file_idx: usize,
+    hunk: usize,
+    opts: &RenderOptions,
+    theme: &Theme,
+) {
+    let before = out.len();
+    if opts.hunk_headers {
+        out.push(Line::styled(
+            file.hunks[hunk].header.clone(),
+            Style::default().fg(theme.hunk_header),
+        ));
+    }
+    push_gap(out, fold_bars, file, file_idx, hunk, opts, theme);
+    if out.len() == before && expand::skips_lines_above(file, hunk) {
+        out.push(secondary_line("  ⋮", theme));
+    }
+}
+
 /// The bar for the lines that a pull request's diff leaves out above a hunk, or
 /// below the last one.
 fn push_gap(
@@ -778,13 +800,15 @@ fn fold_bar_line(hidden: usize, expanded: bool, theme: &Theme) -> Line<'static> 
 
 pub fn fold_bar(what: &str, expanded: bool, theme: &Theme) -> Line<'static> {
     let arrow = if expanded { '▲' } else { '▼' };
-    let text = format!("  {arrow} {what}");
-    Line::from(Span::styled(
-        text,
-        Style::default()
-            .fg(theme.gutter)
-            .add_modifier(Modifier::DIM),
-    ))
+    secondary_line(format!("  {arrow} {what}"), theme)
+}
+
+/// A row that is not part of the diff, in the color of the gutter.
+fn secondary_line(text: impl Into<String>, theme: &Theme) -> Line<'static> {
+    let style = Style::default()
+        .fg(theme.gutter)
+        .add_modifier(Modifier::DIM);
+    Line::from(Span::styled(text.into(), style))
 }
 
 /// Emit the generated-file collapse bar for `file` when it is generated,
@@ -876,8 +900,7 @@ fn split_rows(
                 break;
             }
             hunk_starts.push(out.len());
-            push_hunk_header(&mut out, hunk, opts, theme);
-            push_gap(
+            push_hunk_start(
                 &mut out,
                 &mut fold_bars,
                 file,
@@ -1073,8 +1096,7 @@ fn vertical_rows(
                 break;
             }
             hunk_starts.push(out.len());
-            push_hunk_header(&mut out, hunk, opts, theme);
-            push_gap(
+            push_hunk_start(
                 &mut out,
                 &mut fold_bars,
                 file,
@@ -1142,12 +1164,7 @@ fn vertical_rows(
                     && !(opts.context_collapsed && dl.kind == LineKind::Context)
             });
             if old_emitted > 0 && new_nonempty {
-                out.push(Line::from(Span::styled(
-                    "─".repeat(full_w),
-                    Style::default()
-                        .fg(theme.gutter)
-                        .add_modifier(Modifier::DIM),
-                )));
+                out.push(secondary_line("─".repeat(full_w), theme));
             }
             // New block: context + adds, numbered on the new side.
             for (i, dl) in hunk.lines.iter().enumerate() {
@@ -1528,22 +1545,6 @@ fn file_note(file: &FileDiff) -> Option<String> {
     (!notes.is_empty()).then(|| format!("({})", notes.join(", ")))
 }
 
-/// Emit a hunk's `@@` header line when hunk headers are enabled. Shared by both
-/// layouts.
-fn push_hunk_header(
-    out: &mut Vec<Line<'static>>,
-    hunk: &Hunk,
-    opts: &RenderOptions,
-    theme: &Theme,
-) {
-    if opts.hunk_headers {
-        out.push(Line::from(Span::styled(
-            hunk.header.clone(),
-            Style::default().fg(theme.hunk_header),
-        )));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -1710,6 +1711,46 @@ diff --git a/x.txt b/x.txt
             !text.iter().any(|l| l.starts_with("@@")),
             "hunk header leaked: {text:?}"
         );
+    }
+
+    #[test]
+    fn left_out_lines_show_without_hunk_headers() {
+        let hunk = |line| format!("@@ -{line} +{line} @@\n-old {line}\n+new {line}\n");
+        let hunks = [1, 2, 90].map(hunk).concat();
+        let mut model = parse_unified_diff(&format!("--- a/f\n+++ b/f\n{hunks}"));
+        let rows = |model: &DiffModel, mode| {
+            let opts = RenderOptions {
+                hunk_headers: false,
+                line_numbers: false,
+                mode,
+                ..RenderOptions::default()
+            };
+            let lines = render_lines(model, &Highlighter::new(), &Theme::default(), &opts, 60);
+            let first = |line: &Line| {
+                line.to_string()
+                    .split('│')
+                    .next()
+                    .unwrap()
+                    .trim()
+                    .to_string()
+            };
+            lines.iter().map(first).collect::<Vec<_>>()
+        };
+        for mode in [LayoutMode::Stack, LayoutMode::Split, LayoutMode::Vertical] {
+            let rows = rows(&model, mode);
+            let marks: Vec<usize> = (0..rows.len()).filter(|&row| rows[row] == "⋮").collect();
+            assert_eq!(marks.len(), 1, "{rows:?}");
+            assert_eq!(rows[marks[0] + 1], "-old 90", "{rows:?}");
+        }
+
+        // In a pull request, the bar that opens the lines says it already.
+        expand::mark(&mut model);
+        let rows = rows(&model, LayoutMode::Stack);
+        assert!(
+            rows.contains(&"▼ 87 unchanged lines".to_string()),
+            "{rows:?}"
+        );
+        assert!(!rows.contains(&"⋮".to_string()), "{rows:?}");
     }
 
     #[test]

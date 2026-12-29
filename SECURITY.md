@@ -67,7 +67,8 @@ The security-relevant surfaces are:
   shell is a valid report.
 - **Reading repo-local configuration** (`.revu/config.toml`) from a possibly
   untrusted cloned repository. Config is data only; any path that turns config
-  into code execution or a traversal write is a valid report.
+  into code execution or a traversal write is a valid report. So is a setting there
+  that hides part of a change without revu saying so. Colors in it are ignored.
 
 Out of scope: vulnerabilities in `git` itself, in your terminal emulator, or in
 a `$PAGER`/`$EDITOR` you configured.
