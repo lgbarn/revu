@@ -3,11 +3,10 @@
 //! The interactive toggles survive across runs by being saved to
 //! `~/.config/revu/state.json` (XDG-honored) on quit and reloaded on startup.
 //!
-//! Precedence: the resolved [`Config`](crate::config::Config) provides the
-//! initial toggle defaults; if a `state.json` is present it OVERRIDES those
-//! defaults (the user's last session wins). A missing or malformed file is not
-//! an error — startup falls back to the config-derived defaults rather than
-//! crashing.
+//! Precedence: what a config file or a flag sets wins; `state.json` decides the
+//! rest, over the built-in defaults. A setting from a config file is not saved
+//! either ([`SetInFile`]). A missing or malformed file is not an error: startup
+//! falls back to the defaults rather than crashing.
 
 use std::fs;
 use std::io::Write;
@@ -15,12 +14,12 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::config_dir;
+use crate::config::{config_dir, SetInFile};
 
 /// The persisted display toggles. Defaults mirror the config defaults so a
 /// fresh install (no `state.json`) behaves identically whether or not the file
 /// exists yet.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewState {
     pub line_numbers: bool,
     pub wrap_lines: bool,
@@ -63,11 +62,27 @@ impl ViewState {
     /// Write the state to `state.json`, creating the config directory if needed.
     /// Best-effort: a write failure is reported to the caller but never aborts
     /// the review session.
-    pub fn save(&self) -> std::io::Result<()> {
+    pub fn save(self, set_in_file: SetInFile) -> std::io::Result<()> {
         let Some(path) = state_path() else {
             return Ok(());
         };
-        self.save_to(&path)
+        let saved = ViewState::load().unwrap_or_default();
+        self.keep_saved(saved, set_in_file).save_to(&path)
+    }
+
+    /// Leave what a config file sets as it is in `saved`. Otherwise one
+    /// repository's `.revu/config.toml` would change the view of all the others.
+    fn keep_saved(mut self, saved: ViewState, set_in_file: SetInFile) -> ViewState {
+        if set_in_file.line_numbers {
+            self.line_numbers = saved.line_numbers;
+        }
+        if set_in_file.wrap_lines {
+            self.wrap_lines = saved.wrap_lines;
+        }
+        if set_in_file.hunk_headers {
+            self.hunk_headers = saved.hunk_headers;
+        }
+        self
     }
 
     fn save_to(&self, path: &Path) -> std::io::Result<()> {
@@ -121,6 +136,36 @@ mod tests {
             ViewState::default()
         );
         assert!(ViewState::parse_json("not json at all").is_none());
+    }
+
+    #[test]
+    fn what_a_config_file_sets_is_not_saved() {
+        let saved = ViewState {
+            line_numbers: false,
+            wrap_lines: false,
+            hunk_headers: false,
+            context_collapsed: false,
+        };
+        let shown = ViewState {
+            line_numbers: true,
+            wrap_lines: true,
+            hunk_headers: true,
+            context_collapsed: true,
+        };
+        let save = |line_numbers, wrap_lines, hunk_headers| {
+            let set_in_file = SetInFile {
+                line_numbers,
+                wrap_lines,
+                hunk_headers,
+            };
+            let state = shown.keep_saved(saved, set_in_file);
+            assert!(state.context_collapsed, "no config key sets this");
+            (state.line_numbers, state.wrap_lines, state.hunk_headers)
+        };
+        assert_eq!(save(false, false, false), (true, true, true));
+        assert_eq!(save(true, false, false), (false, true, true));
+        assert_eq!(save(false, true, false), (true, false, true));
+        assert_eq!(save(false, false, true), (true, true, false));
     }
 
     #[test]

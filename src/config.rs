@@ -1,6 +1,7 @@
 //! Effective configuration resolved from layered TOML + CLI overrides.
 //!
-//! Precedence (lowest to highest): built-in defaults < global
+//! Precedence (lowest to highest): built-in defaults < the view saved by the last
+//! review (applied by the caller, see [`crate::state`]) < global
 //! `~/.config/revu/config.toml` < repo-local `.revu/config.toml` < CLI flags.
 //! The TOML keys are `theme`, `mode`, `vcs`, `line_numbers`, `wrap_lines`,
 //! `hunk_headers`, `transparent_background`, `live`, `live_interval_ms`, and
@@ -26,9 +27,6 @@ pub const DEFAULT_LIVE_INTERVAL_MS: u64 = 1000;
 pub const MIN_LIVE_INTERVAL_MS: u64 = 250;
 
 /// Fully-resolved configuration the rest of the app consumes.
-///
-/// A saved `state.json` ([`crate::state`]) overrides `line_numbers`, `wrap_lines`,
-/// and `hunk_headers`, except where a flag set them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     /// Color theme name: `auto` or one of [`crate::theme::catalog`]. Default "auto".
@@ -55,6 +53,18 @@ pub struct Config {
     /// Live auto-refresh cadence in milliseconds. Default
     /// [`DEFAULT_LIVE_INTERVAL_MS`].
     pub live_interval_ms: u64,
+    /// Which of the settings that revu remembers a config file sets.
+    pub set_in_file: SetInFile,
+}
+
+/// Which of the settings that revu remembers from the last review
+/// ([`crate::state`]) a config file sets. Those start as written there every time:
+/// the remembered value is neither used nor replaced.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SetInFile {
+    pub line_numbers: bool,
+    pub wrap_lines: bool,
+    pub hunk_headers: bool,
 }
 
 impl Default for Config {
@@ -70,6 +80,7 @@ impl Default for Config {
             custom_theme: None,
             live: true,
             live_interval_ms: DEFAULT_LIVE_INTERVAL_MS,
+            set_in_file: SetInFile::default(),
         }
     }
 }
@@ -198,12 +209,15 @@ fn apply_partial(cfg: &mut Config, p: PartialConfig) {
     }
     if let Some(v) = p.line_numbers {
         cfg.line_numbers = v;
+        cfg.set_in_file.line_numbers = true;
     }
     if let Some(v) = p.wrap_lines {
         cfg.wrap_lines = v;
+        cfg.set_in_file.wrap_lines = true;
     }
     if let Some(v) = p.hunk_headers {
         cfg.hunk_headers = v;
+        cfg.set_in_file.hunk_headers = true;
     }
     if let Some(v) = p.transparent_background {
         cfg.transparent_background = v;
@@ -370,6 +384,24 @@ mod tests {
         // repo flips line_numbers back on; wrap_lines (global-only) stays false.
         assert!(cfg.line_numbers);
         assert!(!cfg.wrap_lines);
+    }
+
+    #[test]
+    fn settings_from_either_file_count_as_set_there_but_flags_do_not() {
+        let global = "line_numbers = true\n";
+        let repo = "wrap_lines = false\n";
+        let overrides = ConfigOverrides {
+            hunk_headers: Some(false),
+            ..Default::default()
+        };
+        let cfg = resolve(Some(global), Some(repo), &overrides).unwrap();
+        // Both files repeat the default, which counts too.
+        let expected = SetInFile {
+            line_numbers: true,
+            wrap_lines: true,
+            hunk_headers: false,
+        };
+        assert_eq!(cfg.set_in_file, expected);
     }
 
     #[test]

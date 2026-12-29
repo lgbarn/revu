@@ -9,9 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `line_numbers`, `wrap_lines`, and `hunk_headers` in `config.toml` apply to every
+  review. They used to stop counting after the first one, because the view that revu
+  saves when you quit won over them. Leave a setting out to have revu remember it, as
+  before.
 - The README covers every command, flag, key, setting, and environment variable, and
-  how to set up `git difftool`. It also says which view settings revu remembers, and
-  that they win over `config.toml`.
+  how to set up `git difftool`. It also says which view settings revu remembers.
 
 ### Fixed
 
