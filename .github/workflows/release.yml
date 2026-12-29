@@ -9,12 +9,19 @@ permissions:
   contents: read
 
 jobs:
+  # Every CI check, run on the tagged commit. All the jobs below depend on it, so
+  # a failure publishes nothing: no GitHub Release, binaries, or Homebrew update.
+  ci:
+    name: ci
+    uses: ./.github/workflows/ci.yml
+
   # Create the GitHub Release for the tag up front. The per-target upload jobs
   # run in parallel and each tried to create the release, racing and failing
   # with "release not found"; creating it here once (idempotently) gives them a
   # release to attach assets to.
   create-release:
     name: create-release
+    needs: ci
     runs-on: ubuntu-latest
     permissions:
       contents: write
