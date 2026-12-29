@@ -32,7 +32,7 @@ use crate::diff::{
     LineKind,
 };
 use crate::expand;
-use crate::fold::{file_fold_id, file_folds, fold_at_cursor, gap_hunk, FoldId};
+use crate::fold::{file_fold_id, file_folds, fold_at_cursor, gap_hunk, stay_open, FoldId};
 use crate::forge::{Forge, PullRequest, Verdict};
 use crate::highlight::Highlighter;
 use crate::live::DiffSource;
@@ -654,8 +654,11 @@ fn toggle_fold(
 
 const LOADING: &str = " loading… ";
 
-/// Carry expanded folds over to a refreshed model. Fold ids hold a file index,
-/// so a file added or removed above would otherwise open folds in another file.
+/// How long a live refresh may look for the opened folds. Keys wait meanwhile.
+const FOLLOW_FOLDS: Duration = Duration::from_millis(100);
+
+/// Carry expanded folds over to a refreshed model, in which a file may have another
+/// index and other folds.
 fn remap_folds(expanded: &HashSet<FoldId>, old: &DiffModel, new: &DiffModel) -> HashSet<FoldId> {
     let new_index: HashMap<&str, usize> = new
         .files
@@ -663,17 +666,20 @@ fn remap_folds(expanded: &HashSet<FoldId>, old: &DiffModel, new: &DiffModel) -> 
         .enumerate()
         .map(|(index, file)| (file.path.as_str(), index))
         .collect();
-    expanded
-        .iter()
-        .filter_map(|id| {
-            if id.file == overview::PANEL {
-                return Some(*id);
-            }
-            let path = old.files.get(id.file)?.path.as_str();
-            let file = *new_index.get(path)?;
-            Some(FoldId { file, ..*id })
-        })
-        .collect()
+    let in_panel = |id: &&FoldId| id.file == overview::PANEL;
+    let mut open: HashSet<FoldId> = expanded.iter().filter(in_panel).copied().collect();
+    let files: HashSet<usize> = expanded.iter().map(|id| id.file).collect();
+    let deadline = Instant::now() + FOLLOW_FOLDS;
+    for before in files {
+        let Some(file) = old.files.get(before) else {
+            continue;
+        };
+        if let Some(&after) = new_index.get(file.path.as_str()) {
+            let (before, after) = ((before, file), (after, &new.files[after]));
+            open.extend(stay_open(expanded, before, after, deadline));
+        }
+    }
+    open
 }
 
 #[derive(Debug, Default)]
@@ -4023,21 +4029,96 @@ index 5555555..6666666 100644
         assert_eq!(sidebar_file_at(3, 5, 0, 2), None);
     }
 
-    #[test]
-    fn expanded_folds_follow_their_file_across_a_refresh() {
-        let diff = |paths: &[&str]| {
-            let text: String = paths
-                .iter()
-                .map(|p| {
-                    format!("diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1 +1 @@\n-a\n+b\n")
-                })
-                .collect();
-            parse_unified_diff_colored(&text)
+    /// The diff of files given as path, old text, and new text. It has the whole
+    /// files, like the diffs of local changes.
+    fn local_diff(files: &[(&str, &str, &str)]) -> DiffModel {
+        let diff = |(path, old, new): &(&str, &str, &str)| {
+            let changes = similar::TextDiff::from_lines(*old, *new);
+            let (a, b) = (format!("a/{path}"), format!("b/{path}"));
+            let mut hunks = changes.unified_diff();
+            let hunks = hunks.context_radius(100_000).header(&a, &b);
+            format!("diff --git {a} {b}\n{hunks}")
         };
-        let expanded = HashSet::from([FoldId { file: 0, index: 4 }, FoldId { file: 1, index: 7 }]);
-        // `a` is gone and `new` was added above `b`.
-        let remapped = remap_folds(&expanded, &diff(&["a", "b"]), &diff(&["n1", "n2", "b"]));
-        assert_eq!(remapped, HashSet::from([FoldId { file: 2, index: 7 }]));
+        build_model(&files.iter().map(diff).collect::<String>())
+    }
+
+    /// `line 1` to `line 100`, some of them changed, below `added` new lines.
+    fn hundred_lines(added: usize, changed: &[usize]) -> String {
+        let line = |n| match changed.contains(&n) {
+            true => format!("changed {n}\n"),
+            false => format!("line {n}\n"),
+        };
+        let new = (1..=added).map(|n| format!("new {n}\n"));
+        new.chain((1..=100).map(line)).collect()
+    }
+
+    /// The fold that a line is in.
+    fn fold_over(model: &DiffModel, file: usize, text: &str) -> FoldId {
+        let hunks = &model.files[file].hunks;
+        let mut folds = file_folds(hunks, file).into_iter();
+        let fold = folds.find(|(hunk, fold)| {
+            let mut lines = hunks[*hunk].lines[fold.start..fold.end].iter();
+            lines.any(|line| line.content == text)
+        });
+        fold.unwrap_or_else(|| panic!("{text} is in no fold")).1.id
+    }
+
+    #[test]
+    fn opened_folds_follow_their_lines_across_a_refresh() {
+        // A version of the file, as the arguments of `hundred_lines`.
+        type Version<'a> = (usize, &'a [usize]);
+        // Open the fold of line 45, refresh, and see which of `lines` are open.
+        let open = |before: [Version; 2], after: [Version; 2], lines: &[usize]| -> Vec<usize> {
+            let [before, after] = [before, after].map(|sides| {
+                let [old, new] = sides.map(|(added, changed)| hundred_lines(added, changed));
+                local_diff(&[("a", &old, &new)])
+            });
+            let opened = HashSet::from([fold_over(&before, 0, "line 45")]);
+            let folds = remap_folds(&opened, &before, &after);
+            let is_open = |n: &usize| folds.contains(&fold_over(&after, 0, &format!("line {n}")));
+            lines.iter().copied().filter(is_open).collect()
+        };
+        let head = (0, &[][..]);
+        let before = [head, (0, &[30, 60])];
+
+        // A change above it, which adds a fold there and moves its lines down.
+        let after = [head, (20, &[10, 30, 60])];
+        assert_eq!(open(before, after, &[5, 20, 45, 80]), [45]);
+        // Changes in it: every part of it stays open.
+        let after = [head, (0, &[30, 40, 50, 60])];
+        assert_eq!(open(before, after, &[20, 35, 45, 55, 80]), [35, 45, 55]);
+        // The change above it was undone, so it now reaches up to the top.
+        let after = [head, (0, &[60])];
+        assert_eq!(open(before, after, &[10, 80]), [10]);
+
+        // The changes above it were staged, so now the old side has them too.
+        let before = [head, (20, &[30, 60])];
+        let after = [(20, &[30][..]), (20, &[30, 60])];
+        assert_eq!(open(before, after, &[45, 80]), [45]);
+        // Both sides changed at once.
+        let after = [(5, &[20][..]), (10, &[10, 20, 30, 60])];
+        assert_eq!(open(before, after, &[4, 45, 80]), [45]);
+    }
+
+    #[test]
+    fn opened_folds_follow_their_file_across_a_refresh() {
+        let (old, new) = (hundred_lines(0, &[]), hundred_lines(0, &[50]));
+        let diff = |paths: &[&str]| {
+            let files: Vec<_> = paths.iter().map(|path| (*path, &*old, &*new)).collect();
+            local_diff(&files)
+        };
+        let before = diff(&["a", "b", "Cargo.lock"]);
+        let opened = HashSet::from([
+            fold_over(&before, 0, "line 20"),
+            fold_over(&before, 1, "line 80"),
+            file_fold_id(2),
+        ]);
+        // `a` is gone and two files were added above `b`.
+        let after = diff(&["n1", "n2", "b", "Cargo.lock"]);
+        assert_eq!(
+            remap_folds(&opened, &before, &after),
+            HashSet::from([fold_over(&after, 2, "line 80"), file_fold_id(3)])
+        );
     }
 
     #[test]

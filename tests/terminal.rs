@@ -577,6 +577,32 @@ fn folds_answer_to_the_click_or_key_on_them() {
 }
 
 #[test]
+fn an_opened_fold_stays_open_across_live_refresh() {
+    let sandbox = Sandbox::with_changes();
+    let config = sandbox.root.path().join("home/revu/config.toml");
+    fs::write(config, "live_interval_ms = 250\n").expect("write config");
+    let mut revu = sandbox.revu(&["diff", "--mode", "stack", "--", "beta.txt"]);
+    let screen = revu.wait_for("file 1/1");
+    // Two folds, around the change on line 30. Open the second.
+    let bars = (0..ROWS).zip(screen.lines());
+    let last = bars
+        .filter(|(_, line)| line.contains("unchanged lines"))
+        .last();
+    let (row, _) = last.expect("a fold");
+    revu.mouse(0, 60, row, 'M');
+    revu.mouse(0, 60, row, 'm');
+    revu.wait_for("beta line 40");
+
+    // A change above adds a fold there. It must not open instead.
+    let beta = sandbox.read("work/beta.txt");
+    sandbox.write("beta.txt", &beta.replace("beta line 10\n", "beta edited\n"));
+    let screen = revu.wait_for("beta edited");
+    assert!(screen.contains("beta line 40"), "{screen}");
+    assert!(!screen.contains("beta line 20"), "{screen}");
+    revu.quit();
+}
+
+#[test]
 fn show_reviews_the_named_commit_or_head() {
     let sandbox = Sandbox::with_changes();
     sandbox.git(&["commit", "-qam", "Second commit"]);
