@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-29
+
 ### Security
 
 - A diff can no longer make revu show other code than it contains. Control
@@ -241,7 +243,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   detection; configuration via `~/.config/revu/config.toml` and a repo-local
   `.revu/config.toml`. No telemetry and zero network calls.
 
-[Unreleased]: https://github.com/lgbarn/revu/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/lgbarn/revu/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/lgbarn/revu/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/lgbarn/revu/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/lgbarn/revu/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/lgbarn/revu/compare/v0.3.1...v0.4.0
