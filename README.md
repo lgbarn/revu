@@ -29,8 +29,8 @@ trust:
   that you are signed in with.
 - **Nothing hidden**: characters that could disguise code are spelled out, such as
   `<U+202E>`, and a line that goes past the edge of the window is marked there. If a
-  repository makes git treat source code as binary, revu shows it anyway, or warns you
-  where it cannot.
+  repository makes git treat source code as binary or ignore a submodule, revu shows
+  the change anyway, or warns you where it cannot.
 
 ## Features
 
@@ -135,6 +135,11 @@ A review of uncommitted changes refreshes by itself while files change. So does 
 of two files, once you press `L` or pass `--live`. For everything else, `r` loads
 the diff again.
 
+A submodule is one entry, with its old and new commit, and so is a new folder that is a
+git repository of its own. To see their files, run revu inside them. `.gitmodules` can
+tell git to ignore changes to a submodule, but revu shows them, unless your own
+`diff.ignoreSubmodules` says otherwise.
+
 ### Use as git's pager
 
 ```sh
@@ -146,6 +151,9 @@ Output that is not a diff, such as `git log --oneline`, goes to `$REVU_TEXT_PAGE
 else `$PAGER`, else `less -R`. If a command still opens in another pager, your git
 config has a `pager.diff`, `pager.show`, or `pager.log` for it, which wins over
 `core.pager`.
+
+Here revu shows what git prints. That has no untracked files, and no submodules that
+`.gitmodules` tells git to ignore. `revu diff` has both.
 
 ### Use with `git difftool`
 

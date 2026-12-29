@@ -11,7 +11,9 @@ use crate::tui::style::{Color, Modifier, Style};
 use crate::tui::text::{Line, Span};
 
 use crate::comments::{Comment, Comments, LinePos};
-use crate::diff::{binary_note, shown_path, DiffLine, DiffModel, FileDiff, FileStatus, LineKind};
+use crate::diff::{
+    contents_note, shown_path, DiffLine, DiffModel, FileDiff, FileKind, FileStatus, LineKind,
+};
 use crate::expand::{self, Gap};
 use crate::fold::{compute_hunk_folds, file_fold_id, gap_id, is_expanded, is_generated, FoldId};
 use crate::highlight::{Highlighter, Paint};
@@ -1503,7 +1505,7 @@ fn push_file_header(out: &mut Vec<Line<'static>>, file: &FileDiff, theme: &Theme
         header.push(Span::styled(note, Style::default().fg(theme.gutter)));
     }
     out.push(Line::from(header));
-    if let Some(note) = binary_note(file) {
+    if let Some(note) = contents_note(file) {
         // Git's word is what the reader expects of an image, and news elsewhere.
         let color = if note.starts_with("(WARNING") {
             theme.remove
@@ -1520,8 +1522,19 @@ fn push_file_header(out: &mut Vec<Line<'static>>, file: &FileDiff, theme: &Theme
 fn file_note(file: &FileDiff) -> Option<String> {
     let mut notes: Vec<String> = Vec::new();
     match file.meta.status {
+        // The path that a link leads to would pass for the text of a file.
+        FileStatus::Modified if file.meta.kind == FileKind::SymbolicLink => {
+            notes.push("symbolic link".to_string());
+        }
         FileStatus::Modified => {}
-        FileStatus::Added => notes.push("new file".to_string()),
+        FileStatus::Added => notes.push(
+            match file.meta.kind {
+                FileKind::File => "new file",
+                FileKind::SymbolicLink => "new symbolic link",
+                FileKind::Repository => "new repository",
+            }
+            .to_string(),
+        ),
         FileStatus::Deleted => notes.push("deleted".to_string()),
         FileStatus::Renamed => notes.push("renamed".to_string()),
         FileStatus::Copied => notes.push("copied".to_string()),
@@ -2324,6 +2337,23 @@ diff --git a/u.txt b/u.txt
         let row = row.to_string();
         assert!(row.contains("-        wide") && row.contains("+        new"));
         assert_eq!(row.matches("10000").count(), 2);
+    }
+
+    #[test]
+    fn a_header_says_what_a_path_is() {
+        for (header, note) in [
+            ("new file mode 100644", "(new file)"),
+            ("new file mode 120000", "(new symbolic link)"),
+            ("index 1..2 120000", "(symbolic link)"),
+            ("new file mode 160000", "(new repository)"),
+            ("deleted file mode 120000", "(deleted)"),
+            ("old mode 100644\nnew mode 100755", "(mode 100644 → 100755)"),
+        ] {
+            let model = parse_unified_diff(&format!("diff --git a/x b/x\n{header}\n"));
+            let (highlighter, opts) = (Highlighter::new(), RenderOptions::default());
+            let rows = render_lines(&model, &highlighter, &Theme::default(), &opts, 80);
+            assert_eq!(rows[0].to_string(), format!("── x {note}"));
+        }
     }
 
     #[test]

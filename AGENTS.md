@@ -51,7 +51,7 @@ revu is a single Rust binary: a terminal diff/review tool. Data flows
 | `state.rs` | View-state (`state.json`) persistence across runs, for what no config file sets. |
 | `pager.rs` | `pager`/`patch` entrypoints; stdin/tty + plain-text pager fallback. |
 | `vcs/mod.rs` | `VcsAdapter` trait + `DiffOptions`. |
-| `vcs/git.rs` | Git implementation (shells out via argv, never a shell). `patch_args` pins the output format so the user's git config cannot change it. |
+| `vcs/git.rs` | Git implementation (shells out via argv, never a shell). `patch_args` pins the output format so the user's git config cannot change it. Adds what git leaves out: new files, new links to folders, and repositories in the repository. |
 | `vcs/uncover.rs` | Puts back the text of files that git calls binary but a person can read. |
 | `tui.rs` | The parts of ratatui that revu uses, from its smaller crates. |
 

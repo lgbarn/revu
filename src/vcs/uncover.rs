@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use crate::diff::{parse_unified_diff_colored, strip_sgr, FileDiff};
 
 /// Largest version of a file that is looked into. Beyond it, the reviewer reads
-/// that the contents are hidden (see [`crate::diff::binary_note`]).
+/// that the contents are hidden (see [`crate::diff::contents_note`]).
 const FILE_MAX: u64 = 2 * 1024 * 1024;
 /// Most that is looked into at once.
 const TOTAL_MAX: u64 = 16 * 1024 * 1024;

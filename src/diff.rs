@@ -62,11 +62,33 @@ impl FileStatus {
     }
 }
 
+/// What a path is, which git tells with its mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileKind {
+    #[default]
+    File,
+    SymbolicLink,
+    /// A git repository of its own, such as a submodule. The diff names its commits
+    /// at most.
+    Repository,
+}
+
+impl FileKind {
+    fn from_mode(mode: &str) -> Self {
+        match mode {
+            "120000" => Self::SymbolicLink,
+            "160000" => Self::Repository,
+            _ => Self::File,
+        }
+    }
+}
+
 /// File-level facts from git's extended headers. A pure rename or a mode change
 /// has no hunks, so without these it would render as an unexplained empty file.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FileMeta {
     pub status: FileStatus,
+    pub kind: FileKind,
     /// The path before a rename or copy.
     pub old_path: Option<String>,
     pub old_mode: Option<String>,
@@ -346,12 +368,18 @@ fn build_model<I: Iterator<Item = (String, bool)>>(lines: I) -> DiffModel {
 /// Record a git extended header line (`new file mode`, `rename from`, ...).
 /// Lines with no file-level meaning (`similarity`) are ignored.
 fn parse_extended_header(line: &str, meta: &mut FileMeta) {
-    if line.starts_with("new file mode ") {
+    if let Some(mode) = line.strip_prefix("new file mode ") {
         meta.status = FileStatus::Added;
-    } else if line.starts_with("deleted file mode ") {
+        meta.kind = FileKind::from_mode(mode);
+    } else if let Some(mode) = line.strip_prefix("deleted file mode ") {
         meta.status = FileStatus::Deleted;
+        meta.kind = FileKind::from_mode(mode);
     } else if let Some(ids) = line.strip_prefix("index ") {
         meta.index = Some(ids.to_string());
+        // The mode is here if it stays the same.
+        if let Some((_, mode)) = ids.split_once(' ') {
+            meta.kind = FileKind::from_mode(mode);
+        }
     } else if let Some(mode) = line.strip_prefix("old mode ") {
         meta.old_mode = Some(mode.to_string());
     } else if let Some(mode) = line.strip_prefix("new mode ") {
@@ -408,9 +436,9 @@ fn parse_range_count(range: &str, prefix: char) -> Option<usize> {
     }
 }
 
-/// What to tell the reviewer about a file that git calls binary. The author of a
-/// change can make git say so, to hide code from the diff.
-pub fn binary_note(file: &FileDiff) -> Option<&'static str> {
+/// What to tell the reviewer when the diff does not have a file's contents. The
+/// author of a change can make git call a file binary, to hide code from the diff.
+pub fn contents_note(file: &FileDiff) -> Option<&'static str> {
     const USUAL: &[&str] = &[
         "7z", "a", "avi", "avif", "bin", "bmp", "br", "bz2", "class", "db", "dll", "doc", "docx",
         "dylib", "eot", "exe", "flac", "gif", "gz", "heic", "icns", "ico", "jar", "jpeg", "jpg",
@@ -418,6 +446,9 @@ pub fn binary_note(file: &FileDiff) -> Option<&'static str> {
         "ppt", "pptx", "psd", "pyc", "so", "sqlite", "sqlite3", "tar", "tgz", "tif", "tiff", "ttf",
         "wasm", "wav", "webm", "webp", "woff", "woff2", "xls", "xlsx", "xz", "zip", "zst",
     ];
+    if file.meta.kind == FileKind::Repository {
+        return Some("(a git repository of its own: its files are not shown here)");
+    }
     if !file.binary {
         return None;
     }
@@ -574,12 +605,20 @@ fn flush_hunk(file: &mut Option<FileDiff>, hunk: &mut Option<Hunk>) {
 }
 
 /// Extract the new-side path from the remainder of a `diff --git a/x b/x` line.
-/// This line is ambiguous for paths with spaces (no delimiter between the two
-/// sides), so it is only an initial guess: [`build_model`] overrides it with the
-/// unambiguous single-path `--- a/x` / `+++ b/x` header lines whenever they are
-/// present (every file with content changes has them). Handles git's C-quoting
+/// Unless the file was renamed, both sides are equal, so the new one starts in the
+/// middle, whatever the path contains. For a renamed file this is only a guess, and
+/// [`build_model`] takes the path from the lines that follow. Handles git's C-quoting
 /// for the quoted form `diff --git "a/p" "b/p"`.
 fn parse_diff_git_path(rest: &str) -> ParsedPath {
+    let middle = rest.len() / 2;
+    let new = rest.get(middle..).and_then(|new| new.strip_prefix(' '));
+    let sides = rest.get(..middle).zip(new);
+    let paths = sides.map(|(old, new)| (parse_path_token(old, true), parse_path_token(new, true)));
+    if let Some((Some(old), Some(new))) = paths {
+        if old.bytes == new.bytes {
+            return new;
+        }
+    }
     if let Some(inner) = rest.strip_prefix('"') {
         // Quoted form: the new side is the second quoted token. Find the close
         // of the first quote (respecting `\"`), then parse the second quote.
@@ -804,7 +843,7 @@ Binary files a/img.png and b/img.png differ
             let text = format!(
                 "diff --git a/{path} b/{path}\nindex 1..2\nBinary files a/{path} and b/{path} differ\n{rest}"
             );
-            binary_note(&parse_unified_diff(&text).files[0]).unwrap()
+            contents_note(&parse_unified_diff(&text).files[0]).unwrap()
         };
         assert_eq!(note("img/logo.PNG", ""), "(binary file differs)");
         for path in ["src/main.rs", "Makefile", "png", "a.png/run"] {
@@ -812,6 +851,28 @@ Binary files a/img.png and b/img.png differ
         }
         let body = "--- a/a.rs\n+++ b/a.rs\n@@ -0,0 +1 @@\n+x\n";
         assert!(note("a.rs", body).contains("it is text"));
+    }
+
+    #[test]
+    fn a_mode_tells_links_and_repositories_from_files() {
+        let kind = |header: &str| {
+            let text = format!("diff --git a/x b/x\n{header}\n");
+            let file = parse_unified_diff(&text).files.remove(0);
+            (file.meta.kind, contents_note(&file).is_some())
+        };
+        let (link, repository) = (FileKind::SymbolicLink, FileKind::Repository);
+        for (mode, expected) in [
+            ("100755", (FileKind::File, false)),
+            ("120000", (link, false)),
+            ("160000", (repository, true)),
+        ] {
+            assert_eq!(kind(&format!("new file mode {mode}\nindex 0..1")), expected);
+            assert_eq!(
+                kind(&format!("deleted file mode {mode}\nindex 1..0")),
+                expected
+            );
+            assert_eq!(kind(&format!("index 1..2 {mode}")), expected);
+        }
     }
 
     #[test]
@@ -848,6 +909,20 @@ diff --git a/gone file b/gone file
 -a
 ";
         assert_eq!(parse_unified_diff(deleted).files[0].path, "gone file");
+
+        // An empty, binary, or merely executable file has nothing but this line.
+        for (names, path) in [
+            (
+                "a/my dir/my logo.png b/my dir/my logo.png",
+                "my dir/my logo.png",
+            ),
+            ("a/x b/x b/x b/x", "x b/x"),
+            (r#""a/x\"b/\303\251" "b/x\"b/\303\251""#, "x\"b/é"),
+            ("a/x b/x", "x"),
+        ] {
+            let text = format!("diff --git {names}\nnew file mode 100644\nindex 0..1\n");
+            assert_eq!(parse_unified_diff(&text).files[0].path, path);
+        }
 
         let non_utf8 = "diff --git \"a/bad\\377\" \"b/bad\\377\"\n--- \"a/bad\\377\"\n+++ \"b/bad\\377\"\n@@ -1 +1 @@\n-a\n+b\n";
         let file = &parse_unified_diff(non_utf8).files[0];

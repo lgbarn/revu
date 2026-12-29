@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In the split and vertical layouts, `w`, `Left` / `Right`, search, and copying reach
   the end of long lines. These layouts used to drop what did not fit.
 - A search scrolls sideways when its match is out of view.
+- A file with a space in its name shows all of it when the file is empty, binary, or
+  only changed its mode. It used to show the last word.
+- Symbolic links are labeled as such, and so are new repositories in the repository.
 - `revu difftool --help` says what its last argument is for.
 
 ### Security
@@ -35,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   check out could bring some that made its code invisible. Set `theme`,
   `transparent_background`, and `[custom_theme]` in your own
   `~/.config/revu/config.toml`.
+- Changes to a submodule show, also when the repository's `.gitmodules` tells git to
+  ignore them. Your own `diff.ignoreSubmodules` still counts.
+- A new folder that is a git repository of its own shows, and so do a new link to a
+  folder and the contents of a new file named `-`. Git leaves all three out of a diff.
 - Without hunk headers, `⋮` marks where a patch leaves lines out. Two distant changes
   could look like one, and a repository's `.revu/config.toml` can hide the headers.
 - `live_interval_ms` is at most a minute. A repository could make it so long that the
