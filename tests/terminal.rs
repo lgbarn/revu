@@ -927,9 +927,17 @@ fn pasted_text_never_runs_as_commands() {
     revu.wait_for("file 1/2");
     revu.press("\x1b[200~q\x1b[201~");
     revu.press("aa\x1b[200~first\nq\nlast\x1b[201~");
-    revu.wait_for("first q last█");
+    let screen = revu.wait_for("last█");
+    assert!(
+        screen.contains("\n  first") && screen.contains("\n  q "),
+        "{screen}"
+    );
     revu.press("\r");
-    revu.wait_for("┃ first q last");
+    let screen = revu.wait_for("┃ first");
+    assert!(
+        screen.contains("┃   q") && screen.contains("┃   last"),
+        "{screen}"
+    );
     revu.press("\x1b/\x1b[200~needle\x1b[201~");
     revu.wait_for("/needle  3 matches");
     revu.press("\r\x1b");
@@ -1645,4 +1653,75 @@ esac"#;
     revu.press("q");
     let screen = revu.expect_exit(0);
     assert!(screen.contains("why?"), "{screen}");
+}
+
+#[test]
+fn an_edit_is_suggested_from_the_editor() {
+    let sandbox = with_company_gitlab();
+    // Stands in for an editor: changes a word, and notes what it was given.
+    let editor = r#"cat "$1" >> ../edited; echo "$1" >> ../names
+sed 's/needle/thread/' "$1" > ../new && cat ../new > "$1""#;
+    sandbox.script("nvim", editor);
+    let mut revu = sandbox.terminal(&["env", "EDITOR=nvim", REVU, "pr", "--mode", "stack"]);
+    revu.wait_for("file 1/2");
+    // Two added lines, below a removed one.
+    revu.press("avjj");
+    revu.wait_for("lines to line 6");
+    revu.press("E");
+    revu.wait_for("suggestion saved");
+    let screen = revu.wait_for("┃ suggested edit:");
+    assert!(screen.contains("┃ + alpha thread one"), "{screen}");
+    assert!(screen.contains("┃ + alpha thread extra"), "{screen}");
+    assert_eq!(
+        sandbox.read("edited"),
+        "alpha needle one\nalpha needle extra\n"
+    );
+    assert!(sandbox.read("names").ends_with("/suggestion.txt\n"));
+
+    // Words go with it, on several lines. Another edit starts from this one.
+    revu.press("\rUse one\nword.\r");
+    let screen = revu.wait_for("┃ Use one");
+    assert!(screen.contains("┃   word."), "{screen}");
+    sandbox.script("nvim", r#"cat "$1" > ../edited; echo "alpha done" > "$1""#);
+    revu.press("E");
+    revu.wait_for("┃ + alpha done");
+    assert_eq!(
+        sandbox.read("edited"),
+        "alpha thread one\nalpha thread extra\n"
+    );
+
+    revu.press("S\r");
+    revu.wait_for("submitted 1 comment to MR 7");
+    let sent = sandbox.read("sent");
+    let note = r#""note":"Use one\nword.\n\n```suggestion:-1+0\nalpha done\n```""#;
+    assert!(sent.contains(note), "{sent}");
+    assert!(sent.contains(r#""new_line":6"#), "{sent}");
+
+    // An editor that changes nothing leaves nothing behind.
+    sandbox.script("nvim", "");
+    revu.press("\x1b");
+    revu.wait_gone("j/k move");
+    revu.press("a");
+    revu.wait_for("removed line 5");
+    revu.press("E");
+    revu.wait_for("removed lines cannot be edited");
+    revu.press("jE");
+    revu.wait_for("nothing changed");
+    assert!(!revu.screen().contains('┃'));
+    revu.quit();
+}
+
+#[test]
+fn an_agent_gets_a_suggested_edit_as_code() {
+    let sandbox = Sandbox::with_changes();
+    sandbox.script("nvim", r#"echo "alpha done" > "$1""#);
+    let mut revu = sandbox.terminal(&["env", "EDITOR=nvim", REVU]);
+    revu.wait_for("file 1/2");
+    revu.press("ajE");
+    revu.wait_for("┃ + alpha done");
+    revu.quit();
+    let text = sandbox.agent(&["ask"]);
+    let told = "#1 alpha.txt:5\n> alpha needle one\n\
+                Replace this line with:\n```\nalpha done\n```\n";
+    assert!(text.contains(told), "{text}");
 }

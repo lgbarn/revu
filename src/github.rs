@@ -245,6 +245,15 @@ fn event(verdict: Verdict) -> &'static str {
     }
 }
 
+/// The words of a comment, and its suggestion as a block that GitHub puts a button
+/// on. It replaces the lines that the comment covers.
+fn body_of(comment: &Comment, model: &DiffModel) -> String {
+    let suggested = comment.suggested(model, |_| Some("suggestion".to_string()));
+    let parts = [Some(comment.own_text()), suggested];
+    let parts = parts.into_iter().flatten().filter(|part| !part.is_empty());
+    parts.collect::<Vec<_>>().join("\n\n")
+}
+
 /// The review as GitHub's "create a review" call takes it.
 /// <https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request>
 fn payload(verdict: Verdict, head: Option<&str>, comments: &[Comment], model: &DiffModel) -> Value {
@@ -267,7 +276,7 @@ fn payload(verdict: Verdict, head: Option<&str>, comments: &[Comment], model: &D
             "path": anchor.path(),
             "line": line,
             "side": side(anchor.is_removed()),
-            "body": comment.own_text(),
+            "body": body_of(comment, model),
         });
         let start = comment.start.as_ref();
         if let Some((start, first)) = start.and_then(|s| Some((s, s.number()?))) {
@@ -313,7 +322,7 @@ pub fn submit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::comments::LinePos;
+    use crate::comments::{LinePos, Suggestion};
     use crate::diff::parse_unified_diff;
 
     const DIFF: &str = "\
@@ -431,5 +440,22 @@ diff --git a/a.rs b/a.rs
         assert!(review.get("commit_id").is_none());
         let review = payload(Verdict::Approve, None, &[], &parse_unified_diff(DIFF));
         assert_eq!(review["body"], "");
+    }
+
+    #[test]
+    fn a_suggestion_replaces_the_commented_lines() {
+        let model = parse_unified_diff(DIFF);
+        let mut comment = comment(Some(2), 3, "Shorter.");
+        let from = vec!["    new();".to_string(), "    extra();".to_string()];
+        let to = vec!["    both();".to_string()];
+        comment.suggestion = Some(Suggestion { from, to });
+        let review = payload(Verdict::Comment, None, &[comment], &model);
+        assert_eq!(
+            review["comments"][0],
+            json!({
+                "path": "a.rs", "start_line": 11, "start_side": "RIGHT", "line": 12, "side": "RIGHT",
+                "body": "Shorter.\n\n```suggestion\n    both();\n```",
+            })
+        );
     }
 }

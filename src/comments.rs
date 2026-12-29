@@ -195,6 +195,58 @@ pub struct Reply {
     pub text: String,
 }
 
+/// An edit that the reviewer proposes for the lines a comment covers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Suggestion {
+    /// The lines it replaces, as they were when it was written.
+    pub from: Vec<String>,
+    /// None at all deletes them.
+    pub to: Vec<String>,
+}
+
+/// `lines` as a code block, whose fence nothing in them can close.
+fn fenced(info: &str, lines: &[String]) -> String {
+    let runs = lines.iter().flat_map(|line| line.split(|c| c != '`'));
+    let fence = "`".repeat(runs.map(str::len).max().unwrap_or(0).max(2) + 1);
+    let lines: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    format!("{fence}{info}\n{lines}{fence}")
+}
+
+impl Suggestion {
+    /// In words, for readers who cannot apply it with a click.
+    fn in_words(&self) -> String {
+        match (self.to.is_empty(), self.from.len()) {
+            (true, 1) => "Delete this line.".to_string(),
+            (true, count) => format!("Delete these {count} lines."),
+            (false, 1) => format!("Replace this line with:\n{}", fenced("", &self.to)),
+            (false, count) => {
+                let code = fenced("", &self.to);
+                format!("Replace these {count} lines with:\n{code}")
+            }
+        }
+    }
+}
+
+/// The lines from `start` to `end` that the new version has, and what they say.
+/// `None` when it has none of them.
+pub fn new_lines(
+    model: &DiffModel,
+    start: Option<LinePos>,
+    end: LinePos,
+) -> Option<(LinePos, LinePos, Vec<String>)> {
+    let hunk = model.files.get(end.file)?.hunks.get(end.hunk)?;
+    let first = start.map_or(end.line, |start| start.line.min(end.line));
+    let lines = hunk.lines.get(first..=end.line)?.iter().enumerate();
+    let kept: Vec<_> = lines
+        .filter(|(_, line)| line.kind != LineKind::Remove)
+        .map(|(index, line)| (first + index, line.content.clone()))
+        .collect();
+    let at = |line| LinePos { line, ..end };
+    let (first, last) = (kept.first()?.0, kept.last()?.0);
+    let contents = kept.into_iter().map(|(_, content)| content).collect();
+    Some((at(first), at(last), contents))
+}
+
 /// A comment and the replies to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Comment {
@@ -212,7 +264,10 @@ pub struct Comment {
     /// The lines covered, as the diff shows them, when there are several.
     #[serde(default)]
     quote: Vec<String>,
+    /// Empty when the suggestion says it all.
     pub text: String,
+    #[serde(default)]
+    pub suggestion: Option<Suggestion>,
     #[serde(default)]
     pub replies: Vec<Reply>,
     #[serde(default)]
@@ -237,6 +292,7 @@ impl Comment {
             start: None,
             quote: Vec::new(),
             text,
+            suggestion: None,
             replies: Vec::new(),
             stage: Stage::Draft,
             outdated: false,
@@ -298,7 +354,34 @@ impl Comment {
         };
         let replies = self.replies.iter().filter(|reply| !reply.from_agent);
         let texts = std::iter::once(first).chain(replies.map(|r| r.text.clone()));
+        let texts = texts.filter(|text| !text.is_empty());
         texts.collect::<Vec<_>>().join("\n\n")
+    }
+
+    /// The suggestion as `host` applies it: a code block with the info string that
+    /// `info` makes from the number of lines above the commented one. In words when
+    /// the lines are not what they were, because it would replace others.
+    pub fn suggested(
+        &self,
+        model: &DiffModel,
+        info: impl Fn(usize) -> Option<String>,
+    ) -> Option<String> {
+        let suggestion = self.suggestion.as_ref()?;
+        let fits = || {
+            let end = self.pos.filter(|_| !self.outdated)?;
+            let start = match &self.start {
+                Some(start) => Some(start.locate(model).filter(|&(_, same)| same)?.0),
+                None => None,
+            };
+            let same_hunk = |s: LinePos| (s.file, s.hunk) == (end.file, end.hunk);
+            let (_, _, lines) = new_lines(model, start, end)?;
+            (start.is_none_or(same_hunk) && lines == suggestion.from).then_some(())
+        };
+        let block = fits().and_then(|()| info(suggestion.from.len() - 1));
+        Some(match block {
+            Some(info) => fenced(&info, &suggestion.to),
+            None => suggestion.in_words(),
+        })
     }
 
     /// A remark of the agent that the reviewer has not answered.
@@ -396,14 +479,19 @@ impl Comment {
             text.push_str(&format!("> ... {more} more lines\n"));
         }
         let who = if self.from_agent { "agent: " } else { "" };
-        text.push_str(&format!("{who}{}\n", printable(&self.text)));
+        if !self.text.is_empty() {
+            text.push_str(&format!("{who}{}\n", printable_lines(&self.text)));
+        }
+        if let Some(suggestion) = &self.suggestion {
+            text.push_str(&format!("{}\n", printable_lines(&suggestion.in_words())));
+        }
         for reply in &self.replies {
             let who = if reply.from_agent {
                 "agent"
             } else {
                 "reviewer"
             };
-            text.push_str(&format!("{who}: {}\n", printable(&reply.text)));
+            text.push_str(&format!("{who}: {}\n", printable_lines(&reply.text)));
         }
         text
     }
@@ -713,7 +801,7 @@ impl Comments {
 
     /// Write on a line, on the lines from `start` to it, or on the whole change
     /// (`pos` is `None`). An editable comment there is replaced, and blank text
-    /// deletes it; any other gets a reply.
+    /// deletes it unless it suggests an edit; any other gets a reply.
     pub fn write(
         &mut self,
         model: &DiffModel,
@@ -721,21 +809,23 @@ impl Comments {
         pos: Option<LinePos>,
         text: &str,
     ) {
-        let text = printable(text.trim());
+        let text = printable_lines(text.trim());
         let hidden = self.findings_hidden;
         self.edit(model, |review, last_id| {
             let mut comments = review.comments.iter();
             let found = comments.position(|c| Self::is_at(c, pos, hidden));
             match found {
                 Some(index) if review.comments[index].is_editable() => {
-                    if text.is_empty() {
+                    let comment = &mut review.comments[index];
+                    let suggests = comment.suggestion.is_some();
+                    if text.is_empty() && !suggests {
                         review.comments.remove(index);
                         return;
                     }
-                    let comment = &mut review.comments[index];
                     comment.text = text;
                     comment.stage = Stage::Draft;
-                    if let (Some(_), Some(pos)) = (start, pos) {
+                    // A suggestion is for the lines it was made from.
+                    if let (Some(_), Some(pos), false) = (start, pos, suggests) {
                         comment.attach(model, start, pos);
                     }
                 }
@@ -756,6 +846,40 @@ impl Comments {
                     }
                     review.comments.push(comment);
                 }
+            }
+        });
+    }
+
+    /// Suggest an edit of the lines from `start` to `pos`, or with `None` take the
+    /// suggestion back. An editable comment there keeps its words.
+    pub fn suggest(
+        &mut self,
+        model: &DiffModel,
+        start: Option<LinePos>,
+        pos: LinePos,
+        suggestion: Option<Suggestion>,
+    ) {
+        let hidden = self.findings_hidden;
+        self.edit(model, |review, last_id| {
+            let mut comments = review.comments.iter();
+            let editable = |c: &Comment| Self::is_at(c, Some(pos), hidden) && c.is_editable();
+            let index = match comments.position(editable) {
+                Some(index) => index,
+                None if suggestion.is_none() => return,
+                None => {
+                    *last_id += 1;
+                    let comment = Comment::new(*last_id, false, String::new());
+                    review.comments.push(comment);
+                    review.comments.len() - 1
+                }
+            };
+            let comment = &mut review.comments[index];
+            comment.suggestion = suggestion;
+            comment.stage = Stage::Draft;
+            if comment.suggestion.is_some() {
+                comment.attach(model, start.filter(|&start| start != pos), pos);
+            } else if comment.text.is_empty() {
+                review.comments.remove(index);
             }
         });
     }
@@ -1050,7 +1174,7 @@ diff --git a/a.rs b/a.rs
         comments.write(&model, None, Some(pos(3)), "pasted\r\ntext\x1b[2J");
         let text = comments.export();
         assert!(!text.contains(|c: char| c.is_control() && c != '\n'));
-        assert!(text.ends_with("\npasted text[2J\n"), "{text:?}");
+        assert!(text.ends_with("\npasted\ntext[2J\n"), "{text:?}");
     }
 
     #[test]
@@ -1061,5 +1185,72 @@ diff --git a/a.rs b/a.rs
             text: "Fix this.".to_string(),
         });
         assert_eq!(comment.own_text(), "> Can panic.\n\nFix this.");
+    }
+
+    fn edit(from: &[&str], to: &[&str]) -> Option<Suggestion> {
+        let lines = |lines: &[&str]| lines.iter().map(|line| line.to_string()).collect();
+        let (from, to) = (lines(from), lines(to));
+        Some(Suggestion { from, to })
+    }
+
+    #[test]
+    fn a_suggestion_covers_the_new_lines_of_a_range() {
+        let model = parse_unified_diff(DIFF);
+        let (first, last, lines) = new_lines(&model, Some(pos(1)), pos(3)).unwrap();
+        assert_eq!((first, last), (pos(2), pos(3)));
+        assert_eq!(lines, ["    new();", "    extra();"]);
+        assert!(new_lines(&model, None, pos(1)).is_none());
+    }
+
+    #[test]
+    fn a_suggestion_is_exported_and_kept_without_words() {
+        let model = parse_unified_diff(DIFF);
+        let mut comments = Comments::default();
+        let suggestion = edit(&["    new();", "    extra();"], &["    `both`();", ""]);
+        comments.suggest(&model, Some(pos(2)), pos(3), suggestion);
+        comments.write(&model, None, Some(pos(3)), " ");
+        let text = "a.rs:11-12\n> +    new();\n> +    extra();\n\
+                    Replace these 2 lines with:\n```\n    `both`();\n\n```\n";
+        assert_eq!(comments.export(), text);
+        comments.write(&model, None, Some(pos(3)), "Shorter.\n\nAnd faster.");
+        assert!(comments
+            .export()
+            .contains("();\nShorter.\n\nAnd faster.\nReplace"));
+        // Taking the edit back leaves the words.
+        comments.suggest(&model, Some(pos(2)), pos(3), None);
+        assert!(comments.export().ends_with("\nAnd faster.\n"));
+
+        let mut comments = Comments::default();
+        comments.suggest(&model, None, pos(3), edit(&["    extra();"], &[]));
+        assert!(comments.export().ends_with("\nDelete this line.\n"));
+        comments.suggest(&model, None, pos(3), None);
+        assert!(comments.is_empty());
+    }
+
+    #[test]
+    fn a_suggestion_never_replaces_other_lines_than_it_was_made_for() {
+        let model = parse_unified_diff(DIFF);
+        let mut comments = Comments::default();
+        let from = ["    new();", "    extra();", "}"];
+        comments.suggest(&model, Some(pos(2)), pos(4), edit(&from, &["}"]));
+        let info = |above| Some(format!("above {above}"));
+        let suggested = |comments: &Comments, model| {
+            let comment = comments.at(pos(4)).next().unwrap();
+            comment.suggested(model, info).unwrap()
+        };
+        assert_eq!(suggested(&comments, &model), "```above 2\n}\n```");
+        // Both ends are the same, but not the line between them.
+        let changed = parse_unified_diff(&DIFF.replace("extra()", "other()"));
+        comments.relocate(&changed);
+        let words = "Replace these 3 lines with:\n```\n}\n```";
+        assert_eq!(suggested(&comments, &changed), words);
+    }
+
+    #[test]
+    fn code_cannot_close_the_block_it_is_in() {
+        let lines = ["````".to_string(), "x".to_string()];
+        assert_eq!(fenced("s", &lines), "`````s\n````\nx\n`````");
+        assert_eq!(fenced("s", &[]), "```s\n```");
+        assert_eq!(fenced("s", &[String::new()]), "```s\n\n```");
     }
 }

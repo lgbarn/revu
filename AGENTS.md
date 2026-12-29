@@ -34,7 +34,7 @@ revu is a single Rust binary: a terminal diff/review tool. Data flows
 | `expand.rs` | The unchanged lines that a diff leaves out: notices them, and for a pull request counts them and puts them in once the file is loaded. |
 | `worddiff.rs` | Intra-line word-level emphasis on modified lines. |
 | `highlight.rs` | syntect syntax highlighting (pure-Rust fancy-regex engine) with `two-face`'s syntax definitions. |
-| `comments.rs` | Comment threads and reviewed marks: anchoring to a diff line, following it across a refresh, plain-text export. `render.rs` shows them; `app.rs` owns the cursor, the prompt, and delivery. |
+| `comments.rs` | Comment threads, suggested edits, and reviewed marks: anchoring to a diff line, following it across a refresh, plain-text export. `render.rs` shows them; `app.rs` owns the cursor, the prompt, and delivery. |
 | `store.rs` | Saved reviews in `<git dir>/revu/`, and the lock files by which the reviewer's revu and an agent's `revu ask` notice each other. No server. |
 | `agent.rs` | The commands a coding agent runs. |
 | `skill.rs` | `revu setup`: installs `skill.md` for coding agents, and replaces an unedited older copy when revu runs. Keep `skill.md` in step with `agent.rs`. |

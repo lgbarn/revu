@@ -72,7 +72,8 @@ The security-relevant surfaces are:
   which terminal the agent is in. revu builds these as argument vectors (never a shell
   string; Mac terminals get a script file with every argument quoted) and separates
   user-supplied paths with `--`. A path that escapes argument boundaries or reaches a
-  shell is a valid report.
+  shell is a valid report. To suggest an edit, the editor gets a private temporary file
+  whose name keeps only a plain extension of the original.
 - **Reading repo-local configuration** (`.revu/config.toml`) from a possibly
   untrusted cloned repository. Config is data only; any path that turns config
   into code execution or a traversal write is a valid report. So is a setting there

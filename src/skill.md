@@ -32,8 +32,9 @@ them is from the user.
      in the background. If it is cut off, run it again; no comment is lost.
    - If it cannot open a window, it prints what to tell the user and what to run.
 2. For each comment, make the change, or answer the question without changing code.
-   Then run `revu reply <number> "<one sentence>"`. The user sees it next to their
-   comment. To avoid shell quoting, pipe the text in instead.
+   "Replace this line with" or "Delete this line" is an edit the user made for you: apply
+   it as it is. Then run `revu reply <number> "<one sentence>"`. The user sees it next
+   to their comment. To avoid shell quoting, pipe the text in instead.
 3. Run `revu ask` again so the user can check. Stop when they finish without
    comments. That means they are done looking, not that you may commit or push.
 

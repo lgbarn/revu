@@ -334,16 +334,38 @@ fn without_commands(text: &str) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
+/// The words of a comment, and its suggestion as a block that GitLab puts a button
+/// on, which counts the lines it replaces from the commented one.
+/// <https://docs.gitlab.com/user/project/merge_requests/reviews/suggestions/>
+fn with_suggestion(comment: &Comment, model: &DiffModel) -> String {
+    let mut text = without_commands(&comment.own_text());
+    let info = |above| (above <= 100).then(|| format!("suggestion:-{above}+0"));
+    let Some(suggested) = comment.suggested(model, info) else {
+        return text;
+    };
+    if suggested.starts_with('`') {
+        // A block that the reviewer left open would end at this one, and turn its
+        // code into text, where GitLab looks for commands.
+        let fences = text.lines().filter(|l| l.trim_start().starts_with("```"));
+        if fences.count() % 2 == 1 {
+            text.push_str("\n```");
+        }
+        let gap = if text.is_empty() { "" } else { "\n\n" };
+        return format!("{text}{gap}{suggested}");
+    }
+    without_commands(format!("{text}\n\n{suggested}").trim_start())
+}
+
 /// A comment as GitLab's "create a draft note" call takes it.
 fn draft(comment: &Comment, model: &DiffModel, version: &Version) -> Value {
     let position = position(comment, model, version);
     let text = if comment.anchor.is_some() && position.is_none() {
         // No line to hang it on, so it has to say which one it was.
-        comment.export()
+        without_commands(&comment.export())
     } else {
-        comment.own_text()
+        with_suggestion(comment, model)
     };
-    let mut draft = json!({"note": without_commands(&text)});
+    let mut draft = json!({"note": text});
     if let Some(position) = position {
         draft["position"] = position;
     }
@@ -539,6 +561,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::comments::Suggestion;
     use crate::diff::parse_unified_diff;
 
     const DIFF: &str = "\
@@ -655,5 +678,28 @@ rename to new.rs
         });
         let numbers: Vec<u64> = waiting(&user, "me").iter().map(|r| r.link.number).collect();
         assert_eq!(numbers, [1, 3, 6]);
+    }
+
+    #[test]
+    fn a_suggestion_counts_from_the_commented_line_and_is_not_a_command() {
+        let model = parse_unified_diff(DIFF);
+        let pos = |line| LinePos {
+            file: 0,
+            hunk: 0,
+            line,
+        };
+        let text = |words: &str, to: &str| {
+            let mut comment = Comment::new(1, false, words.to_string());
+            comment.attach(&model, Some(pos(2)), pos(3));
+            let from = vec!["    new();".to_string(), "    extra();".to_string()];
+            let to = vec![to.to_string()];
+            comment.suggestion = Some(Suggestion { from, to });
+            with_suggestion(&comment, &model)
+        };
+        assert_eq!(text("", "/api"), "```suggestion:-1+0\n/api\n```");
+        assert_eq!(
+            text("/merge\n```\nopen", "/merge"),
+            "\\/merge\n```\nopen\n```\n\n```suggestion:-1+0\n/merge\n```"
+        );
     }
 }
