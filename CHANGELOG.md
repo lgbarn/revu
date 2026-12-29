@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `revu pr` shows the whole pull or merge request: its description, its checks with the
+  failed ones by name, and the discussion, with comments on a line below that line. They
+  load beside the review, so the diff is there as fast as before.
+- Unchanged code in a pull or merge request can be opened, as in a local diff (`o`, `O`,
+  or a click), and commented on.
+
+### Changed
+
+- The skill that `revu setup` installs is updated when a newer revu runs, unless you
+  edited it or the new one needs more permissions. There is no need to run
+  `revu setup` again.
+- With Ghostty 1.4, `revu ask` opens beside the agent that ran it, also when another
+  tab is in front by then.
+
+### Fixed
+
+- `O` stays with the file you are looking at. It used to jump when files above it grew.
+
 ### Security
 
 - A repository can no longer hide code by making git call a file binary, which

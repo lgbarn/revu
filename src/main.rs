@@ -11,6 +11,7 @@ mod cli;
 mod comments;
 mod config;
 mod diff;
+mod expand;
 mod fold;
 mod forge;
 mod github;
@@ -19,9 +20,11 @@ mod highlight;
 mod live;
 mod open_window;
 mod osc;
+mod overview;
 mod pager;
 mod render;
 mod search;
+mod skill;
 mod source;
 mod state;
 mod store;
@@ -46,7 +49,16 @@ fn main() {
 }
 
 fn run() -> anyhow::Result<()> {
-    let Some(command) = Cli::parse().command else {
+    let command = Cli::parse().command;
+    // Not where git runs revu, maybe once for each file.
+    let by_git = matches!(
+        command,
+        Some(Command::Pager { .. } | Command::Difftool { .. })
+    );
+    if !by_git && !matches!(command, Some(Command::Setup)) {
+        skill::refresh();
+    }
+    let Some(command) = command else {
         let args = source::default_args()?;
         return source::load_args(&args)?.review(&ConfigOverrides::default());
     };
@@ -79,7 +91,7 @@ fn run() -> anyhow::Result<()> {
         }
         Command::Changes(what) => agent::run_changes(what),
         Command::Comments => agent::run_comments(),
-        Command::Setup => agent::run_setup(),
+        Command::Setup => skill::run_setup(),
         Command::Show { reff, display } => {
             source::load_show(reff)?.review(&display.into_overrides())
         }

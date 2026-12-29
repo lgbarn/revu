@@ -8,9 +8,11 @@ use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{anyhow, bail, Context, Result};
+use serde_json::Value;
 
 use crate::comments::Comment;
 use crate::diff::DiffModel;
+use crate::overview::Overview;
 use crate::vcs::git::GitAdapter;
 use crate::vcs::VcsAdapter;
 use crate::{github, gitlab};
@@ -271,6 +273,46 @@ impl PullRequest {
         Ok(text)
     }
 
+    /// The files at `paths`, as the newest commit on screen has them.
+    pub fn files(&self, paths: &[String]) -> Vec<Result<String>> {
+        let version = self.version.lock().expect("no panic while held").clone();
+        let load = |path: &String| {
+            let version = version.as_ref();
+            let version = version.context("cannot tell which commit this is; press r to reload")?;
+            // Fetched already, most of the time.
+            if let Some(text) = GitAdapter::new().file_at(&version.head, path) {
+                return Ok(text);
+            }
+            match &version.gitlab {
+                Some(refs) => gitlab::file(refs, &version.head, path),
+                None => github::file(&version.head, path),
+            }
+        };
+        let mut texts = Vec::new();
+        for some in paths.chunks(8) {
+            std::thread::scope(|scope| {
+                let loads: Vec<_> = some.iter().map(|path| scope.spawn(|| load(path))).collect();
+                let failed = |_| Err(anyhow!("loading stopped unexpectedly"));
+                texts.extend(loads.into_iter().map(|l| l.join().unwrap_or_else(failed)));
+            });
+        }
+        texts
+    }
+
+    /// Load what the pull request says besides its diff. Takes a few calls, so run
+    /// it beside the review. A part that fails to load is named in the result.
+    pub fn overview(&self) -> Overview {
+        let loaded = match self.forge {
+            Forge::GitHub => github::overview(self.number, self.label()),
+            Forge::GitLab => gitlab::overview(self.number, self.label()),
+        };
+        loaded.unwrap_or_else(|error| {
+            let mut failed = Overview::noting(self.label(), "its description did not load");
+            failed.note(&format!("{error:#}"));
+            failed
+        })
+    }
+
     /// Submit a review. Refuses when the pull request changed since it was loaded:
     /// the comments would land on other lines, or approve unseen code. Returns
     /// what the reviewer has to know when only part of it worked.
@@ -294,7 +336,7 @@ impl PullRequest {
         }
         match self.forge {
             Forge::GitHub => {
-                github::submit(self.number, version.as_ref(), verdict, comments)?;
+                github::submit(self.number, version.as_ref(), verdict, comments, model)?;
                 Ok(None)
             }
             Forge::GitLab => {
@@ -303,6 +345,33 @@ impl PullRequest {
             }
         }
     }
+}
+
+/// `text` as one part of a URL. Everything unusual is escaped, also because `gh`
+/// and `glab` replace words such as `:branch`.
+pub fn url_part(text: &str) -> String {
+    let mut part = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                part.push(byte.into())
+            }
+            _ => part.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    part
+}
+
+/// Every item in what a paged call printed: arrays, one for each page.
+pub fn items(text: &str) -> Result<Vec<Value>> {
+    let mut items = Vec::new();
+    for page in serde_json::Deserializer::from_str(text).into_iter::<Value>() {
+        match page? {
+            Value::Array(page) => items.extend(page),
+            other => items.push(other),
+        }
+    }
+    Ok(items)
 }
 
 #[cfg(test)]
@@ -333,6 +402,11 @@ mod tests {
         ] {
             assert_eq!(host_of(url).as_deref(), host, "{url}");
         }
+    }
+
+    #[test]
+    fn paths_become_url_parts() {
+        assert_eq!(url_part("a/:owner?é"), "a%2F%3Aowner%3F%C3%A9");
     }
 
     #[test]

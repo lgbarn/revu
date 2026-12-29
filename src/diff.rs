@@ -27,6 +27,8 @@ pub struct DiffLine {
     /// `\\ No newline at end of file` marker. The marker is metadata: it does
     /// not consume an old/new line number or participate in word pairing.
     pub no_newline: bool,
+    /// Not in the diff, but loaded around it by [`crate::expand`].
+    pub loaded: bool,
 }
 
 /// A single `@@ ... @@` hunk and its lines.
@@ -91,6 +93,9 @@ pub struct FileDiff {
     /// The reviewer marked this diff of the file as reviewed. Not part of the
     /// diff text: [`crate::comments::Comments::flag_reviewed`] sets it.
     pub reviewed: bool,
+    /// The file has unchanged lines that the diff does not show, and that
+    /// [`crate::expand`] can load.
+    pub left_out: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -202,6 +207,7 @@ fn build_model<I: Iterator<Item = (String, bool)>>(lines: I) -> DiffModel {
                 hunks: Vec::new(),
                 preamble: take_trimmed(&mut pending_preamble),
                 reviewed: false,
+                left_out: false,
             });
             pending_old_path = None;
         } else if cur_hunk.is_none()
@@ -262,6 +268,7 @@ fn build_model<I: Iterator<Item = (String, bool)>>(lines: I) -> DiffModel {
                         hunks: Vec::new(),
                         preamble: take_trimmed(&mut pending_preamble),
                         reviewed: false,
+                        left_out: false,
                     });
                 }
             } else if let Some(f) = cur_file.as_mut() {
@@ -304,6 +311,7 @@ fn build_model<I: Iterator<Item = (String, bool)>>(lines: I) -> DiffModel {
                 emphasis: Vec::new(),
                 moved,
                 no_newline: false,
+                loaded: false,
             });
             if let Some((old, new)) = hunk_remaining.as_mut() {
                 match hunk.lines.last().expect("just pushed").kind {

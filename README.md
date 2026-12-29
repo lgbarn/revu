@@ -51,7 +51,8 @@ trust:
   (see [Comments](#comments)).
 - **Reviewed marks**: `R` folds a file away until it changes again.
 - **Pull and merge requests**, on GitHub and GitLab with the same commands: `revu pr`
-  reviews one, and `S` submits your comments, an approval, or a request for changes.
+  shows the description, the checks, and the discussion with the diff, and `S` submits
+  your comments, an approval, or a request for changes.
 - **Search, blame, and reload**: in-diff search (`/`), an optional `git blame`
   gutter (`B`, unified layout), and reload-from-source (`r`).
 - **12 built-in themes** + custom TOML themes + automatic light/dark detection,
@@ -129,7 +130,8 @@ git config --global core.pager "revu pager"
 ### Reviewing with a coding agent
 
 Run `revu setup` once. It installs a skill for Claude Code, Codex, and other
-agents that read `~/.agents/skills`. Then, in a new agent session:
+agents that read `~/.agents/skills`. After an upgrade, revu updates that skill by itself
+the next time it runs, unless you edited it or the new one needs more permissions. Then, in a new agent session:
 
 1. Type `/revu` (Codex: `$revu`), or ask to review the changes. revu opens next
    to the agent, in a pane of tmux, Zellij, kitty (with remote control on),
@@ -206,6 +208,16 @@ Why was this check dropped?
 choose where your comments go: to your agent, or to the host as plain comments, with
 an approval, or with a request for changes. Nothing is posted until you choose. If
 new commits arrived since you opened it, revu refuses; press `r` to load them.
+
+Above the diff are the title, the checks (failed ones by name), the description, and
+the comments on the whole request. Other people's comments on a line are below that
+line, each with its author, such as `@dana`; resolved ones take one row. `.` and `,` go
+to those too. They are not passed on to your agent.
+
+As in a local diff, `o`, `O`, or a click opens the unchanged code between the changes.
+revu then loads that file from your clone, or from the host if you have not fetched the
+commit. Files over 1 MB are not loaded. GitHub accepts comments only on lines of its own diff, so one on a line further
+away is submitted in the text of the review, with its place.
 
 revu looks at the git remote to know the host, also when your company runs its own.
 It works through that host's command line tool, where you sign in once:

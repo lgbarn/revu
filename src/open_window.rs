@@ -119,6 +119,7 @@ fn command(opener: Opener, dir: &Path, cwd: &Path, argv: &[OsString]) -> Result<
             command = Command::new("osascript");
             command.args(["-e", GHOSTTY_SCRIPT]);
             command.arg(quoted_script(dir, cwd, argv)?);
+            command.arg(own_terminal().unwrap_or_default());
         }
         Opener::MacTerminal => {
             command = Command::new("open");
@@ -145,15 +146,45 @@ const ITERM_SCRIPT: &str = r#"on run argv
     end tell
 end run"#;
 
-/// Needs Ghostty 1.3, which introduced scripting.
+/// Split the terminal the agent runs in, whichever tab is in front by now. Only
+/// Ghostty 1.4 tells which one that is; 1.3, which introduced scripting, splits the
+/// focused one.
 const GHOSTTY_SCRIPT: &str = r#"on run argv
     tell application "Ghostty"
         set cfg to new surface configuration
         set command of cfg to (item 1 of argv)
         set target to focused terminal of selected tab of front window
+        try
+            repeat with t in terminals
+                if (tty of t) is (item 2 of argv) then
+                    set target to contents of t
+                    exit repeat
+                end if
+            end repeat
+        end try
         split target direction right with configuration cfg
     end tell
 end run"#;
+
+/// The device of the terminal that the agent runs in, such as `/dev/ttys016`. The
+/// agent runs revu without a terminal, so ask for that of its parents.
+fn own_terminal() -> Option<String> {
+    let mut pid = std::process::id();
+    for _ in 0..32 {
+        let mut command = Command::new("ps");
+        command.args(["-o", "ppid=", "-o", "tty=", "-p", &pid.to_string()]);
+        let output = command.output().ok()?;
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let (parent, tty) = text.trim().split_once(char::is_whitespace)?;
+        // `?` or `??` when it has none.
+        let tty = tty.trim();
+        if !tty.is_empty() && !tty.starts_with(['?', '-']) {
+            return Some(format!("/dev/{tty}"));
+        }
+        pid = parent.parse().ok().filter(|&parent| parent > 1)?;
+    }
+    None
+}
 
 fn tmux_width(pane: &str) -> usize {
     let mut command = Command::new("tmux");

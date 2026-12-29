@@ -309,11 +309,14 @@ impl Terminal {
     #[track_caller]
     fn wait_until(&self, what: &str, done: impl Fn(&str) -> bool) -> String {
         let deadline = Instant::now() + TIMEOUT;
+        let mut before = String::new();
         loop {
             let screen = self.screen();
-            if done(&screen) {
+            // Twice the same, or it may be a frame that is only half drawn.
+            if done(&screen) && screen == before {
                 return screen;
             }
+            before.clone_from(&screen);
             assert!(Instant::now() < deadline, "no {what} on screen:\n{screen}");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1135,6 +1138,35 @@ fn setup_teaches_the_agents_that_are_installed() {
 }
 
 #[test]
+fn an_installed_skill_stays_current_unless_it_was_edited() {
+    let sandbox = Sandbox::with_changes();
+    let file = sandbox
+        .root
+        .path()
+        .join("home/.claude/skills/revu/SKILL.md");
+    sandbox.agent(&["comments"]);
+    assert!(!file.exists(), "only `revu setup` installs it");
+    fs::create_dir(sandbox.root.path().join("home/.claude")).expect("create directory");
+    sandbox.agent(&["setup"]);
+    let current = fs::read_to_string(&file).expect("read skill");
+
+    // As an older version would have written it.
+    let old = "---\nallowed-tools: Bash(revu *)\n---\nOld skill.\n";
+    let sum = "54d7465fdfb8bf62702f0c5e114411a105fe5b2b";
+    let (_, mark) = current.split_once("\n<!-- Written by").expect("mark");
+    let (mark, _) = mark.split_once("<!-- revu ").expect("stamp");
+    let installed = format!("{old}\n<!-- Written by{mark}<!-- revu 0.5.0 {sum} -->\n");
+    fs::write(&file, &installed).expect("write skill");
+    sandbox.agent(&["comments"]);
+    assert_eq!(fs::read_to_string(&file).expect("read skill"), current);
+
+    let edited = installed.replace("Old", "My");
+    fs::write(&file, &edited).expect("write skill");
+    sandbox.agent(&["comments"]);
+    assert_eq!(fs::read_to_string(&file).expect("read skill"), edited);
+}
+
+#[test]
 fn the_agent_reviews_first_and_the_user_decides() {
     let sandbox = Sandbox::with_changes();
     let changes = sandbox.agent(&["changes"]);
@@ -1286,4 +1318,141 @@ fn an_unknown_host_says_how_to_sign_in() {
     assert!(error.contains("no such host"), "{error}");
     assert!(error.contains(&format!("run `{login}`")), "{error}");
     assert!(!error.contains("GitHub"), "{error}");
+}
+
+#[test]
+fn a_pull_request_shows_its_description_checks_and_discussion() {
+    let sandbox = Sandbox::with_changes();
+    let threads = |body: &str| {
+        format!(
+            r#"{{"data": {{"repository": {{"pullRequest": {{"reviewThreads": {{"nodes": [
+            {{"isResolved": false, "isOutdated": false, "path": "alpha.txt", "line": 5,
+              "diffSide": "RIGHT", "comments": {{"nodes": [
+                {{"author": {{"login": "dana"}}, "body": "{body}"}}]}}}}]}}}}}}}}}}"#
+        )
+    };
+    let root = sandbox.root.path();
+    // Two pages, as `gh api --paginate` prints them.
+    let pages = threads("Is this \\u001b[31mright?") + &threads("Second page");
+    fs::write(root.join("threads"), pages).expect("write threads");
+    let about = r#"{"title": "Fix the letters", "state": "OPEN", "isDraft": false,
+        "author": {"login": "eve"}, "headRefName": "letters", "baseRefName": "main",
+        "body": "They were wrong.", "comments": [], "reviews": [
+        {"author": {"login": "dana"}, "body": "", "state": "APPROVED",
+         "authorAssociation": "OWNER"}]}"#;
+    fs::write(root.join("about"), about).expect("write about");
+    let gh = r#"case "$*" in
+*statusCheckRollup*) echo '{"statusCheckRollup": [
+  {"name": "mac", "status": "COMPLETED", "conclusion": "FAILURE"},
+  {"context": "lint", "state": "SUCCESS"}]}';;
+*headRefOid*) echo '{"headRefOid": "abc"}';;
+"pr view"*) cat ../about;;
+"pr diff"*) git diff;;
+"api graphql"*) cat ../threads;;
+esac"#;
+    sandbox.script("gh", gh);
+    let mut revu = sandbox.revu(&["pr", "7", "--mode", "stack"]);
+    let screen = revu.wait_for("PR 7: Fix the letters");
+    eprintln!("{screen}");
+    for part in [
+        "open, by @eve: letters into main",
+        "Checks: 1 failed (mac), 1 passed",
+        "│ They were wrong.",
+        "┃ @dana approved",
+    ] {
+        assert!(screen.contains(part), "no {part:?} in\n{screen}");
+    }
+    revu.press(".");
+    let screen = revu.wait_for("┃ @dana: Is this [31mright?");
+    eprintln!("{screen}");
+    assert!(screen.contains("┃ @dana: Second page"), "{screen}");
+    assert!(screen.contains("line 5"), "{screen}");
+    revu.quit();
+
+    // What cannot be loaded does not stand in the way of the review.
+    let gh = r#"case "$*" in
+*headRefOid*) echo '{"headRefOid": "abc"}';;
+"pr diff"*) git diff;;
+*) echo "no access" >&2; exit 1;;
+esac"#;
+    sandbox.script("gh", gh);
+    let revu = sandbox.revu(&["pr", "7"]);
+    let screen = revu.wait_for("its description did not load");
+    assert!(screen.contains("no access"), "{screen}");
+    assert!(screen.contains("file 1/2"), "{screen}");
+    revu.quit();
+}
+
+#[test]
+fn unchanged_code_in_a_pull_request_loads_when_opened() {
+    let sandbox = Sandbox::with_changes();
+    let gh = r#"case "$*" in
+*headRefOid*) echo '{"headRefOid": "abc123"}';;
+"pr diff"*) git diff;;
+"api --method"*) cat > ../review;;
+*contents*) echo "$*" >> ../loads; f=${4##*/}; cat "${f%%\?*}";;
+*) exit 1;;
+esac"#;
+    sandbox.script("gh", gh);
+    let mut revu = sandbox.revu(&["pr", "7", "--mode", "stack"]);
+    revu.wait_for("▼ 1 unchanged lines");
+    revu.wait_for("▼ 2 unchanged lines");
+    let screen = revu.wait_for("more unchanged lines");
+    assert!(!screen.contains("alpha line 9"), "{screen}");
+    // The first fold on the screen, above the first change.
+    revu.press("o");
+    revu.wait_for("▲ 1 unchanged lines");
+    let loads = sandbox.read("loads");
+    assert!(
+        loads.contains("repos/{owner}/{repo}/contents/alpha.txt?ref=abc123"),
+        "{loads}"
+    );
+    revu.press("/alpha line 1\r");
+    let screen = revu.wait_for("   1   1  alpha line 1");
+    // Only what was asked for is open, and the rest now counts its lines.
+    assert!(screen.contains("▼ 2 unchanged lines"), "{screen}");
+    assert!(screen.contains("▼ 43 unchanged lines"), "{screen}");
+    // On to the next file, which is not loaded yet.
+    revu.press("]");
+    revu.wait_for("▼ 26 unchanged lines");
+    revu.press("O");
+    revu.wait_for("▲ 26 unchanged lines");
+    revu.press("/beta line 50\r");
+    revu.wait_for("beta line 51");
+
+    // A comment there cannot hang on a line at GitHub, so it says where it is.
+    revu.press("/alpha line 40\r");
+    revu.wait_for("alpha line 40");
+    let row = |screen: &str| {
+        screen
+            .lines()
+            .position(|line| line.contains("alpha line 40"))
+    };
+    let at = row(&revu.screen()).expect("line 40 on screen") as u16;
+    revu.mouse(0, 60, at, 'M');
+    revu.mouse(0, 60, at, 'm');
+    revu.wait_for("line 41");
+    revu.press("\rFar away\r");
+    revu.wait_for("┃ Far away");
+    revu.quit();
+
+    // It is still there the next time, though the diff does not have its line.
+    let mut revu = sandbox.revu(&["pr", "7", "--mode", "stack"]);
+    revu.wait_for("▲ 43 unchanged lines");
+    revu.press(".");
+    revu.wait_for("┃ Far away");
+    revu.press("S\r");
+    revu.wait_for("submitted 1 comment");
+    let review = sandbox.read("review");
+    assert!(review.contains(r#""comments":[]"#), "{review}");
+    assert!(review.contains("alpha.txt:41"), "{review}");
+    revu.quit();
+
+    // Lines of another version are never shown.
+    sandbox.script("gh", &gh.replace("cat \"${f", "sort -r \"${f"));
+    let mut revu = sandbox.revu(&["pr", "7", "--mode", "stack"]);
+    revu.wait_for("▼ 1 unchanged lines");
+    revu.press("o");
+    revu.wait_for("alpha.txt did not load: the file does not match the diff");
+    revu.quit();
 }

@@ -9,7 +9,8 @@ use serde_json::{json, Value};
 
 use crate::comments::{Comment, LinePos};
 use crate::diff::{DiffModel, LineKind};
-use crate::forge::{Forge, Verdict, Version};
+use crate::forge::{items, url_part, Forge, Verdict, Version};
+use crate::overview::{Check, Outcome, Overview, Remark, Thread};
 use crate::render::{parse_hunk_new_start, parse_hunk_old_start};
 
 /// Where a merge request lives, and the commits its diff compares.
@@ -60,6 +61,121 @@ pub fn diff(number: u64) -> Result<String> {
     // Without `--raw`, GitLab leaves out the lines of large files.
     let number = number.to_string();
     glab(&["mr", "diff", &number, "--raw", "--color=never"], "")
+}
+
+/// <https://docs.gitlab.com/api/discussions/#list-all-merge-request-discussion-items>
+/// <https://docs.gitlab.com/api/jobs/#list-all-jobs-for-a-pipeline>
+pub fn overview(number: u64, label: String) -> Result<Overview> {
+    let about = view(Some(number))?;
+    let mut overview = Overview::new(label);
+    let state = match (about["state"].as_str(), about["draft"].as_bool()) {
+        (Some("opened"), Some(true)) => "draft",
+        (Some("opened"), _) => "open",
+        (state, _) => state.unwrap_or("unknown"),
+    };
+    overview.describe(
+        about["title"].as_str(),
+        state,
+        about["author"]["username"].as_str(),
+        [&about["source_branch"], &about["target_branch"]].map(Value::as_str),
+        about["description"].as_str(),
+    );
+    let project = about["project_id"].as_u64().context("no GitLab project")?;
+    let pipeline = &about["head_pipeline"];
+    let all = |path: String| {
+        let path = format!("{path}?per_page=100");
+        items(&glab(&["api", "--paginate", &path], "")?)
+    };
+    let request = format!("projects/{project}/merge_requests/{number}");
+    let (discussions, jobs, approvals) = std::thread::scope(|scope| {
+        let approvals = scope.spawn(|| call("GET", &format!("{request}/approvals"), None));
+        let jobs = scope.spawn(|| {
+            let Some(id) = pipeline["id"].as_u64() else {
+                return Ok(Vec::new());
+            };
+            // For a fork's merge request it may have run in the fork.
+            let project = pipeline["project_id"].as_u64().unwrap_or(project);
+            all(format!("projects/{project}/pipelines/{id}/jobs"))
+        });
+        let discussions = all(format!("{request}/discussions"));
+        (discussions, jobs.join(), approvals.join())
+    });
+    match approvals {
+        Ok(Ok(approvals)) => overview.remarks = approved(&approvals),
+        _ => overview.note("its approvals did not load"),
+    }
+    match jobs {
+        Ok(Ok(jobs)) => overview.checks = jobs.iter().map(check).collect(),
+        _ => overview.note("its pipeline did not load"),
+    }
+    match discussions {
+        Ok(discussions) => {
+            let head = &about["diff_refs"]["head_sha"];
+            for discussion in &discussions {
+                discuss(&mut overview, discussion, head);
+            }
+        }
+        Err(_) => overview.note("its comments did not load"),
+    }
+    Ok(overview)
+}
+
+/// Who approves of it now. The discussion also records approvals that were
+/// withdrawn, or that new commits reset.
+/// <https://docs.gitlab.com/api/merge_request_approvals/>
+fn approved(approvals: &Value) -> Vec<Remark> {
+    let by = approvals["approved_by"].as_array().into_iter().flatten();
+    by.map(|by| Remark::new(by["user"]["username"].as_str(), "approved", ""))
+        .collect()
+}
+
+fn check(job: &Value) -> Check {
+    let outcome = match job["status"].as_str().unwrap_or_default() {
+        "success" => Outcome::Passed,
+        "failed" if job["allow_failure"] == true => Outcome::Neutral,
+        "failed" | "canceled" | "canceling" => Outcome::Failed,
+        "skipped" | "manual" => Outcome::Neutral,
+        _ => Outcome::Running,
+    };
+    Check::new(job["name"].as_str().unwrap_or_default(), outcome)
+}
+
+/// Add a discussion, which is about a line or about everything.
+fn discuss(overview: &mut Overview, discussion: &Value, head: &Value) {
+    let notes = discussion["notes"].as_array().into_iter().flatten();
+    let notes: Vec<&Value> = notes.collect();
+    let Some(first) = notes.first() else { return };
+    let remarks = notes.iter().filter_map(|note| {
+        // GitLab records everything that happens, down to a changed label.
+        let said = note["system"] != true;
+        let author = note["author"]["username"].as_str();
+        let body = note["body"].as_str().unwrap_or_default();
+        said.then(|| Remark::new(author, "", body))
+    });
+    let position = &first["position"];
+    let place = |name: &str| position[name].as_u64().map(|line| line as usize);
+    let Some(path) = position["new_path"].as_str() else {
+        overview.remarks.extend(remarks);
+        return;
+    };
+    overview.threads.push(Thread {
+        path: path.to_string(),
+        line: place("new_line").or(place("old_line")),
+        removed: place("new_line").is_none(),
+        // GitLab moves the position along for as long as the line exists.
+        outdated: position["head_sha"] != *head,
+        resolved: first["resolved"] == true,
+        remarks: remarks.collect(),
+        pos: None,
+    });
+}
+
+/// <https://docs.gitlab.com/api/repository_files/#retrieve-a-raw-file-from-a-repository>
+pub fn file(refs: &Refs, commit: &str, path: &str) -> Result<String> {
+    let (path, commit) = (url_part(path), url_part(commit));
+    let project = refs.project;
+    let path = format!("projects/{project}/repository/files/{path}/raw?ref={commit}");
+    glab(&["api", &path], "")
 }
 
 /// A line as GitLab names it, with its number on each side. For an added or
@@ -302,6 +418,45 @@ pub fn sha1_hex(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_discussion_is_about_a_line_or_about_everything() {
+        let mut overview = Overview::default();
+        let note = |body: &str, system: bool, position: Value| {
+            json!({"notes": [{
+                "author": {"username": "dana"}, "body": body, "system": system,
+                "resolved": false, "position": position,
+            }]})
+        };
+        let head = json!("h");
+        for discussion in [
+            note("Hello", false, Value::Null),
+            note("approved this merge request", true, Value::Null),
+            note("added ~3 label", true, Value::Null),
+            note(
+                "Why?",
+                false,
+                json!({"head_sha": "h", "new_path": "a", "new_line": null, "old_line": 4}),
+            ),
+            note(
+                "Old",
+                false,
+                json!({"head_sha": "g", "new_path": "a", "new_line": 5, "old_line": null}),
+            ),
+        ] {
+            discuss(&mut overview, &discussion, &head);
+        }
+        let dana = |action, text| Remark::new(Some("dana"), action, text);
+        assert_eq!(overview.remarks, [dana("", "Hello")]);
+        let approvals = json!({"approved_by": [{"user": {"username": "dana"}}]});
+        assert_eq!(approved(&approvals), [dana("approved", "")]);
+        let threads: Vec<_> = overview
+            .threads
+            .iter()
+            .map(|t| (t.line, t.removed, t.outdated))
+            .collect();
+        assert_eq!(threads, [(Some(4), true, false), (Some(5), false, true)]);
+    }
+
     use super::*;
     use crate::diff::parse_unified_diff;
 

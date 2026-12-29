@@ -13,7 +13,8 @@ use crate::comments::{Comment, Comments, LinePos};
 use crate::diff::{
     binary_note, revealed, DiffLine, DiffModel, FileDiff, FileStatus, Hunk, LineKind,
 };
-use crate::fold::{compute_hunk_folds, file_fold_id, is_expanded, is_generated, FoldId};
+use crate::expand::{self, Gap};
+use crate::fold::{compute_hunk_folds, file_fold_id, gap_id, is_expanded, is_generated, FoldId};
 use crate::highlight::{Highlighter, Paint};
 use crate::theme::Theme;
 
@@ -174,6 +175,11 @@ pub fn render_layout(
     if !whole.is_empty() {
         whole.push(Line::from(""));
         rendered.prepend(whole);
+    }
+    if let Some(overview) = &comments.overview {
+        let (rows, bars) = overview.rows(theme, folds, width);
+        rendered.prepend(rows);
+        rendered.fold_bars.splice(0..0, bars);
     }
     rendered
 }
@@ -372,9 +378,12 @@ pub fn comment_rows(
     let on_removed = line.removed.into_iter().flat_map(|pos| comments.at(pos));
     let on_removed = on_removed.map(|comment| ("on the removed line: ", comment));
     let on_line = comments.at(line.pos).map(|comment| ("", comment));
+    let sides = line.removed.into_iter().chain([line.pos]);
+    let others = sides.flat_map(|pos| comments.threads_at(pos));
     on_removed
         .chain(on_line)
         .flat_map(|(side, comment)| thread_rows(comment, side, theme, width))
+        .chain(others.flat_map(|thread| thread.rows(theme, width)))
         .collect()
 }
 
@@ -405,7 +414,7 @@ fn thread_rows(comment: &Comment, side: &str, theme: &Theme, width: u16) -> Vec<
 }
 
 /// Break `text` into lines at most `width` columns wide, at spaces where it can.
-fn wrap_words(text: &str, width: usize) -> Vec<String> {
+pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
     let mut used = 0;
@@ -555,6 +564,15 @@ fn stack_rows(
             // when headers are off) for `{`/`}` navigation.
             hunk_starts.push(out.len());
             push_hunk_header(&mut out, hunk, opts, theme);
+            push_gap(
+                &mut out,
+                &mut fold_bars,
+                file,
+                file_idx,
+                hunk_idx,
+                opts,
+                theme,
+            );
             let pos = |line| LinePos {
                 file: file_idx,
                 hunk: hunk_idx,
@@ -707,6 +725,10 @@ fn stack_rows(
             }
         }
 
+        if !file_collapsed {
+            let end = file.hunks.len();
+            push_gap(&mut out, &mut fold_bars, file, file_idx, end, opts, theme);
+        }
         out.push(Line::from(""));
     }
     RenderedDiff {
@@ -719,12 +741,37 @@ fn stack_rows(
     }
 }
 
+/// The bar for the lines that a pull request's diff leaves out above a hunk, or
+/// below the last one.
+fn push_gap(
+    out: &mut Vec<Line<'static>>,
+    fold_bars: &mut Vec<(usize, FoldId)>,
+    file: &FileDiff,
+    file_idx: usize,
+    hunk: usize,
+    opts: &RenderOptions,
+    theme: &Theme,
+) {
+    let Some(gap) = expand::gap(file, hunk).filter(|_| !opts.context_collapsed) else {
+        return;
+    };
+    fold_bars.push((out.len(), gap_id(file_idx, hunk)));
+    out.push(match gap {
+        Gap::Lines(count) => fold_bar_line(count, false, theme),
+        Gap::Unknown => fold_bar("more unchanged lines", false, theme),
+    });
+}
+
 /// One collapsible fold bar: `▼ N unchanged lines` when collapsed, `▲ N
 /// unchanged lines` when expanded (the expanded header gives re-collapse a row
 /// to target). Drawn dim in the gutter color so it reads as chrome, not content.
 fn fold_bar_line(hidden: usize, expanded: bool, theme: &Theme) -> Line<'static> {
+    fold_bar(&format!("{hidden} unchanged lines"), expanded, theme)
+}
+
+pub fn fold_bar(what: &str, expanded: bool, theme: &Theme) -> Line<'static> {
     let arrow = if expanded { '▲' } else { '▼' };
-    let text = format!("  {arrow} {hidden} unchanged lines");
+    let text = format!("  {arrow} {what}");
     Line::from(Span::styled(
         text,
         Style::default()
@@ -764,14 +811,7 @@ fn file_collapse_bar(
 /// diff body behind a one-line summary; expanded (`▲`) gives re-collapse a row to
 /// target. Drawn like a normal fold bar so it reads as the same chrome.
 fn file_fold_bar_line(hidden: usize, why: &str, expanded: bool, theme: &Theme) -> Line<'static> {
-    let arrow = if expanded { '▲' } else { '▼' };
-    let text = format!("  {arrow} {hidden} lines hidden ({why})");
-    Line::from(Span::styled(
-        text,
-        Style::default()
-            .fg(theme.gutter)
-            .add_modifier(Modifier::DIM),
-    ))
+    fold_bar(&format!("{hidden} lines hidden ({why})"), expanded, theme)
 }
 
 /// Column separator between the old (left) and new (right) panes in split view.
@@ -830,6 +870,15 @@ fn split_rows(
             }
             hunk_starts.push(out.len());
             push_hunk_header(&mut out, hunk, opts, theme);
+            push_gap(
+                &mut out,
+                &mut fold_bars,
+                file,
+                file_idx,
+                hunk_idx,
+                opts,
+                theme,
+            );
             let pos = |line| LinePos {
                 file: file_idx,
                 hunk: hunk_idx,
@@ -955,6 +1004,10 @@ fn split_rows(
             }
         }
 
+        if !file_collapsed {
+            let end = file.hunks.len();
+            push_gap(&mut out, &mut fold_bars, file, file_idx, end, opts, theme);
+        }
         out.push(Line::from(""));
     }
     RenderedDiff {
@@ -1010,6 +1063,15 @@ fn vertical_rows(
             }
             hunk_starts.push(out.len());
             push_hunk_header(&mut out, hunk, opts, theme);
+            push_gap(
+                &mut out,
+                &mut fold_bars,
+                file,
+                file_idx,
+                hunk_idx,
+                opts,
+                theme,
+            );
             let pos = |line| LinePos {
                 file: file_idx,
                 hunk: hunk_idx,
@@ -1100,6 +1162,10 @@ fn vertical_rows(
             }
         }
 
+        if !file_collapsed {
+            let end = file.hunks.len();
+            push_gap(&mut out, &mut fold_bars, file, file_idx, end, opts, theme);
+        }
         out.push(Line::from(""));
     }
     RenderedDiff {
