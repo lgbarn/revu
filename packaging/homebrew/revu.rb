@@ -1,18 +1,12 @@
-# Homebrew formula for revu (prebuilt-binary formula).
+# Template of the Homebrew formula for revu, which installs the prebuilt binaries.
 #
-# This is a TEMPLATE kept in-repo. It is NOT a live tap on its own. To make
-# `brew install <tap>/revu` work, a human must:
+# This is not the formula that `brew install lgbarn/tap/revu` reads. That one is
+# `Formula/revu.rb` in lgbarn/homebrew-tap. On each release, the `update-tap` job in
+# .github/workflows/release.yml makes it from this file: it sets the version, fills in
+# the four checksums, and leaves out these comments. So change the formula here, not in
+# the tap. See "Maintaining the tap" in README.md.
 #
-#   1. Create the tap repository (a HUMAN DECISION - suggested name:
-#      `lgbarn/homebrew-tap`, which Homebrew resolves as the tap
-#      `lgbarn/tap`). Any `homebrew-<name>` repo under the org works.
-#   2. Copy this file to `Formula/revu.rb` in that repo.
-#   3. Per release: bump `version` and fill in the four `sha256` values below
-#      with the checksums of the uploaded release tarballs, e.g.:
-#         shasum -a 256 revu-aarch64-apple-darwin.tar.gz
-#      (The release workflow uploads `revu-<target>.tar.gz` for each target.)
-#
-# Until the sha256 values are filled, `brew install` will refuse to proceed.
+# The job finds its places by the `version` line and the TODO_FILL_SHA256 names.
 class Revu < Formula
   desc "Fast, memory-safe terminal diff/review tool"
   homepage "https://github.com/lgbarn/revu"

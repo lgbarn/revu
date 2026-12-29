@@ -131,6 +131,10 @@ svg { max-width: 100%; }
   <p class="muted">Read-only product review of the tracked Rust application, tests, configuration, packaging, and documented behavior. The untracked <code>AGENTS.md</code> was excluded from product findings. Review date: 2026-07-09.</p>
 
   <div class="callout">
+    <strong>This is a record, not the current state.</strong> It describes the code of its date, shortly after version 0.3.1, and its file and line numbers refer to that code. The fixes were released in 0.4.0. <a href="https://github.com/lgbarn/revu/blob/main/CHANGELOG.md">CHANGELOG.md</a> has what changed since, including the results of later security reviews.
+  </div>
+
+  <div class="callout">
     <strong class="pos">Remediation status: SHIP-READY</strong><br>
     All confirmed findings were remediated on 2026-07-09. The final gate passes 189 tests, formatting, Clippy with warnings denied, and the 141/155 crate budget. <code>cargo deny check</code> and <code>cargo audit</code> pass, and the security, correctness, and quality re-reviews are SHIP-READY. The original review and its pre-remediation verdict are preserved below.
   </div>

@@ -113,8 +113,7 @@ fn whole_lines(old: &str, new: &str) -> (ByteRanges, ByteRanges) {
 /// `unicode` feature (which would add a transitive dep) — a deliberate
 /// dep-minimizing choice; finer sub-word splitting is a later refinement.
 ///
-/// Public so the renderer's tests — and a future split layout — can reuse the
-/// exact span computation.
+/// [`compute_word_emphasis`] stores the result on the model.
 pub fn word_emphasis(old: &str, new: &str) -> (ByteRanges, ByteRanges) {
     if old == new {
         return (Vec::new(), Vec::new());

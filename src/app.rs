@@ -1,5 +1,5 @@
-//! Terminal setup and the interactive review loop shared by `diff`, `pager`,
-//! and `patch` (via [`review_text`]).
+//! Terminal setup and the interactive review loop shared by every command that
+//! shows a diff (via [`review_text`]).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
@@ -179,10 +179,10 @@ fn apply_saved_view_state(
     opts.context_collapsed = state.context_collapsed;
 }
 
-/// Parse unified diff text and review it interactively. Shared by `diff`,
-/// `pager`, and `patch` so there is a single render-loop path. `overrides`
-/// are the CLI display flags (empty for `pager`/`patch`). `reload`, when set,
-/// re-fetches the diff for the `r` key; `None` disables reload (piped stdin).
+/// Parse unified diff text and review it interactively. Shared by every command
+/// that shows a diff, so there is a single render-loop path. `overrides` are the
+/// CLI display flags. `reload`, when set, re-fetches the diff for the `r` key;
+/// `None` disables reload (piped stdin).
 pub fn review_text(
     diff_text: &str,
     overrides: &ConfigOverrides,
@@ -377,7 +377,7 @@ enum Input {
 
 /// Wait for a key, the mouse, or a resize.
 ///
-/// Once its terminal is gone, crossterm 0.28 reads the end of input over and over
+/// Once its terminal is gone, crossterm 0.29 reads the end of input over and over
 /// and never returns, on a full CPU core. So the wait happens here, and crossterm
 /// is only asked when it can answer.
 fn wait_for_input(timeout: Duration) -> Result<Input> {
@@ -437,9 +437,8 @@ fn register_termination_signals() -> Result<Arc<AtomicUsize>> {
 /// app, so the terminal's own click-drag text selection is suspended while
 /// reviewing (most terminals still select on Shift+drag).
 ///
-/// ponytail: the panic hook ratatui installs restores the screen but not mouse
-/// capture, so a panic can leave capture on. Acceptable — a crash is rare and
-/// the next program's init resets it; wire a custom hook only if it bites.
+/// The panic hook ratatui installs restores the screen, but leaves mouse capture and
+/// bracketed paste on. [`install_mouse_cleanup_panic_hook`] turns them off.
 fn init_review_terminal() -> DefaultTerminal {
     let terminal = crate::tui::init();
     // Best-effort: a terminal that rejects mouse capture just won't wheel-scroll;
@@ -797,8 +796,8 @@ fn run_loop(
 ) -> Result<()> {
     let mut file_count = model.files.len();
     // Blame gutter (`B`): off until toggled; `blame_cache` maps a file index to
-    // its `git blame` of the working tree, fetched lazily on first toggle and
-    // reused. `blame_now` stamps the relative ages.
+    // its `git blame`, fetched lazily on first toggle and reused. `blame_now`
+    // stamps the relative ages.
     let mut blame_on = false;
     let mut blame_cache: HashMap<usize, Vec<crate::blame::BlameLine>> = HashMap::new();
     let blame_now = std::time::SystemTime::now()
@@ -2303,7 +2302,7 @@ struct ReviewFrame<'a> {
     offset: usize,
     /// Horizontal scroll offset in columns (0 unless the user arrowed sideways).
     h_offset: u16,
-    /// Total rendered line count (already clamped to `u16::MAX`).
+    /// Total rendered row count, with wrapped lines as several rows.
     total: usize,
     visual_rows: &'a VisualRows,
     wrap: bool,
@@ -2645,8 +2644,8 @@ fn blame_source(context: &ReviewContext) -> (GitAdapter, Option<&str>) {
 }
 
 /// Fetch `git blame` for every file in `summaries`, keyed by file
-/// index. A file whose blame fails (e.g. revu launched from a subdir) is simply
-/// omitted, so its gutter renders blank rather than wrong.
+/// index. A file whose blame fails (e.g. an untracked one) is simply omitted, so its
+/// gutter renders blank rather than wrong.
 fn fetch_all_blame(
     summaries: &[FileSummary],
     context: &ReviewContext,

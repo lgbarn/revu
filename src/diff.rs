@@ -16,8 +16,8 @@ pub struct DiffLine {
     pub content: String,
     /// Byte ranges into `content` that changed relative to the paired line, for
     /// intra-line word-level emphasis. Empty unless filled by
-    /// [`crate::worddiff::compute_word_emphasis`]. Carried on the model so a
-    /// future split layout can emphasize the same segments.
+    /// [`crate::worddiff::compute_word_emphasis`]. Carried on the model so that
+    /// every layout emphasizes the same segments.
     pub emphasis: Vec<(usize, usize)>,
     /// Whether git's `--color-moved` classified this added/removed line as part
     /// of a moved block (vs a genuine add/remove). Set only by

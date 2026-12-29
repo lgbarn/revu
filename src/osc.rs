@@ -1,6 +1,7 @@
 //! OSC 52 clipboard copy: a one-shot terminal escape that sets the system
 //! clipboard, written directly to the terminal (not through ratatui's cell
-//! buffer), so it works over SSH and inside tmux with no clipboard daemon.
+//! buffer), so it works over SSH with no clipboard daemon. tmux drops it unless its
+//! `set-clipboard` option is `on`.
 //!
 //! Pure and dependency-free: a tiny base64 encoder (OSC 52 payloads are
 //! base64) plus the escape builder and the line-range text extraction, all

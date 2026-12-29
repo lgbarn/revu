@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The README covers every command, flag, key, setting, and environment variable, and
+  how to set up `git difftool`. It also says which view settings revu remembers, and
+  that they win over `config.toml`.
+
+### Fixed
+
+- `revu difftool --help` says what its last argument is for.
+
 ## [0.6.0] - 2026-12-29
 
 ### Added
@@ -220,6 +230,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tests for diff-path parsing, the commit-metadata header, scoped blame reuse, and
   the layout-cycle.
 
+## [0.2.0] - 2026-06-27
+
+### Added
+
+- Search in the diff: `/`, then `n` / `N` for the next and previous match (#59).
+- Lockfiles, minified bundles, source maps, and common generated code start folded
+  (#60).
+- Keys for half a page (`d` / `u`), the next and previous hunk (`}` / `{`), and
+  sideways scrolling (`Left` / `Right`) (#62), and scrolling with the mouse wheel
+  (#63).
+- `revu diff --pr <N>` reviews a GitHub pull request through `gh` (#66).
+- A `vertical` layout, with the old block above the new one (#67).
+- `r` loads the diff again (#68).
+- A blame gutter (`B`) for working-tree diffs (#69).
+- Drag over lines to copy them, also over SSH (OSC 52) (#70).
+- Working-tree and staged diffs refresh by themselves (#77). `L` switches that off
+  and on (#78), as do `--live` / `--no-live` and the `live` and `live_interval_ms`
+  settings (#79).
+
+### Fixed
+
+- `transparent_background` in `config.toml` works. It was read, but did nothing (#64).
+- After scrolling sideways, going to a search match no longer leaves it off screen
+  (#65).
+
 ## [0.1.5] - 2026-06-26
 
 ### Added
@@ -290,7 +325,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 [0.5.0]: https://github.com/lgbarn/revu/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/lgbarn/revu/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/lgbarn/revu/compare/v0.3.0...v0.3.1
-[0.3.0]: https://github.com/lgbarn/revu/compare/v0.1.5...v0.3.0
+[0.3.0]: https://github.com/lgbarn/revu/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/lgbarn/revu/compare/v0.1.5...v0.2.0
 [0.1.5]: https://github.com/lgbarn/revu/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/lgbarn/revu/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/lgbarn/revu/compare/v0.1.2...v0.1.3

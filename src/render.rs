@@ -1,4 +1,5 @@
-//! Turns a [`DiffModel`] into renderable lines for the unified (stack) view.
+//! Turns a [`DiffModel`] into renderable lines, in each of the layouts that
+//! [`LayoutMode`] names.
 //!
 //! This is a pure function over the model, so the same output that the live UI
 //! draws can be snapshot-tested against an in-memory buffer.
@@ -18,8 +19,7 @@ use crate::fold::{compute_hunk_folds, file_fold_id, gap_id, is_expanded, is_gene
 use crate::highlight::{Highlighter, Paint};
 use crate::theme::Theme;
 
-/// The layout the renderer emits: the classic unified (stack) view, or a
-/// side-by-side two-column (split) view. `Copy` so it lives cheaply on
+/// The layout the renderer emits. `Copy` so it lives cheaply on
 /// [`RenderOptions`]. The app resolves `auto` to one of these per frame from the
 /// terminal width; the renderer itself only ever sees a concrete choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,7 +33,7 @@ pub enum LayoutMode {
     Vertical,
 }
 
-/// Display toggles that change what `render_lines` emits. Distinct from the
+/// Display toggles that change what [`render_layout`] emits. Distinct from the
 /// app's `wrap` toggle, which is a [`Paragraph`](crate::tui::widgets::Paragraph)
 /// property (line wrapping is not a line-content concern).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,15 +47,14 @@ pub struct RenderOptions {
     pub hunk_headers: bool,
     /// Collapse (omit) context lines, showing only added/removed lines.
     pub context_collapsed: bool,
-    /// Stack (unified) vs split (side-by-side) layout. Default [`LayoutMode::Stack`]
-    /// so every existing caller keeps byte-identical unified output.
+    /// The layout. Default [`LayoutMode::Stack`].
     pub mode: LayoutMode,
 }
 
 impl Default for RenderOptions {
     fn default() -> Self {
         // Mirrors the config defaults: numbers + headers on, context expanded,
-        // unified layout (split is opt-in via `--mode`/the `m` key).
+        // unified layout (the others are opt-in via `--mode`/the `m` key).
         Self {
             line_numbers: true,
             hunk_headers: true,
@@ -71,7 +70,7 @@ impl Default for RenderOptions {
 ///
 /// `fold_bars` maps the rendered ROW index of each fold bar (collapsed `▼` or
 /// expanded `▲`) to its [`FoldId`], ascending by row, so the app can find the
-/// fold nearest the viewport to toggle. Only the stack layout produces folds.
+/// fold nearest the viewport to toggle.
 #[derive(Debug, Clone)]
 pub struct RenderedDiff {
     pub lines: Vec<Line<'static>>,
