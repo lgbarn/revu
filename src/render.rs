@@ -173,6 +173,11 @@ pub fn render_layout(
         whole.push(Line::from(""));
         rendered.prepend(whole);
     }
+    if let Some(overview) = &comments.overview {
+        let (rows, bars) = overview.rows(theme, folds, width);
+        rendered.prepend(rows);
+        rendered.fold_bars.splice(0..0, bars);
+    }
     rendered
 }
 
@@ -370,9 +375,12 @@ pub fn comment_rows(
     let on_removed = line.removed.into_iter().flat_map(|pos| comments.at(pos));
     let on_removed = on_removed.map(|comment| ("on the removed line: ", comment));
     let on_line = comments.at(line.pos).map(|comment| ("", comment));
+    let sides = line.removed.into_iter().chain([line.pos]);
+    let others = sides.flat_map(|pos| comments.threads_at(pos));
     on_removed
         .chain(on_line)
         .flat_map(|(side, comment)| thread_rows(comment, side, theme, width))
+        .chain(others.flat_map(|thread| thread.rows(theme, width)))
         .collect()
 }
 
@@ -403,7 +411,7 @@ fn thread_rows(comment: &Comment, side: &str, theme: &Theme, width: u16) -> Vec<
 }
 
 /// Break `text` into lines at most `width` columns wide, at spaces where it can.
-fn wrap_words(text: &str, width: usize) -> Vec<String> {
+pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
     let mut used = 0;
@@ -721,8 +729,12 @@ fn stack_rows(
 /// unchanged lines` when expanded (the expanded header gives re-collapse a row
 /// to target). Drawn dim in the gutter color so it reads as chrome, not content.
 fn fold_bar_line(hidden: usize, expanded: bool, theme: &Theme) -> Line<'static> {
+    fold_bar(&format!("{hidden} unchanged lines"), expanded, theme)
+}
+
+pub fn fold_bar(what: &str, expanded: bool, theme: &Theme) -> Line<'static> {
     let arrow = if expanded { '▲' } else { '▼' };
-    let text = format!("  {arrow} {hidden} unchanged lines");
+    let text = format!("  {arrow} {what}");
     Line::from(Span::styled(
         text,
         Style::default()
@@ -762,14 +774,7 @@ fn file_collapse_bar(
 /// diff body behind a one-line summary; expanded (`▲`) gives re-collapse a row to
 /// target. Drawn like a normal fold bar so it reads as the same chrome.
 fn file_fold_bar_line(hidden: usize, why: &str, expanded: bool, theme: &Theme) -> Line<'static> {
-    let arrow = if expanded { '▲' } else { '▼' };
-    let text = format!("  {arrow} {hidden} lines hidden ({why})");
-    Line::from(Span::styled(
-        text,
-        Style::default()
-            .fg(theme.gutter)
-            .add_modifier(Modifier::DIM),
-    ))
+    fold_bar(&format!("{hidden} lines hidden ({why})"), expanded, theme)
 }
 
 /// Column separator between the old (left) and new (right) panes in split view.

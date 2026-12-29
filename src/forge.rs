@@ -8,9 +8,11 @@ use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{anyhow, bail, Context, Result};
+use serde_json::Value;
 
 use crate::comments::Comment;
 use crate::diff::DiffModel;
+use crate::overview::Overview;
 use crate::vcs::git::GitAdapter;
 use crate::vcs::VcsAdapter;
 use crate::{github, gitlab};
@@ -271,6 +273,20 @@ impl PullRequest {
         Ok(text)
     }
 
+    /// Load what the pull request says besides its diff. Takes a few calls, so run
+    /// it beside the review. A part that fails to load is named in the result.
+    pub fn overview(&self) -> Overview {
+        let loaded = match self.forge {
+            Forge::GitHub => github::overview(self.number, self.label()),
+            Forge::GitLab => gitlab::overview(self.number, self.label()),
+        };
+        loaded.unwrap_or_else(|error| {
+            let mut failed = Overview::noting(self.label(), "its description did not load");
+            failed.note(&format!("{error:#}"));
+            failed
+        })
+    }
+
     /// Submit a review. Refuses when the pull request changed since it was loaded:
     /// the comments would land on other lines, or approve unseen code. Returns
     /// what the reviewer has to know when only part of it worked.
@@ -303,6 +319,18 @@ impl PullRequest {
             }
         }
     }
+}
+
+/// Every item in what a paged call printed: arrays, one for each page.
+pub fn items(text: &str) -> Result<Vec<Value>> {
+    let mut items = Vec::new();
+    for page in serde_json::Deserializer::from_str(text).into_iter::<Value>() {
+        match page? {
+            Value::Array(page) => items.extend(page),
+            other => items.push(other),
+        }
+    }
+    Ok(items)
 }
 
 #[cfg(test)]

@@ -19,6 +19,7 @@ mod highlight;
 mod live;
 mod open_window;
 mod osc;
+mod overview;
 mod pager;
 mod render;
 mod search;

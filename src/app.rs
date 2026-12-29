@@ -35,6 +35,7 @@ use crate::forge::{Forge, PullRequest, Verdict};
 use crate::highlight::Highlighter;
 use crate::live::DiffSource;
 use crate::osc;
+use crate::overview::{self, Overview};
 use crate::render::{
     comment_rows, file_at_offset, file_summaries, highlight_file, render_layout, split_cell_width,
     FileSummary, LayoutMode, LineRow, RenderOptions,
@@ -495,6 +496,16 @@ fn spawn_fetch(fetch: &ReloadFn) -> Receiver<Result<String>> {
     receiver
 }
 
+/// Load what a pull request says besides its diff, on another thread.
+fn spawn_overview(pr: &PullRequest) -> Receiver<Overview> {
+    let (sender, receiver) = mpsc::channel();
+    let pr = pr.clone();
+    std::thread::spawn(move || {
+        let _ = sender.send(pr.overview());
+    });
+    receiver
+}
+
 fn toggle_fold(expanded: &mut HashSet<FoldId>, id: FoldId) {
     if !expanded.insert(id) {
         expanded.remove(&id);
@@ -513,6 +524,9 @@ fn remap_folds(expanded: &HashSet<FoldId>, old: &DiffModel, new: &DiffModel) -> 
     expanded
         .iter()
         .filter_map(|id| {
+            if id.file == overview::PANEL {
+                return Some(*id);
+            }
             let path = old.files.get(id.file)?.path.as_str();
             let file = *new_index.get(path)?;
             Some(FoldId { file, ..*id })
@@ -750,6 +764,12 @@ fn run_loop(
     let mut last_fetch = Instant::now();
     // A live fetch running on another thread, so a slow git never blocks input.
     let mut pending_fetch: Option<Receiver<Result<String>>> = None;
+    // The pull request's description and discussion, which load beside the review.
+    let mut pending_overview = context.pr.as_ref().map(spawn_overview);
+    if let Some(pr) = &context.pr {
+        let loading = "loading its description, checks, and comments…";
+        comments.overview = Some(Overview::noting(pr.label(), loading));
+    }
 
     loop {
         if termination_signal.load(Ordering::Relaxed) != 0 {
@@ -842,10 +862,8 @@ fn run_loop(
 
         // Start at the agent's first finding: that is what there is to answer.
         if !std::mem::replace(&mut started, true) {
-            let finding = Comment::is_finding;
-            if let Some((pos, removed)) =
-                next_comment(comments, finding, &line_rows, None, 0, false)
-            {
+            let finding = |pos| comments.at(pos).any(Comment::is_finding);
+            if let Some((pos, removed)) = next_comment(finding, &line_rows, None, 0, false) {
                 cursor = Some(pos);
                 on_removed = removed;
                 reveal_cursor = true;
@@ -1073,7 +1091,24 @@ fn run_loop(
             }
         }
 
-        let tick = if pending_fetch.is_some() { 50 } else { 250 };
+        let loaded = pending_overview.as_ref().map(Receiver::try_recv);
+        if let Some(Ok(overview)) = loaded {
+            pending_overview = None;
+            // At the very top, the reader is reading this.
+            if offset > 0 || cursor.is_some() {
+                keep_place = place_of(model, &file_starts, &visual_rows, offset);
+            }
+            comments.overview = Some(overview);
+            comments.relocate(model);
+            needs_render = true;
+            continue;
+        }
+
+        let tick = if pending_fetch.is_some() || pending_overview.is_some() {
+            50
+        } else {
+            250
+        };
         match wait_for_input(Duration::from_millis(tick))? {
             Input::Ready => {}
             Input::None => continue,
@@ -1256,7 +1291,11 @@ fn run_loop(
                         send_menu = None;
                         notice = Some(match SEND_CHOICES[choice] {
                             None => send_to_agent(comments, model, agent_waiting),
-                            Some(verdict) => submit_review(pr, verdict, comments, model),
+                            Some(verdict) => {
+                                let outcome = submit_review(pr, verdict, comments, model);
+                                pending_overview = Some(spawn_overview(pr));
+                                outcome
+                            }
                         });
                         needs_render = true;
                     }
@@ -1441,8 +1480,11 @@ fn run_loop(
                 // Go to the next or previous comment, from either side.
                 KeyCode::Char('.' | ',') => {
                     let back = key.code == KeyCode::Char(',');
-                    match next_comment(comments, |_| true, &line_rows, cursor, logical_offset, back)
-                    {
+                    let talked = |pos| {
+                        comments.at(pos).next().is_some()
+                            || comments.threads_at(pos).any(|thread| !thread.resolved)
+                    };
+                    match next_comment(talked, &line_rows, cursor, logical_offset, back) {
                         Some((pos, removed)) => {
                             cursor = Some(pos);
                             on_removed = removed;
@@ -1513,6 +1555,7 @@ fn run_loop(
                         match fetch() {
                             Ok(text) => {
                                 reload_notice = None;
+                                pending_overview = context.pr.as_ref().map(spawn_overview);
                                 *model = build_model(&text);
                                 apply_path_hint(model, &context);
                                 comments.relocate(model);
@@ -1771,12 +1814,11 @@ fn range_ends(start: Option<LinePos>, pos: Option<LinePos>) -> (Option<LinePos>,
     }
 }
 
-/// The nearest line with a `wanted` comment after the cursor (or before it, going `back`), and
+/// The nearest `wanted` line after the cursor (or before it, going `back`), and
 /// whether it is a removed line beside a new one. Without a cursor, looks from
 /// row `top`. Goes round at either end.
 fn next_comment(
-    comments: &Comments,
-    wanted: impl Fn(&Comment) -> bool,
+    wanted: impl Fn(LinePos) -> bool,
     line_rows: &[LineRow],
     cursor: Option<LinePos>,
     top: usize,
@@ -1796,7 +1838,7 @@ fn next_comment(
             (first, first)
         }
     };
-    let found = |&&(_, pos, _): &&(usize, LinePos, bool)| comments.at(pos).any(&wanted);
+    let found = |&&(_, pos, _): &&(usize, LinePos, bool)| wanted(pos);
     let side = if back {
         let (start, end) = sides.split_at(before);
         start.iter().rev().chain(end.iter().rev()).find(found)

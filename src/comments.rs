@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::diff::{revealed, DiffLine, DiffModel, FileDiff, Hunk, LineKind};
 use crate::gitlab::sha1_hex;
+use crate::overview::{Overview, Thread};
 use crate::render::{parse_hunk_new_start, parse_hunk_old_start};
 use crate::store::{Presence, Review, Reviews, Stamp, Store};
 
@@ -53,6 +54,17 @@ fn side_lines(hunk: &Hunk, removed: bool) -> Vec<(usize, Option<usize>, &DiffLin
         .enumerate()
         .map(|(nth, (index, line))| (index, start.map(|start| start + nth), line))
         .collect()
+}
+
+/// The line numbered `number` on one side of a file.
+pub fn line_at(model: &DiffModel, path: &str, number: usize, removed: bool) -> Option<LinePos> {
+    let file = model.files.iter().position(|file| file.path == path)?;
+    let mut hunks = model.files[file].hunks.iter().enumerate();
+    hunks.find_map(|(hunk, lines)| {
+        let lines = side_lines(lines, removed);
+        let line = lines.iter().find(|&&(_, n, _)| n == Some(number))?.0;
+        Some(LinePos { file, hunk, line })
+    })
 }
 
 /// The commit whose diff holds `file`, from the header above it: the nearest one
@@ -438,6 +450,8 @@ pub struct Comments {
     findings_hidden: bool,
     /// Why the review could not be saved, until the app has said so.
     problem: Option<String>,
+    /// What other people say about the pull request under review.
+    pub overview: Option<Overview>,
 }
 
 impl Default for Comments {
@@ -452,6 +466,7 @@ impl Default for Comments {
             presence: None,
             findings_hidden: false,
             problem: None,
+            overview: None,
         }
     }
 }
@@ -589,7 +604,12 @@ impl Comments {
 
     /// Whether there is nothing to show, from anyone.
     pub fn is_empty(&self) -> bool {
-        self.items().is_empty()
+        self.items().is_empty() && self.overview.is_none()
+    }
+
+    pub fn threads_at(&self, pos: LinePos) -> impl Iterator<Item = &Thread> {
+        let overview = self.overview.iter();
+        overview.flat_map(move |overview| overview.threads_at(pos))
     }
 
     pub fn count_label(&self) -> String {
@@ -706,7 +726,10 @@ impl Comments {
 
     /// Follow the commented lines into a refreshed model.
     pub fn relocate(&mut self, model: &DiffModel) {
-        if !self.is_empty() {
+        if let Some(overview) = &mut self.overview {
+            overview.place(model);
+        }
+        if !self.items().is_empty() {
             self.edit(model, |_, _| {});
         }
     }

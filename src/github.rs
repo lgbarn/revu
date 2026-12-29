@@ -4,7 +4,8 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
 use crate::comments::Comment;
-use crate::forge::{Forge, Verdict, Version};
+use crate::forge::{items, Forge, Verdict, Version};
+use crate::overview::{Check, Outcome, Overview, Remark, Thread};
 
 fn gh(args: &[&str], input: &str) -> Result<String> {
     Forge::GitHub.run(args, input)
@@ -32,6 +33,138 @@ pub fn version(number: u64) -> Result<Version> {
 
 pub fn diff(number: u64) -> Result<String> {
     gh(&["pr", "diff", &number.to_string()], "")
+}
+
+/// `gh pr view` leaves out the threads on lines.
+/// <https://docs.github.com/en/graphql/reference/objects#pullrequestreviewthread>
+const THREADS: &str = "query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    reviewThreads(first: 50, after: $endCursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes { isResolved isOutdated path line originalLine diffSide
+        comments(first: 50) { nodes { author { login } body } } }
+    }
+  } }
+}";
+
+pub fn overview(number: u64, label: String) -> Result<Overview> {
+    let id = number.to_string();
+    let view = |fields: &str| gh(&["pr", "view", &id, "--json", fields], "");
+    let number = format!("number={id}");
+    let query = format!("query={THREADS}");
+    let (about, checks, threads) = std::thread::scope(|scope| {
+        // On its own, because a token may lack the right to read checks.
+        let checks = scope.spawn(|| view("statusCheckRollup"));
+        let threads = scope.spawn(|| {
+            let args = ["api", "graphql", "--paginate", "-F", "owner={owner}"];
+            let more = ["-F", "name={repo}", "-F", &number, "-f", &query];
+            gh(&[&args[..], &more[..]].concat(), "")
+        });
+        let about =
+            view("title,body,author,state,isDraft,baseRefName,headRefName,comments,reviews");
+        (about, checks.join(), threads.join())
+    });
+    let about: Value = serde_json::from_str(&about?).context("`gh pr view` printed no JSON")?;
+    let mut overview = Overview::new(label);
+    let state = match about["isDraft"].as_bool() {
+        Some(true) if about["state"] == "OPEN" => "draft",
+        _ => about["state"].as_str().unwrap_or("unknown"),
+    };
+    overview.describe(
+        about["title"].as_str(),
+        state,
+        about["author"]["login"].as_str(),
+        [&about["headRefName"], &about["baseRefName"]].map(Value::as_str),
+        about["body"].as_str(),
+    );
+    overview.remarks = remarks(&about);
+    match checks.ok().and_then(Result::ok).as_deref().map(items) {
+        Some(Ok(found)) => overview.checks = found.iter().flat_map(rollup).collect(),
+        _ => overview.note("its checks did not load"),
+    }
+    match threads.ok().and_then(Result::ok).as_deref().map(items) {
+        Some(Ok(pages)) => overview.threads = pages.iter().flat_map(line_threads).collect(),
+        _ => overview.note("its comments on lines did not load"),
+    }
+    Ok(overview)
+}
+
+fn list(value: &Value) -> impl Iterator<Item = &Value> {
+    value.as_array().into_iter().flatten()
+}
+
+/// The comments and reviews, oldest first. A review that only holds comments on
+/// lines says nothing here.
+fn remarks(about: &Value) -> Vec<Remark> {
+    let comments = list(&about["comments"])
+        .filter(|comment| comment["isMinimized"] != true)
+        .map(|comment| (&comment["createdAt"], "", comment));
+    let reviews = list(&about["reviews"]).map(|review| {
+        let action = match review["state"].as_str() {
+            Some("APPROVED") => "approved",
+            Some("CHANGES_REQUESTED") => "requested changes",
+            _ => "",
+        };
+        (&review["submittedAt"], action, review)
+    });
+    let mut all: Vec<_> = comments
+        .chain(reviews)
+        .filter(|(_, action, said)| !action.is_empty() || said["body"] != "")
+        .collect();
+    all.sort_by_key(|(at, ..)| at.as_str().unwrap_or_default());
+    all.iter()
+        .map(|(_, action, said)| {
+            let author = said["author"]["login"].as_str();
+            Remark::new(author, action, said["body"].as_str().unwrap_or_default())
+        })
+        .collect()
+}
+
+fn rollup(view: &Value) -> Vec<Check> {
+    let check = |check: &Value| {
+        let text = |name: &str| check[name].as_str().unwrap_or_default();
+        // An app's check run, or the older commit status, which has one state.
+        let state = match text("status") {
+            "" => text("state"),
+            "COMPLETED" => text("conclusion"),
+            _ => "PENDING",
+        };
+        let outcome = match state {
+            "SUCCESS" => Outcome::Passed,
+            "PENDING" | "EXPECTED" => Outcome::Running,
+            "NEUTRAL" | "SKIPPED" | "STALE" => Outcome::Neutral,
+            _ => Outcome::Failed,
+        };
+        let name = format!("{}{}", text("name"), text("context"));
+        match text("workflowName") {
+            "" => Check::new(&name, outcome),
+            workflow => Check::new(&format!("{workflow} / {name}"), outcome),
+        }
+    };
+    list(&view["statusCheckRollup"]).map(check).collect()
+}
+
+fn line_threads(page: &Value) -> Vec<Thread> {
+    let threads = &page["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"];
+    let thread = |thread: &Value| {
+        let remark = |comment: &Value| {
+            let author = comment["author"]["login"].as_str();
+            Remark::new(author, "", comment["body"].as_str().unwrap_or_default())
+        };
+        let line = thread["line"].as_u64();
+        Some(Thread {
+            path: thread["path"].as_str()?.to_string(),
+            line: line
+                .or(thread["originalLine"].as_u64())
+                .map(|line| line as usize),
+            removed: thread["diffSide"] == "LEFT",
+            outdated: thread["isOutdated"] == true,
+            resolved: thread["isResolved"] == true,
+            remarks: list(&thread["comments"]["nodes"]).map(remark).collect(),
+            pos: None,
+        })
+    };
+    list(threads).filter_map(thread).collect()
 }
 
 fn event(verdict: Verdict) -> &'static str {
@@ -154,6 +287,48 @@ diff --git a/a.rs b/a.rs
         assert!(
             body.starts_with("Split this.\n\na.rs:12 (no longer"),
             "{body}"
+        );
+    }
+
+    #[test]
+    fn checks_count_as_github_counts_them() {
+        let view = json!({"statusCheckRollup": [
+            {"name": "mac", "workflowName": "CI", "status": "COMPLETED", "conclusion": "FAILURE"},
+            {"name": "lint", "workflowName": "", "status": "IN_PROGRESS", "conclusion": ""},
+            {"name": "old", "status": "COMPLETED", "conclusion": "SKIPPED"},
+            {"context": "ci/other", "state": "SUCCESS"},
+        ]});
+        assert_eq!(
+            rollup(&view),
+            [
+                Check::new("CI / mac", Outcome::Failed),
+                Check::new("lint", Outcome::Running),
+                Check::new("old", Outcome::Neutral),
+                Check::new("ci/other", Outcome::Passed),
+            ]
+        );
+    }
+
+    #[test]
+    fn comments_and_reviews_read_in_order() {
+        let about = json!({
+            "comments": [
+                {"author": {"login": "eve"}, "body": "Later", "createdAt": "2026-01-03T00:00:00Z"},
+                {"author": {"login": "spam"}, "body": "Buy", "isMinimized": true},
+            ],
+            "reviews": [
+                {"author": {"login": "dana"}, "body": "", "state": "APPROVED",
+                 "submittedAt": "2026-01-02T00:00:00Z"},
+                {"author": {"login": "dana"}, "body": "", "state": "COMMENTED",
+                 "submittedAt": "2026-01-01T00:00:00Z"},
+            ],
+        });
+        assert_eq!(
+            remarks(&about),
+            [
+                Remark::new(Some("dana"), "approved", ""),
+                Remark::new(Some("eve"), "", "Later"),
+            ]
         );
     }
 

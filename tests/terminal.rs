@@ -1308,3 +1308,63 @@ fn an_unknown_host_says_how_to_sign_in() {
     assert!(error.contains(&format!("run `{login}`")), "{error}");
     assert!(!error.contains("GitHub"), "{error}");
 }
+
+#[test]
+fn a_pull_request_shows_its_description_checks_and_discussion() {
+    let sandbox = Sandbox::with_changes();
+    let threads = |body: &str| {
+        format!(
+            r#"{{"data": {{"repository": {{"pullRequest": {{"reviewThreads": {{"nodes": [
+            {{"isResolved": false, "isOutdated": false, "path": "alpha.txt", "line": 5,
+              "diffSide": "RIGHT", "comments": {{"nodes": [
+                {{"author": {{"login": "dana"}}, "body": "{body}"}}]}}}}]}}}}}}}}}}"#
+        )
+    };
+    let root = sandbox.root.path();
+    // Two pages, as `gh api --paginate` prints them.
+    let pages = threads("Is this \\u001b[31mright?") + &threads("Second page");
+    fs::write(root.join("threads"), pages).expect("write threads");
+    let about = r#"{"title": "Fix the letters", "state": "OPEN", "isDraft": false,
+        "author": {"login": "eve"}, "headRefName": "letters", "baseRefName": "main",
+        "body": "They were wrong.", "comments": [], "reviews": [
+        {"author": {"login": "dana"}, "body": "", "state": "APPROVED"}]}"#;
+    fs::write(root.join("about"), about).expect("write about");
+    let gh = r#"case "$*" in
+*statusCheckRollup*) echo '{"statusCheckRollup": [
+  {"name": "mac", "status": "COMPLETED", "conclusion": "FAILURE"},
+  {"context": "lint", "state": "SUCCESS"}]}';;
+*headRefOid*) echo '{"headRefOid": "abc"}';;
+"pr view"*) cat ../about;;
+"pr diff"*) git diff;;
+"api graphql"*) cat ../threads;;
+esac"#;
+    sandbox.script("gh", gh);
+    let mut revu = sandbox.revu(&["pr", "7", "--mode", "stack"]);
+    let screen = revu.wait_for("PR 7: Fix the letters");eprintln!("{screen}");
+    for part in [
+        "open, by @eve: letters into main",
+        "Checks: 1 failed (mac), 1 passed",
+        "│ They were wrong.",
+        "┃ @dana approved",
+    ] {
+        assert!(screen.contains(part), "no {part:?} in\n{screen}");
+    }
+    revu.press(".");
+    let screen = revu.wait_for("┃ @dana: Is this [31mright?");eprintln!("{screen}");
+    assert!(screen.contains("┃ @dana: Second page"), "{screen}");
+    assert!(screen.contains("line 5"), "{screen}");
+    revu.quit();
+
+    // What cannot be loaded does not stand in the way of the review.
+    let gh = r#"case "$*" in
+*headRefOid*) echo '{"headRefOid": "abc"}';;
+"pr diff"*) git diff;;
+*) echo "no access" >&2; exit 1;;
+esac"#;
+    sandbox.script("gh", gh);
+    let revu = sandbox.revu(&["pr", "7"]);
+    let screen = revu.wait_for("its description did not load");
+    assert!(screen.contains("no access"), "{screen}");
+    assert!(screen.contains("file 1/2"), "{screen}");
+    revu.quit();
+}
