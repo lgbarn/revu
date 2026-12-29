@@ -3,6 +3,7 @@
 //! no second setup.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -86,7 +87,7 @@ fn install(path: &Path) -> Result<()> {
     }
     let write = || {
         fs::create_dir_all(path.parent().expect("a file in a directory"))?;
-        fs::write(path, stamped(SKILL, env!("CARGO_PKG_VERSION")))
+        replace(path)
     };
     write().with_context(|| format!("cannot write {}", path.display()))
 }
@@ -96,11 +97,51 @@ fn install(path: &Path) -> Result<()> {
 /// fine: an agent's sandbox may forbid it, and the next run tries again.
 pub fn refresh() {
     for agent in agents().into_iter().flatten() {
-        let installed = fs::read_to_string(&agent.skill);
-        if installed.is_ok_and(|text| is_outdated(&text, env!("CARGO_PKG_VERSION"))) {
-            let _ = fs::write(&agent.skill, stamped(SKILL, env!("CARGO_PKG_VERSION")));
+        let Ok(installed) = fs::read_to_string(&agent.skill) else {
+            continue;
+        };
+        if !is_outdated(&installed, env!("CARGO_PKG_VERSION")) {
+            continue;
         }
+        if allows_more(SKILL, &installed) {
+            eprintln!(
+                "revu: the skill for {} needs new permissions; run `revu setup` to update it",
+                agent.name
+            );
+            continue;
+        }
+        let _ = replace(&agent.skill);
     }
+}
+
+/// Write our skill to `path`. An agent may read it at any time, so never half of it.
+fn replace(path: &Path) -> std::io::Result<()> {
+    // A dotfiles manager may keep the file elsewhere and link to it.
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(stamped(SKILL, env!("CARGO_PKG_VERSION")).as_bytes())?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+/// Whether the commands that `new` lets an agent run without asking include one
+/// that `old` does not. Only the user can allow that, with `revu setup`.
+fn allows_more(new: &str, old: &str) -> bool {
+    let allowed = |skill: &str| -> Vec<String> {
+        let mut lines = skill.lines();
+        let line = lines.find_map(|line| line.strip_prefix("allowed-tools: "));
+        let tools = line.unwrap_or_default().split(") ");
+        let tools = tools.map(|tool| tool.trim_end_matches(')').to_string());
+        tools.filter(|tool| !tool.is_empty()).collect()
+    };
+    let old = allowed(old);
+    let covers = |old: &String, tool: &String| {
+        let prefix = old.strip_suffix('*');
+        old == tool || prefix.is_some_and(|prefix| tool.starts_with(prefix))
+    };
+    let mut new = allowed(new).into_iter();
+    new.any(|tool| !old.iter().any(|old| covers(old, &tool)))
 }
 
 /// The skill file: the skill, the mark, and which revu wrote what.
@@ -150,6 +191,19 @@ mod tests {
         assert!(!is_outdated(&stamped(SKILL, "0.5.0"), "0.6.0"));
         // Before stamps there was only the mark.
         assert!(!is_outdated(&format!("edited\n{MARK}\n"), "0.6.0"));
+    }
+
+    #[test]
+    fn a_skill_that_allows_more_is_not_installed_unasked() {
+        let tools = |tools: &str| format!("---\nallowed-tools: {tools}\n---\n");
+        let old = tools("Bash(revu ask *) Bash(revu note *)");
+        assert!(!allows_more(&old, &old));
+        assert!(!allows_more(&tools("Bash(revu ask *)"), &old));
+        assert!(!allows_more(&old, &tools("Bash(revu *)")));
+        assert!(allows_more(&tools("Bash(revu *)"), &old));
+        assert!(allows_more(&tools("Bash(revu ask *) Read"), &old));
+        // Ours is written the way this reads it.
+        assert!(allows_more(SKILL, ""));
     }
 
     #[test]

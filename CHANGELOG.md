@@ -18,9 +18,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The skill that `revu setup` installs is updated when a newer revu runs, unless you
-  edited it. There is no need to run `revu setup` again.
+  edited it or the new one needs more permissions. There is no need to run
+  `revu setup` again.
 - With Ghostty 1.4, `revu ask` opens beside the agent that ran it, also when another
   tab is in front by then.
+
+### Fixed
+
+- `O` stays with the file you are looking at. It used to jump when files above it grew.
 
 ## [0.5.2] - 2026-12-29
 

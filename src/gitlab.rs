@@ -86,7 +86,9 @@ pub fn overview(number: u64, label: String) -> Result<Overview> {
         let path = format!("{path}?per_page=100");
         items(&glab(&["api", "--paginate", &path], "")?)
     };
-    let (discussions, jobs) = std::thread::scope(|scope| {
+    let request = format!("projects/{project}/merge_requests/{number}");
+    let (discussions, jobs, approvals) = std::thread::scope(|scope| {
+        let approvals = scope.spawn(|| call("GET", &format!("{request}/approvals"), None));
         let jobs = scope.spawn(|| {
             let Some(id) = pipeline["id"].as_u64() else {
                 return Ok(Vec::new());
@@ -95,9 +97,13 @@ pub fn overview(number: u64, label: String) -> Result<Overview> {
             let project = pipeline["project_id"].as_u64().unwrap_or(project);
             all(format!("projects/{project}/pipelines/{id}/jobs"))
         });
-        let path = format!("projects/{project}/merge_requests/{number}/discussions");
-        (all(path), jobs.join())
+        let discussions = all(format!("{request}/discussions"));
+        (discussions, jobs.join(), approvals.join())
     });
+    match approvals {
+        Ok(Ok(approvals)) => overview.remarks = approved(&approvals),
+        _ => overview.note("its approvals did not load"),
+    }
     match jobs {
         Ok(Ok(jobs)) => overview.checks = jobs.iter().map(check).collect(),
         _ => overview.note("its pipeline did not load"),
@@ -112,6 +118,15 @@ pub fn overview(number: u64, label: String) -> Result<Overview> {
         Err(_) => overview.note("its comments did not load"),
     }
     Ok(overview)
+}
+
+/// Who approves of it now. The discussion also records approvals that were
+/// withdrawn, or that new commits reset.
+/// <https://docs.gitlab.com/api/merge_request_approvals/>
+fn approved(approvals: &Value) -> Vec<Remark> {
+    let by = approvals["approved_by"].as_array().into_iter().flatten();
+    by.map(|by| Remark::new(by["user"]["username"].as_str(), "approved", ""))
+        .collect()
 }
 
 fn check(job: &Value) -> Check {
@@ -131,18 +146,11 @@ fn discuss(overview: &mut Overview, discussion: &Value, head: &Value) {
     let notes: Vec<&Value> = notes.collect();
     let Some(first) = notes.first() else { return };
     let remarks = notes.iter().filter_map(|note| {
+        // GitLab records everything that happens, down to a changed label.
+        let said = note["system"] != true;
         let author = note["author"]["username"].as_str();
         let body = note["body"].as_str().unwrap_or_default();
-        if note["system"] != true {
-            return Some(Remark::new(author, "", body));
-        }
-        // GitLab records everything that happens, down to a changed label.
-        let action = match body {
-            "approved this merge request" => "approved",
-            "requested changes" => "requested changes",
-            _ => return None,
-        };
-        Some(Remark::new(author, action, ""))
+        said.then(|| Remark::new(author, "", body))
     });
     let position = &first["position"];
     let place = |name: &str| position[name].as_u64().map(|line| line as usize);
@@ -438,7 +446,9 @@ mod tests {
             discuss(&mut overview, &discussion, &head);
         }
         let dana = |action, text| Remark::new(Some("dana"), action, text);
-        assert_eq!(overview.remarks, [dana("", "Hello"), dana("approved", "")]);
+        assert_eq!(overview.remarks, [dana("", "Hello")]);
+        let approvals = json!({"approved_by": [{"user": {"username": "dana"}}]});
+        assert_eq!(approved(&approvals), [dana("approved", "")]);
         let threads: Vec<_> = overview
             .threads
             .iter()

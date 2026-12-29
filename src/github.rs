@@ -101,9 +101,14 @@ fn remarks(about: &Value) -> Vec<Remark> {
         .filter(|comment| comment["isMinimized"] != true)
         .map(|comment| (&comment["createdAt"], "", comment));
     let reviews = list(&about["reviews"]).map(|review| {
-        let action = match review["state"].as_str() {
-            Some("APPROVED") => "approved",
-            Some("CHANGES_REQUESTED") => "requested changes",
+        // Anyone can review a public repository.
+        let association = review["authorAssociation"].as_str();
+        let insider = matches!(association, Some("OWNER" | "MEMBER" | "COLLABORATOR"));
+        let action = match (review["state"].as_str(), insider) {
+            (Some("APPROVED"), true) => "approved",
+            (Some("APPROVED"), false) => "(not a collaborator) approved",
+            (Some("CHANGES_REQUESTED"), true) => "requested changes",
+            (Some("CHANGES_REQUESTED"), false) => "(not a collaborator) requested changes",
             _ => "",
         };
         (&review["submittedAt"], action, review)
@@ -336,9 +341,12 @@ diff --git a/a.rs b/a.rs
             ],
             "reviews": [
                 {"author": {"login": "dana"}, "body": "", "state": "APPROVED",
+                 "authorAssociation": "MEMBER",
                  "submittedAt": "2026-01-02T00:00:00Z"},
                 {"author": {"login": "dana"}, "body": "", "state": "COMMENTED",
                  "submittedAt": "2026-01-01T00:00:00Z"},
+                {"author": {"login": "stranger"}, "body": "", "state": "APPROVED",
+                 "authorAssociation": "NONE", "submittedAt": "2026-01-04T00:00:00Z"},
             ],
         });
         assert_eq!(
@@ -346,6 +354,7 @@ diff --git a/a.rs b/a.rs
             [
                 Remark::new(Some("dana"), "approved", ""),
                 Remark::new(Some("eve"), "", "Later"),
+                Remark::new(Some("stranger"), "(not a collaborator) approved", ""),
             ]
         );
     }

@@ -301,11 +301,14 @@ impl Terminal {
     #[track_caller]
     fn wait_until(&self, what: &str, done: impl Fn(&str) -> bool) -> String {
         let deadline = Instant::now() + TIMEOUT;
+        let mut before = String::new();
         loop {
             let screen = self.screen();
-            if done(&screen) {
+            // Twice the same, or it may be a frame that is only half drawn.
+            if done(&screen) && screen == before {
                 return screen;
             }
+            before.clone_from(&screen);
             assert!(Instant::now() < deadline, "no {what} on screen:\n{screen}");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1140,8 +1143,8 @@ fn an_installed_skill_stays_current_unless_it_was_edited() {
     let current = fs::read_to_string(&file).expect("read skill");
 
     // As an older version would have written it.
-    let old = "Old skill.\n";
-    let sum = "0b52f44da503e3992c361f72e657a74f7d257a2c";
+    let old = "---\nallowed-tools: Bash(revu *)\n---\nOld skill.\n";
+    let sum = "54d7465fdfb8bf62702f0c5e114411a105fe5b2b";
     let (_, mark) = current.split_once("\n<!-- Written by").expect("mark");
     let (mark, _) = mark.split_once("<!-- revu ").expect("stamp");
     let installed = format!("{old}\n<!-- Written by{mark}<!-- revu 0.5.0 {sum} -->\n");
@@ -1327,7 +1330,8 @@ fn a_pull_request_shows_its_description_checks_and_discussion() {
     let about = r#"{"title": "Fix the letters", "state": "OPEN", "isDraft": false,
         "author": {"login": "eve"}, "headRefName": "letters", "baseRefName": "main",
         "body": "They were wrong.", "comments": [], "reviews": [
-        {"author": {"login": "dana"}, "body": "", "state": "APPROVED"}]}"#;
+        {"author": {"login": "dana"}, "body": "", "state": "APPROVED",
+         "authorAssociation": "OWNER"}]}"#;
     fs::write(root.join("about"), about).expect("write about");
     let gh = r#"case "$*" in
 *statusCheckRollup*) echo '{"statusCheckRollup": [
@@ -1400,8 +1404,11 @@ esac"#;
     // Only what was asked for is open, and the rest now counts its lines.
     assert!(screen.contains("▼ 2 unchanged lines"), "{screen}");
     assert!(screen.contains("▼ 43 unchanged lines"), "{screen}");
+    // On to the next file, which is not loaded yet.
+    revu.press("]");
+    revu.wait_for("▼ 26 unchanged lines");
     revu.press("O");
-    revu.wait_for("▲ 2 unchanged lines");
+    revu.wait_for("▲ 26 unchanged lines");
     revu.press("/beta line 50\r");
     revu.wait_for("beta line 51");
 

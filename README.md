@@ -124,7 +124,7 @@ git config --global core.pager "revu pager"
 
 Run `revu setup` once. It installs a skill for Claude Code, Codex, and other
 agents that read `~/.agents/skills`. After an upgrade, revu updates that skill by itself
-the next time it runs, unless you edited it. Then, in a new agent session:
+the next time it runs, unless you edited it or the new one needs more permissions. Then, in a new agent session:
 
 1. Type `/revu` (Codex: `$revu`), or ask to review the changes. revu opens next
    to the agent, in a pane of tmux, Zellij, kitty (with remote control on),
@@ -209,7 +209,7 @@ to those too. They are not passed on to your agent.
 
 As in a local diff, `o`, `O`, or a click opens the unchanged code between the changes.
 revu then loads that file from your clone, or from the host if you have not fetched the
-commit. GitHub accepts comments only on lines of its own diff, so one on a line further
+commit. Files over 1 MB are not loaded. GitHub accepts comments only on lines of its own diff, so one on a line further
 away is submitted in the text of the review, with its place.
 
 revu looks at the git remote to know the host, also when your company runs its own.

@@ -521,6 +521,10 @@ fn spawn_fetch(fetch: &ReloadFn) -> Receiver<Result<String>> {
     receiver
 }
 
+/// Largest file to load around a diff, in bytes. Laying one out takes seconds for
+/// each megabyte, and revu does not react meanwhile.
+const FILE_MAX: usize = 1_000_000;
+
 /// Files of a pull request that are being loaded, to show more than its diff.
 struct PendingFiles {
     paths: Vec<String>,
@@ -558,6 +562,7 @@ impl PendingFiles {
         mut marks: [&mut Option<LinePos>; 2],
     ) -> Option<String> {
         let mut problem = None;
+        let mut total = 0;
         // Each file, and how many lines its last hunk had before those below it.
         let mut filled = Vec::new();
         for (path, text) in self.paths.iter().zip(texts) {
@@ -567,6 +572,20 @@ impl PendingFiles {
             };
             let file = &mut model.files[index];
             let shown = file.hunks.last().map_or(0, |hunk| hunk.lines.len());
+            let small = |text: String| {
+                let size = if self.open == Open::Discussed {
+                    // Others can comment, so they must not decide how long it takes.
+                    total += text.len();
+                    total
+                } else {
+                    text.len()
+                };
+                if size > FILE_MAX {
+                    bail!("too large to show in full; e opens your copy in an editor");
+                }
+                Ok(text)
+            };
+            let text = text.and_then(small);
             match text.and_then(|text| expand::fill(file, whole_file(&text))) {
                 Ok(added) => {
                     for pos in marks.iter_mut().filter_map(|mark| mark.as_mut()) {
@@ -1235,6 +1254,7 @@ fn run_loop(
         if let Some(Ok(texts)) = texts {
             let files = pending_files.take().expect("it was just read");
             let marks = [&mut cursor, &mut range_start];
+            keep_place = place_of(model, &file_starts, &visual_rows, offset);
             notice = files.show(texts, model, comments, &mut expanded_folds, marks);
             needs_render = true;
             continue;
@@ -1803,6 +1823,8 @@ fn run_loop(
                     let files: BTreeSet<usize> = gaps.map(|(_, id)| id.file).collect();
                     let folds = fold_bars.iter().map(|&(_, id)| id);
                     expanded_folds.extend(folds.filter(|&id| gap_hunk(id).is_none()));
+                    // The files above grow too, so stay with this one.
+                    keep_place = place_of(model, &file_starts, &visual_rows, offset);
                     if let (Some(pr), false) = (&context.pr, files.is_empty()) {
                         if pending_files.is_none() {
                             let path = |file: usize| model.files[file].path.clone();
