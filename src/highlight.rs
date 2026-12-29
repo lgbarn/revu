@@ -5,7 +5,7 @@
 
 use std::str::FromStr;
 
-use ratatui::style::Color;
+use crate::tui::style::Color;
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{
     Color as SynColor, ScopeSelectors, Style as SynStyle, StyleModifier, Theme, ThemeItem, ThemeSet,

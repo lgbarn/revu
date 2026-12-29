@@ -1,0 +1,59 @@
+name: Weekly dependency check
+
+# CI checks the dependencies when the code changes. New vulnerabilities are also
+# found in code that has not changed, so this looks every week.
+on:
+  schedule:
+    # Mondays, 13:17 UTC. An odd minute, because GitHub delays the busy ones.
+    - cron: "17 13 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    name: weekly cargo-deny + cargo-audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30
+      - name: Install cargo-deny and cargo-audit
+        uses: taiki-e/install-action@c7eb1735f09259a5035e8e5d44b1406b1cddc0fb
+        with:
+          tool: cargo-deny,cargo-audit
+      - name: cargo deny
+        run: cargo deny check
+      - name: cargo audit
+        if: ${{ !cancelled() }}
+        run: cargo audit
+
+  # A failed scheduled run is easy to miss, so it also opens an issue.
+  report:
+    name: open an issue
+    needs: audit
+    if: ${{ failure() }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open an issue, unless one is open
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: The weekly dependency check failed
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          open=$(gh issue list --state open --limit 200 --json title \
+            --jq 'map(select(.title == env.TITLE)) | length')
+          if [ "${open}" -eq 0 ]; then
+            gh issue create --title "${TITLE}" \
+              --body "A dependency may have a new security advisory. See ${RUN_URL}."
+          fi

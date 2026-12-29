@@ -15,55 +15,15 @@ jobs:
     name: ci
     uses: ./.github/workflows/ci.yml
 
-  # Create the GitHub Release for the tag up front. The per-target upload jobs
-  # run in parallel and each tried to create the release, racing and failing
-  # with "release not found"; creating it here once (idempotently) gives them a
-  # release to attach assets to.
-  create-release:
-    name: create-release
-    needs: ci
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-        with:
-          persist-credentials: false
-      - name: Verify tag matches Cargo package version
-        run: |
-          set -euo pipefail
-          package_version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
-          test "${GITHUB_REF_NAME}" = "v${package_version}"
-      - name: Create release if missing
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if ! gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            # The notes are this version's section of CHANGELOG.md. Wrapped lines
-            # are joined, because GitHub shows each line break in a release.
-            awk -v heading="## [${GITHUB_REF_NAME#v}]" '
-              index($0, "## [") == 1 || /^\[[^]]+\]: / { on = (index($0, heading) == 1); next }
-              !on { next }
-              /^  [^ ]/ { sub(/^ +/, ""); line = line " " $0; next }
-              { if (started) print line; line = $0; started = 1 }
-              END { if (started) print line }
-            ' CHANGELOG.md > notes.md
-            if ! grep -q '[^[:space:]]' notes.md; then
-              echo "revu ${GITHUB_REF_NAME}" > notes.md
-            fi
-            gh release create "${GITHUB_REF_NAME}" \
-              --title "${GITHUB_REF_NAME}" \
-              --notes-file notes.md
-          fi
-
-  upload-binaries:
+  # Build every binary before anything is published. These jobs run the build
+  # scripts of all dependencies, so they get no right to publish or to sign.
+  build:
     name: ${{ matrix.target }}
-    needs: create-release
+    needs: ci
     runs-on: ${{ matrix.os }}
     permissions:
-      contents: write
+      contents: read
     strategy:
-      fail-fast: false
       matrix:
         include:
           # Static Linux binaries (musl), x86_64 + aarch64.
@@ -80,40 +40,120 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           persist-credentials: false
+      - name: Verify tag matches Cargo package version
+        run: |
+          set -euo pipefail
+          package_version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
+          test "${GITHUB_REF_NAME}" = "v${package_version}"
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30
-      # Builds `revu` for the target and uploads `revu-<target>.tar.gz` to the
-      # GitHub Release created above. Handles cross-compilation (musl, aarch64)
+      # Builds `revu` for the target. Handles cross-compilation (musl, aarch64)
       # and target installation automatically.
       #
       # NOTE: no code signing / notarization is wired up (a deliberate, flagged
       # human decision - see the PR). macOS binaries are unsigned.
-      - name: Build and upload
+      - name: Build
+        id: build
         uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6
         with:
           bin: revu
           target: ${{ matrix.target }}
+          # The dependency versions that CI tested and audited, and no others.
+          locked: true
           # Produces an archive named `revu-<target>.tar.gz` with the `revu`
           # binary at its root. Must stay in sync with the binstall pkg-url and
           # the Homebrew formula.
           archive: $bin-$target
           tar: all
           zip: none
-          token: ${{ secrets.GITHUB_TOKEN }}
+          # The `release` job uploads them, all at once.
+          dry-run: true
+          dry-run-intended: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ steps.build.outputs.tar }}
+          if-no-files-found: error
+          retention-days: 7
+
+  # Sign and publish. The release stays a draft until it has all its files,
+  # because with immutable releases nothing can be added or replaced afterward.
+  release:
+    name: release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      # For the attestation: an identity to sign with, and a place to store it.
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          path: dist
+          merge-multiple: true
+      # A signed, public record that this workflow built these files from this
+      # commit. `gh attestation verify <file> --repo lgbarn/revu` checks it.
+      - name: Attest where the binaries were built
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: dist/*.tar.gz
+      - name: Publish the release with its binaries
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          files=(dist/revu-*.tar.gz)
+          if [ "${#files[@]}" -ne 4 ]; then
+            echo "::error::Expected 4 archives, found: ${files[*]}"
+            exit 1
+          fi
+          draft=$(gh release view "${GITHUB_REF_NAME}" --json isDraft --jq .isDraft 2>/dev/null || true)
+          if [ "${draft}" = "false" ]; then
+            echo "::error::${GITHUB_REF_NAME} is already published. Release a new version instead."
+            exit 1
+          elif [ "${draft}" = "true" ]; then
+            # Left by a run that stopped halfway.
+            gh release delete "${GITHUB_REF_NAME}" --yes
+          fi
+          # The notes are this version's section of CHANGELOG.md. Wrapped lines
+          # are joined, because GitHub shows each line break in a release.
+          awk -v heading="## [${GITHUB_REF_NAME#v}]" '
+            index($0, "## [") == 1 || /^\[[^]]+\]: / { on = (index($0, heading) == 1); next }
+            !on { next }
+            /^  [^ ]/ { sub(/^ +/, ""); line = line " " $0; next }
+            { if (started) print line; line = $0; started = 1 }
+            END { if (started) print line }
+          ' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "revu ${GITHUB_REF_NAME}" > notes.md
+          fi
+          gh release create "${GITHUB_REF_NAME}" "${files[@]}" \
+            --draft \
+            --verify-tag \
+            --title "${GITHUB_REF_NAME}" \
+            --notes-file notes.md
+          gh release edit "${GITHUB_REF_NAME}" --draft=false
 
   # Regenerate the Homebrew formula from the in-repo template
-  # (packaging/homebrew/revu.rb) with this release's version + the four uploaded
+  # (packaging/homebrew/revu.rb) with this release's version + the four published
   # tarballs' sha256, and push it to the tap repo so `brew upgrade` just works.
   #
   # Requires a cross-repo token: the default GITHUB_TOKEN can only write to this
-  # repo, not the tap. Set a repo secret `HOMEBREW_TAP_TOKEN` to a fine-grained
-  # PAT with Contents: read+write on lgbarn/homebrew-tap. If the secret is
+  # repo, not the tap. Set a secret `HOMEBREW_TAP_TOKEN` in the environment
+  # `homebrew` to a fine-grained PAT with Contents: read+write on
+  # lgbarn/homebrew-tap. The environment admits only `v*` tags, so a workflow on
+  # any other branch or tag cannot read the token. If the secret is
   # absent the job no-ops (with a warning) so the rest of the release still
   # succeeds. The tap repo defaults to lgbarn/homebrew-tap; change TAP_REPO
   # below if you renamed it.
   update-tap:
     name: update-homebrew-tap
-    needs: upload-binaries
+    needs: release
     runs-on: ubuntu-latest
+    environment: homebrew
     env:
       TAP_REPO: lgbarn/homebrew-tap
     steps:

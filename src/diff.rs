@@ -80,6 +80,8 @@ pub struct FileDiff {
     pub path: String,
     /// Native path bytes kept separate from the lossy display string.
     pub path_bytes: Vec<u8>,
+    /// Git calls the file binary. It has hunks all the same if it proved to be text
+    /// (see `vcs/uncover.rs`).
     pub binary: bool,
     pub meta: FileMeta,
     pub hunks: Vec<Hunk>,
@@ -396,6 +398,30 @@ fn parse_range_count(range: &str, prefix: char) -> Option<usize> {
         Some((_, count)) => count.parse().ok(),
         None => Some(1),
     }
+}
+
+/// What to tell the reviewer about a file that git calls binary. The author of a
+/// change can make git say so, to hide code from the diff.
+pub fn binary_note(file: &FileDiff) -> Option<&'static str> {
+    const USUAL: &[&str] = &[
+        "7z", "a", "avi", "avif", "bin", "bmp", "br", "bz2", "class", "db", "dll", "doc", "docx",
+        "dylib", "eot", "exe", "flac", "gif", "gz", "heic", "icns", "ico", "jar", "jpeg", "jpg",
+        "keystore", "lib", "mo", "mov", "mp3", "mp4", "o", "ogg", "otf", "parquet", "pdf", "png",
+        "ppt", "pptx", "psd", "pyc", "so", "sqlite", "sqlite3", "tar", "tgz", "tif", "tiff", "ttf",
+        "wasm", "wav", "webm", "webp", "woff", "woff2", "xls", "xlsx", "xz", "zip", "zst",
+    ];
+    if !file.binary {
+        return None;
+    }
+    if !file.hunks.is_empty() {
+        return Some("(git calls this file binary, but it is text, so here it is)");
+    }
+    let name = file.path.rsplit('/').next().unwrap_or_default();
+    let extension = name.rsplit_once('.').map(|(_, ext)| ext.to_lowercase());
+    if extension.is_some_and(|ext| USUAL.contains(&ext.as_str())) {
+        return Some("(binary file differs)");
+    }
+    Some("(WARNING: changes hidden, because git calls this file binary; look at the file itself)")
 }
 
 /// Strip ANSI SGR (`ESC [ ... m`) color sequences from `line`, returning the
@@ -756,6 +782,22 @@ Binary files a/img.png and b/img.png differ
         assert_eq!(model.files[0].path, "img.png");
         assert!(model.files[0].binary);
         assert!(model.files[0].hunks.is_empty());
+    }
+
+    #[test]
+    fn hidden_changes_are_pointed_out() {
+        let note = |path: &str, rest: &str| {
+            let text = format!(
+                "diff --git a/{path} b/{path}\nindex 1..2\nBinary files a/{path} and b/{path} differ\n{rest}"
+            );
+            binary_note(&parse_unified_diff(&text).files[0]).unwrap()
+        };
+        assert_eq!(note("img/logo.PNG", ""), "(binary file differs)");
+        for path in ["src/main.rs", "Makefile", "png", "a.png/run"] {
+            assert!(note(path, "").contains("changes hidden"), "{path}");
+        }
+        let body = "--- a/a.rs\n+++ b/a.rs\n@@ -0,0 +1 @@\n+x\n";
+        assert!(note("a.rs", body).contains("it is text"));
     }
 
     #[test]

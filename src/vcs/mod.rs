@@ -5,6 +5,7 @@
 //! without touching callers.
 
 pub mod git;
+mod uncover;
 
 use std::path::{Path, PathBuf};
 
