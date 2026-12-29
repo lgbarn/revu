@@ -248,6 +248,10 @@ fn shell_quoted(text: &std::ffi::OsStr) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::ErrorKind;
+    use std::thread::sleep;
+    use std::time::Duration;
+
     use super::*;
 
     fn found(set: &[(&str, &str)], is_mac: bool) -> Vec<Opener> {
@@ -283,7 +287,17 @@ mod tests {
         fs::create_dir(&cwd).unwrap();
         let argv = ["printf", "%s|", "a b", "`id`", "it's"].map(OsString::from);
         let script = write_script(dir.path(), &cwd, &argv).unwrap();
-        let output = Command::new(script).output().unwrap();
+        // If another test starts a process just now, that one has a copy of our open
+        // files until its own program runs, and Linux starts no file that is open for
+        // writing. So give it a moment.
+        let run = |_| match Command::new(&script).output() {
+            Err(error) if error.kind() == ErrorKind::ExecutableFileBusy => {
+                sleep(Duration::from_millis(5));
+                None
+            }
+            output => Some(output.unwrap()),
+        };
+        let output = (0..400).find_map(run).expect("the script stays busy");
         assert_eq!(String::from_utf8_lossy(&output.stdout), "a b|`id`|it's|");
     }
 
