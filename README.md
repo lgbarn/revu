@@ -132,6 +132,12 @@ agents that read `~/.agents/skills`. Then, in a new agent session:
 3. The agent makes the changes. If revu is still open, the diff updates and the
    agent's answers appear under your comments. Reply with `Enter`, or press `q`.
 
+**Let the agent look first.** Type `/revu check`, and the agent reviews the changes
+itself before it opens revu, with its findings on the lines they are about. `.` goes
+to the next one. Press `f` to have it fixed, `x` to dismiss it, or `Enter` to answer
+in your own words, then `S`. The agent changes only what you answered. `F` hides the
+findings. It never does this unless you ask.
+
 You can also start from your side: run `revu`, comment, quit, and tell the agent
 to run `revu ask`. That works without `revu setup` and with any agent that can run
 a command, because `revu ask` prints what to do next. With no agent waiting, `S`
@@ -144,7 +150,9 @@ What the agent runs:
 | `revu ask [DIFF]` | open the review if needed, wait, and print the comments |
 | `revu ask --wait [DIFF]` | the same, but wait for you to open it |
 | `revu reply <N> <TEXT>` | answer comment `N` |
-| `revu note <PATH>:<LINE> <TEXT>` | explain a changed line to you |
+| `revu changes [DIFF]` | print the changes with line numbers, to review them |
+| `revu note <PATH>:<LINE> <TEXT>` | leave a note on a changed line |
+| `revu note < FILE` | leave a review: one `PATH:LINE TEXT` per line |
 | `revu comments` | print every comment and answer |
 
 `DIFF` is what `revu diff` takes, such as `main...HEAD` or `--pr 12`. The text can
@@ -243,6 +251,8 @@ the CLI flag wins when both are set.
 | `L` | toggle live refresh | `y` | copy all comments (OSC52) |
 | `a` | comment on a line | `x` | delete the comment at the cursor |
 | `v` | comment on a range of lines | `A` | comment on the whole change |
+| `.` / `,` | next / previous comment | `F` | hide / show the agent's findings |
+| `f` | have the finding at the cursor fixed | | |
 | `S` | send comments (agent or GitHub) | `R` | mark the file reviewed / not |
 | `o` / `Enter` | toggle first fold on screen | `O` / `C` | expand / collapse all folds |
 | mouse wheel | scroll | drag | select lines; release copies (OSC52) |

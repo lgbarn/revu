@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or quits. `revu reply` answers a comment and `revu note` explains a line; both
   appear in an open revu. `revu setup` installs the skill that teaches this to
   Claude Code, Codex, and agents that read `~/.agents/skills`.
+- An agent can review first, when asked to (`/revu check`). `revu changes` prints
+  the diff with line numbers for it, and `revu note` leaves its findings on the
+  lines. The reviewer goes through them with `.` and `,`, has one fixed with `f`,
+  dismisses it with `x`, or hides them all with `F`.
 - Comments on a line (`a` or a click), a range of lines (`v`), or the whole change
   (`A`). They are kept in the git directory between sessions. Quitting prints new
   ones as plain text with their file, line number, and code; `y` copies them, and

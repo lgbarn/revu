@@ -60,7 +60,20 @@ fn run() -> anyhow::Result<()> {
         }
         Command::Ask { wait, what } => agent::run_ask(what, wait),
         Command::Reply { id, text } => agent::run_reply(id, text),
-        Command::Note { place, text } => agent::run_note(&place, text),
+        Command::Note {
+            place,
+            text,
+            pr,
+            diff,
+        } => {
+            let what = DiffArgs {
+                pr,
+                targets: diff.into_iter().collect(),
+                ..DiffArgs::default()
+            };
+            agent::run_note(place, text, what)
+        }
+        Command::Changes(what) => agent::run_changes(what),
         Command::Comments => agent::run_comments(),
         Command::Setup => agent::run_setup(),
         Command::Show { reff, display } => {

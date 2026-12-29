@@ -189,14 +189,28 @@ pub enum Command {
         text: Vec<String>,
     },
 
-    /// For a coding agent: explain a changed line to the reviewer
+    /// For a coding agent: leave findings or explanations on changed lines
+    ///
+    /// Without arguments, reads one note per line from stdin, written as
+    /// `PATH:LINE TEXT`. That is a whole review, so it replaces the earlier notes
+    /// that the reviewer has not answered.
     Note {
-        /// The line, by its number in the new version of the file
+        /// The line, by its number in the new version of the file, or in the old
+        /// version with a minus sign (`src/main.rs:-42`)
         #[arg(value_name = "PATH:LINE")]
-        place: String,
+        place: Option<String>,
         /// The note; read from stdin when left out
         text: Vec<String>,
+        /// The pull request it is about (default: the review that is open)
+        #[arg(long, value_name = "N", conflicts_with = "diff")]
+        pr: Option<u64>,
+        /// The revisions it is about, such as `main...HEAD`
+        #[arg(long, value_name = "REVISIONS")]
+        diff: Option<String>,
     },
+
+    /// For a coding agent: print the changes to review, with line numbers
+    Changes(DiffArgs),
 
     /// Print the saved comments with their replies
     Comments,

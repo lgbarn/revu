@@ -258,12 +258,23 @@ impl Comment {
         self.replies.last().is_some_and(|reply| reply.from_agent)
     }
 
-    /// What the reviewer wrote in this thread, for readers outside of it.
+    /// What the reviewer wrote in this thread, with the finding it answers, for
+    /// readers outside of it.
     pub fn own_text(&self) -> String {
-        let first = (!self.from_agent).then_some(self.text.as_str());
+        // An answer such as "Fix this." means nothing without the finding.
+        let first = if self.from_agent {
+            format!("> {}", self.text.replace('\n', "\n> "))
+        } else {
+            self.text.clone()
+        };
         let replies = self.replies.iter().filter(|reply| !reply.from_agent);
-        let texts = first.into_iter().chain(replies.map(|r| r.text.as_str()));
+        let texts = std::iter::once(first).chain(replies.map(|r| r.text.clone()));
         texts.collect::<Vec<_>>().join("\n\n")
+    }
+
+    /// A remark of the agent that the reviewer has not answered.
+    pub fn is_finding(&self) -> bool {
+        self.from_agent && self.replies.is_empty()
     }
 
     fn is_from_user(&self) -> bool {
@@ -429,6 +440,8 @@ pub struct Comments {
     stamp: Option<Stamp>,
     /// Tells `revu ask` that this review is open, for as long as it is held.
     presence: Option<Presence>,
+    /// The reviewer hid the agent's findings.
+    findings_hidden: bool,
     /// Why the review could not be saved, until the app has said so.
     problem: Option<String>,
 }
@@ -443,6 +456,7 @@ impl Default for Comments {
             store: None,
             stamp: None,
             presence: None,
+            findings_hidden: false,
             problem: None,
         }
     }
@@ -591,26 +605,49 @@ impl Comments {
     /// The comments shown at `pos`. Usually one at most, but a refresh can bring
     /// the comments of vanished lines together on the nearest one left.
     pub fn at(&self, pos: LinePos) -> impl Iterator<Item = &Comment> {
-        self.items().iter().filter(move |c| c.pos == Some(pos))
+        self.on(Some(pos))
     }
 
     /// The comments on the change as a whole.
     pub fn whole(&self) -> impl Iterator<Item = &Comment> {
-        self.items().iter().filter(|c| c.anchor.is_none())
+        self.on(None)
+    }
+
+    fn on(&self, pos: Option<LinePos>) -> impl Iterator<Item = &Comment> {
+        let hidden = self.findings_hidden;
+        self.items()
+            .iter()
+            .filter(move |c| Self::is_at(c, pos, hidden))
     }
 
     /// The text to start from when writing at `pos` (`None`: the whole change):
     /// the comment already there if it can still be edited.
     pub fn editable_text(&self, pos: Option<LinePos>) -> Option<&str> {
-        let found = self.items().iter().find(|c| Self::is_at(c, pos))?;
+        let found = self.on(pos).next()?;
         found.is_editable().then_some(found.text.as_str())
     }
 
-    fn is_at(comment: &Comment, pos: Option<LinePos>) -> bool {
+    /// Whether a comment is shown at `pos`. A hidden finding is nowhere, so that
+    /// nobody answers or deletes one unseen.
+    fn is_at(comment: &Comment, pos: Option<LinePos>, findings_hidden: bool) -> bool {
+        if findings_hidden && comment.is_finding() {
+            return false;
+        }
         match pos {
             Some(pos) => comment.pos == Some(pos),
             None => comment.anchor.is_none(),
         }
+    }
+
+    /// How many findings of the agent wait for an answer, and whether they are
+    /// hidden.
+    pub fn findings(&self) -> (usize, bool) {
+        let count = self.items().iter().filter(|c| c.is_finding()).count();
+        (count, self.findings_hidden)
+    }
+
+    pub fn toggle_findings(&mut self) {
+        self.findings_hidden = !self.findings_hidden;
     }
 
     /// Write on a line, on the lines from `start` to it, or on the whole change
@@ -624,8 +661,10 @@ impl Comments {
         text: &str,
     ) {
         let text = printable(text.trim());
+        let hidden = self.findings_hidden;
         self.edit(model, |review, last_id| {
-            let found = review.comments.iter().position(|c| Self::is_at(c, pos));
+            let mut comments = review.comments.iter();
+            let found = comments.position(|c| Self::is_at(c, pos, hidden));
             match found {
                 Some(index) if review.comments[index].is_editable() => {
                     if text.is_empty() {
@@ -663,8 +702,10 @@ impl Comments {
     /// Delete the first comment on a line, with its replies; false when it has
     /// none.
     pub fn remove(&mut self, model: &DiffModel, pos: LinePos) -> bool {
+        let hidden = self.findings_hidden;
         self.edit(model, |review, _| {
-            let found = review.comments.iter().position(|c| c.pos == Some(pos));
+            let mut comments = review.comments.iter();
+            let found = comments.position(|c| Self::is_at(c, Some(pos), hidden));
             found.map(|index| review.comments.remove(index)).is_some()
         })
     }
@@ -922,5 +963,15 @@ diff --git a/a.rs b/a.rs
         let text = comments.export();
         assert!(!text.contains(|c: char| c.is_control() && c != '\n'));
         assert!(text.ends_with("\npasted text[2J\n"), "{text:?}");
+    }
+
+    #[test]
+    fn an_answer_to_a_finding_quotes_it_on_github() {
+        let mut comment = Comment::new(1, true, "Can panic.".to_string());
+        comment.replies.push(Reply {
+            from_agent: false,
+            text: "Fix this.".to_string(),
+        });
+        assert_eq!(comment.own_text(), "> Can panic.\n\nFix this.");
     }
 }

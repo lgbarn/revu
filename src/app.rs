@@ -837,6 +837,9 @@ fn run_loop(
                     Some(comment) if comment.is_editable() => {
                         format!(" {label}  Enter edit comment  x delete it  Esc done ")
                     }
+                    Some(comment) if comment.is_finding() => {
+                        format!(" {label}  f fix it  x dismiss  Enter reply  . next ")
+                    }
                     Some(_) => format!(" {label}  Enter reply  x delete thread  Esc done "),
                     None => format!(" {label}  j/k move  Enter comment  v more lines  Esc done "),
                 },
@@ -891,6 +894,7 @@ fn run_loop(
             reload_notice: reload_notice.clone().or(cursor_hint),
             cursor: cursor_cells,
             comment_count: comments.written(),
+            findings: comments.findings(),
             reviewed_count: model.files.iter().filter(|file| file.reviewed).count(),
             agent_waiting,
             send_menu,
@@ -1253,6 +1257,17 @@ fn run_loop(
                         };
                         continue;
                     }
+                    // The usual answer to a finding, without typing it.
+                    KeyCode::Char('f') => {
+                        if comments.at(pos).next().is_some_and(|c| c.is_finding()) {
+                            comments.write(model, None, Some(pos), "Fix this.");
+                            needs_render = true;
+                            reveal_cursor = true;
+                        } else {
+                            notice = Some(" no open finding on this line ".to_string());
+                        }
+                        continue;
+                    }
                     KeyCode::Char('x') => {
                         if comments.remove(model, pos) {
                             notice = Some(" comment deleted ".to_string());
@@ -1317,6 +1332,29 @@ fn run_loop(
                     } else {
                         notice = Some(" no line to comment on below ".to_string());
                     }
+                }
+                // Go to the next or previous comment, from either side.
+                KeyCode::Char('.' | ',') => {
+                    let back = key.code == KeyCode::Char(',');
+                    match next_comment(comments, &line_rows, cursor, logical_offset, back) {
+                        Some((pos, removed)) => {
+                            cursor = Some(pos);
+                            on_removed = removed;
+                            range_start = None;
+                            reveal_cursor = true;
+                        }
+                        None => notice = Some(" no comments on the lines shown ".to_string()),
+                    }
+                }
+                KeyCode::Char('F') => {
+                    comments.toggle_findings();
+                    notice = Some(match comments.findings() {
+                        (0, _) => " your agent has no open findings ".to_string(),
+                        (_, true) => " your agent's findings are hidden: F shows them ".to_string(),
+                        (_, false) => " your agent's findings are shown ".to_string(),
+                    });
+                    keep_place = place_of(model, &file_starts, &visual_rows, offset);
+                    needs_render = true;
                 }
                 KeyCode::Char('A') => {
                     on_whole = true;
@@ -1614,6 +1652,41 @@ fn range_ends(start: Option<LinePos>, pos: Option<LinePos>) -> (Option<LinePos>,
         (Some(start), Some(pos)) => (Some(start.min(pos)), Some(start.max(pos))),
         _ => (None, pos),
     }
+}
+
+/// The nearest commented line after the cursor (or before it, going `back`), and
+/// whether it is a removed line beside a new one. Without a cursor, looks from
+/// row `top`. Goes round at either end.
+fn next_comment(
+    comments: &Comments,
+    line_rows: &[LineRow],
+    cursor: Option<LinePos>,
+    top: usize,
+    back: bool,
+) -> Option<(LinePos, bool)> {
+    let sides = line_rows.iter().flat_map(|line| {
+        let removed = line.removed.map(|pos| (line.row, pos, true));
+        removed.into_iter().chain([(line.row, line.pos, false)])
+    });
+    let sides: Vec<(usize, LinePos, bool)> = sides.collect();
+    let here = cursor.and_then(|cursor| sides.iter().position(|&(_, pos, _)| pos == cursor));
+    // Where the lines after the cursor start, and where those before it end.
+    let (after, before) = match here {
+        Some(here) => (here + 1, here),
+        None => {
+            let first = sides.partition_point(|&(row, ..)| row < top);
+            (first, first)
+        }
+    };
+    let found = |&&(_, pos, _): &&(usize, LinePos, bool)| comments.at(pos).next().is_some();
+    let side = if back {
+        let (start, end) = sides.split_at(before);
+        start.iter().rev().chain(end.iter().rev()).find(found)
+    } else {
+        let (start, end) = sides.split_at(after);
+        end.iter().chain(start).find(found)
+    };
+    side.map(|&(_, pos, removed)| (pos, removed))
 }
 
 /// The file at the top of the view and how far it is scrolled, to come back to
@@ -1925,6 +1998,8 @@ struct ReviewFrame<'a> {
     /// The comment cursor: its rows and the columns to reverse in each.
     cursor: Vec<(usize, Range<usize>)>,
     comment_count: usize,
+    /// The agent's unanswered findings, and whether they are hidden.
+    findings: (usize, bool),
     reviewed_count: usize,
     /// Whether an agent waits for this review.
     agent_waiting: bool,
@@ -2071,6 +2146,7 @@ fn draw_review(frame: &mut Frame, v: &ReviewFrame) {
                 v.live_on,
                 v.live_toggleable,
                 v.comment_count,
+                v.findings,
                 v.reviewed_count,
             ),
             bar,
@@ -2603,6 +2679,7 @@ fn status_bar(
     live_on: bool,
     live_toggleable: bool,
     comment_count: usize,
+    findings: (usize, bool),
     reviewed_count: usize,
 ) -> Paragraph<'static> {
     let pct = if max_offset == 0 {
@@ -2654,12 +2731,19 @@ fn status_bar(
         1 => "1 comment".to_string(),
         n => format!("{n} comments"),
     };
+    let findings = match findings {
+        (0, _) => String::new(),
+        (1, true) => "1 finding hidden (F)  ".to_string(),
+        (n, true) => format!("{n} findings hidden (F)  "),
+        (1, false) => "1 finding (. go)  ".to_string(),
+        (n, false) => format!("{n} findings (. next)  "),
+    };
     let reviewed = match reviewed_count {
         0 => String::new(),
         n => format!("  {n} reviewed"),
     };
     let text = format!(
-        " file {pos}/{file_count}{reviewed}  {pct}%  [{toggles}]  {comments}  o fold  s sidebar  e edit  ? help "
+        " file {pos}/{file_count}{reviewed}  {pct}%  [{toggles}]  {findings}{comments}  o fold  s sidebar  e edit  ? help "
     );
     let base = Style::default()
         .fg(theme.status_fg)
@@ -2755,6 +2839,9 @@ const HELP: &[&str] = &[
     "      Left / Right   old / new side in split layout",
     "      v   comment on several lines   (then j/k extend)",
     "  A   comment on the change as a whole",
+    "  . / ,   next / previous comment",
+    "      f / x   on your agent's finding: have it fixed / dismiss it",
+    "  F   hide / show your agent's findings",
     "  S   send the comments to your agent, or a PR review to GitHub",
     "  y   copy all comments (OSC52); quitting sends or prints them",
     "  R   mark the file reviewed (folds it) / not reviewed",
@@ -3110,6 +3197,7 @@ index 5555555..6666666 100644
             reload_notice: None,
             cursor: Vec::new(),
             comment_count: 0,
+            findings: (0, false),
             reviewed_count: 0,
             agent_waiting: false,
             send_menu: None,
@@ -3184,6 +3272,7 @@ index 5555555..6666666 100644
             reload_notice: None,
             cursor: Vec::new(),
             comment_count: 0,
+            findings: (0, false),
             reviewed_count: 0,
             agent_waiting: false,
             send_menu: None,
@@ -3527,6 +3616,7 @@ index 5555555..6666666 100644
             reload_notice: None,
             cursor: Vec::new(),
             comment_count: 0,
+            findings: (0, false),
             reviewed_count: 0,
             agent_waiting: false,
             send_menu: None,
@@ -3618,12 +3708,11 @@ index 5555555..6666666 100644
         let bottom = screen_at(help_max_scroll(24));
         assert!(top.contains("q / Ctrl-C    quit"), "{top}");
         assert!(bottom.contains("theme: nord"), "{bottom}");
-        // The widest line is not cut off at the border.
-        let all = top + &bottom;
-        assert!(
-            all.contains("cycle layout auto/split/stack/vertical"),
-            "{all}"
-        );
+        // Scrolling reaches every line, and none is cut off at the border.
+        let all: String = (0..=help_max_scroll(24)).map(screen_at).collect();
+        for line in HELP {
+            assert!(all.contains(line.trim()), "{line}");
+        }
         // A terminal tall enough for everything does not scroll.
         assert_eq!(help_max_scroll(100), 0);
     }

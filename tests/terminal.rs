@@ -1012,3 +1012,61 @@ fn setup_teaches_the_agents_that_are_installed() {
     assert!(skill.contains("allowed-tools: Bash(revu *)"), "{skill}");
     assert!(!sandbox.root.path().join("home/.agents").exists());
 }
+
+#[test]
+fn the_agent_reviews_first_and_the_user_decides() {
+    let sandbox = Sandbox::with_changes();
+    let changes = sandbox.agent(&["changes"]);
+    assert!(changes.contains("     5 +alpha needle one\n"), "{changes}");
+    assert!(changes.contains("   -30 -beta line 30\n"), "{changes}");
+
+    // One bad place refuses the whole list.
+    let list = "alpha.txt:5 Wrong needle.\nalpha.txt:900 Nowhere.\n";
+    let output = sandbox.piped(REVU, &["note"], list);
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(sandbox.agent(&["comments"]), "There are no comments.\n");
+
+    // A second review replaces the first one's findings.
+    for last in ["Old remark.", "Lost line."] {
+        let list = format!("alpha.txt:5 Wrong needle.\nalpha.txt:15 Fine?\nbeta.txt:-30 {last}\n");
+        printed(sandbox.piped(REVU, &["note"], &list));
+    }
+    let mut revu = sandbox.revu(&["diff", "HEAD", "--mode", "stack"]);
+    let screen = revu.wait_for("3 findings (. next)");
+    assert!(screen.contains("┃ agent: Wrong needle."), "{screen}");
+    assert!(!screen.contains("Old remark."), "{screen}");
+
+    // Hidden findings cannot be hit by accident.
+    revu.press("F");
+    revu.wait_for("findings are hidden");
+    revu.wait_gone("┃ agent:");
+    revu.press(".");
+    revu.wait_for("no comments on the lines shown");
+    revu.press("F");
+    revu.wait_for("┃ agent: Wrong needle.");
+
+    let ask = sandbox.ask(&[]);
+    revu.wait_for("agent waiting");
+    revu.press(".");
+    revu.wait_for(" line 5  f fix it");
+    revu.press("f");
+    revu.wait_for("┃ you: Fix this.");
+    revu.press(".");
+    revu.wait_for(" line 15  f fix it");
+    revu.press("x");
+    revu.wait_gone("┃ agent: Fine?");
+    revu.press(",");
+    revu.wait_for(" line 5  Enter reply");
+    revu.press(",");
+    revu.wait_for("removed line 30  f fix it");
+    revu.press("q");
+    revu.expect_exit(0);
+    let output = printed(ask.wait_with_output().expect("wait for ask"));
+    assert!(
+        output.starts_with("1 comment from the reviewer"),
+        "{output}"
+    );
+    let thread = "agent: Wrong needle.\nreviewer: Fix this.\n";
+    assert!(output.contains(thread), "{output}");
+    assert!(!output.contains("Lost line."), "{output}");
+}

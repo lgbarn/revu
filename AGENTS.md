@@ -23,7 +23,7 @@ revu is a single Rust binary: a terminal diff/review tool. Data flows
 | Module | Role |
 |--------|------|
 | `main.rs` | Entry point; parses CLI, loads the diff with `source.rs` and reviews it, or runs a `pager::run_*` or `agent::run_*`. |
-| `cli.rs` | clap command/arg defs (`diff`, `pr`, `show`, `stash`, `difftool`, `pager`, `patch`, and for agents `ask`, `reply`, `note`, `comments`, `setup`). |
+| `cli.rs` | clap command/arg defs (`diff`, `pr`, `show`, `stash`, `difftool`, `pager`, `patch`, and for agents `ask`, `reply`, `changes`, `note`, `comments`, `setup`). |
 | `source.rs` | Loads what is reviewed: picks the default diff, splits revisions from paths, and names the saved review (`ReviewTarget`) it belongs to. |
 | `app.rs` | Terminal setup + the interactive review loop (`run_loop`): keys, mouse, search prompt, help, theme selector, background live refresh, open-in-editor, sending comments. Hottest file. |
 | `render.rs` | Pure `DiffModel` -> ratatui buffer rendering; `stack` (unified), `split` (side-by-side), and `vertical` (old above new) layouts. `render_layout` lays out the whole diff uncolored; `highlight_file` colors only the files on screen. |
