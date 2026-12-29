@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Claude Code, Codex, and agents that read `~/.agents/skills`.
 - An agent can review first, when asked to (`/revu check`). `revu changes` prints
   the diff with line numbers for it, and `revu note` leaves its findings on the
-  lines. The reviewer goes through them with `.` and `,`, has one fixed with `f`,
+  lines. revu opens at the first one. The reviewer goes through them with `.` and `,`, has one fixed with `f`,
   dismisses it with `x`, or hides them all with `F`.
 - Comments on a line (`a` or a click), a range of lines (`v`), or the whole change
   (`A`). They are kept in the git directory between sessions. Quitting prints new
@@ -43,6 +43,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - revu quits when its terminal is closed. Before, it could keep running without a
   window and use a full CPU core.
+- `revu stash show` shows the right paths with git 2.55. They were garbled, or lost
+  a leading `a/` or `b/` folder, so `e` opened the wrong file.
+- Clicking a fold works with line wrap on, and clicking the empty space below a
+  short diff no longer toggles its last fold.
+- `o` and `Enter` toggle a fold on the last row at the end of a diff.
 
 ## [0.4.0] - 2026-12-29
 

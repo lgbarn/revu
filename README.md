@@ -133,8 +133,8 @@ agents that read `~/.agents/skills`. Then, in a new agent session:
    agent's answers appear under your comments. Reply with `Enter`, or press `q`.
 
 **Let the agent look first.** Type `/revu check`, and the agent reviews the changes
-itself before it opens revu, with its findings on the lines they are about. `.` goes
-to the next one. Press `f` to have it fixed, `x` to dismiss it, or `Enter` to answer
+itself before it opens revu, at the first of its findings. Each is on the line it is
+about, and `.` goes to the next one. Press `f` to have it fixed, `x` to dismiss it, or `Enter` to answer
 in your own words, then `S`. The agent changes only what you answered. `F` hides the
 findings. It never does this unless you ask.
 

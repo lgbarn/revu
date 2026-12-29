@@ -528,6 +528,44 @@ fn mouse_selects_a_file_and_copies_dragged_lines() {
 }
 
 #[test]
+fn folds_answer_to_the_click_or_key_on_them() {
+    let sandbox = Sandbox::with_changes();
+    let mut lines: Vec<String> = (1..=120).map(|n| format!("long line {n}")).collect();
+    sandbox.write("long.txt", &(lines.join("\n") + "\n"));
+    sandbox.git(&["add", "long.txt"]);
+    sandbox.git(&["commit", "-qm", "Add long.txt"]);
+    lines[59] = "changed".into();
+    sandbox.write("long.txt", &(lines.join("\n") + "\n"));
+
+    let mut revu = sandbox.revu(&["diff", "HEAD", "--mode", "stack", "--", "long.txt"]);
+    let screen = revu.wait_for("file 1/1");
+    let bars: Vec<u16> = (0..ROWS)
+        .zip(screen.lines())
+        .filter(|(_, line)| line.contains("unchanged lines"))
+        .map(|(row, _)| row)
+        .collect();
+    let [first, _last] = bars[..] else {
+        panic!("not two folds: {screen}");
+    };
+    // With wrapping on, a click on the empty space below does nothing, and a
+    // click on a fold opens it.
+    revu.press("w");
+    revu.mouse(0, 60, ROWS - 3, 'M');
+    revu.mouse(0, 60, ROWS - 3, 'm');
+    revu.mouse(0, 60, first, 'M');
+    revu.mouse(0, 60, first, 'm');
+    revu.wait_for("long line 20");
+    // The fold on the last row, with no other on screen.
+    revu.press("G");
+    let screen = revu.wait_for("long line 63");
+    assert!(screen.contains("unchanged lines"), "{screen}");
+    assert!(!screen.contains("long line 64"), "{screen}");
+    revu.press("o");
+    revu.wait_for("long line 64");
+    revu.quit();
+}
+
+#[test]
 fn show_reviews_the_named_commit_or_head() {
     let sandbox = Sandbox::with_changes();
     sandbox.git(&["commit", "-qam", "Second commit"]);
@@ -1087,6 +1125,10 @@ fn the_agent_reviews_first_and_the_user_decides() {
         printed(sandbox.piped(REVU, &["note"], &list));
     }
     let mut revu = sandbox.revu(&["diff", "HEAD", "--mode", "stack"]);
+    // It opens at the first finding, ready for an answer.
+    let screen = revu.wait_for("line 5  f fix it");
+    assert!(screen.contains("(3 left)"), "{screen}");
+    revu.press("\x1b");
     let screen = revu.wait_for("3 findings (. next)");
     assert!(screen.contains("┃ agent: Wrong needle."), "{screen}");
     assert!(!screen.contains("Old remark."), "{screen}");

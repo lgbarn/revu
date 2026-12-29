@@ -25,7 +25,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::agent;
-use crate::comments::{self, count_label, printable, Anchor, Comments, LinePos};
+use crate::comments::{self, count_label, printable, Anchor, Comment, Comments, LinePos};
 use crate::config::{Config, ConfigOverrides};
 use crate::diff::{parse_unified_diff_colored, DiffModel, FileDiff, FileStatus, LineKind};
 use crate::fold::{file_fold_id, fold_at_cursor, FoldId};
@@ -678,6 +678,7 @@ fn run_loop(
     let mut range_start: Option<LinePos> = None;
     // Scroll the cursor's line and its comment into view on the next frame.
     let mut reveal_cursor = false;
+    let mut started = false;
     // The comment being typed, while its prompt is open. It is for the cursor's
     // line unless `on_whole` is set, which makes it one on the whole change.
     let mut comment_input: Option<String> = None;
@@ -836,6 +837,18 @@ fn run_loop(
             }
         }
 
+        // Start at the agent's first finding: that is what there is to answer.
+        if !std::mem::replace(&mut started, true) {
+            let finding = Comment::is_finding;
+            if let Some((pos, removed)) =
+                next_comment(comments, finding, &line_rows, None, 0, false)
+            {
+                cursor = Some(pos);
+                on_removed = removed;
+                reveal_cursor = true;
+            }
+        }
+
         let total = visual_rows.total;
         // Plain scrolling stops when the last line reaches the bottom. Jumps may
         // go further, so a short file or hunk near the end can still be selected.
@@ -916,7 +929,10 @@ fn run_loop(
                         format!(" {label}  Enter edit comment  x delete it  Esc done ")
                     }
                     Some(comment) if comment.is_finding() => {
-                        format!(" {label}  f fix it  x dismiss  Enter reply  . next ")
+                        let left = comments.findings().0;
+                        format!(
+                            " {label}  f fix it  x dismiss  Enter reply  . next  ({left} left) "
+                        )
                     }
                     Some(_) => format!(" {label}  Enter reply  x delete thread  Esc done "),
                     None => format!(" {label}  j/k move  Enter comment  v more lines  Esc done "),
@@ -1090,21 +1106,24 @@ fn run_loop(
                             offset = visual_rows.visual_start(file_starts[file]);
                         }
                     }
-                    // Drag-select is line-granular and unreliable while wrapping
-                    // (one logical line spans several rows), so it's disabled then.
-                    MouseEventKind::Down(MouseButton::Left) if !wrap && !lines.is_empty() => {
+                    MouseEventKind::Down(MouseButton::Left) => {
                         notice = None;
-                        if (me.row as usize) < view_h {
+                        let row = me.row as usize;
+                        // Below the diff there is nothing to click.
+                        if row < view_h && offset + row < total {
                             let l = line_at(me.row);
                             drag_anchor = Some(l);
                             dragged = false;
-                            selection = Some((l, l));
+                            selection = (!wrap).then_some((l, l));
                         }
                     }
                     MouseEventKind::Drag(MouseButton::Left) => {
                         if let Some(a) = drag_anchor {
                             dragged = true;
-                            selection = Some((a, line_at(me.row)));
+                            // Drag-select is line-granular and unreliable while
+                            // wrapping (one line spans several rows), so it does
+                            // nothing then.
+                            selection = (!wrap).then_some((a, line_at(me.row)));
                         }
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
@@ -1416,7 +1435,8 @@ fn run_loop(
                 // Go to the next or previous comment, from either side.
                 KeyCode::Char('.' | ',') => {
                     let back = key.code == KeyCode::Char(',');
-                    match next_comment(comments, &line_rows, cursor, logical_offset, back) {
+                    match next_comment(comments, |_| true, &line_rows, cursor, logical_offset, back)
+                    {
                         Some((pos, removed)) => {
                             cursor = Some(pos);
                             on_removed = removed;
@@ -1579,7 +1599,8 @@ fn run_loop(
                 // expand all (`O`), or collapse all (`C`). `fold_bars` lists every
                 // fold's bar row, so expand-all just inserts them all.
                 KeyCode::Char('o') | KeyCode::Enter => {
-                    let end = visual_rows.logical_at(offset + view_h).0;
+                    let last_row = offset + view_h.saturating_sub(1);
+                    let end = visual_rows.logical_at(last_row).0 + 1;
                     if let Some(id) = fold_at_cursor(&fold_bars, logical_offset, end) {
                         toggle_fold(&mut expanded_folds, id);
                         needs_render = true;
@@ -1744,11 +1765,12 @@ fn range_ends(start: Option<LinePos>, pos: Option<LinePos>) -> (Option<LinePos>,
     }
 }
 
-/// The nearest commented line after the cursor (or before it, going `back`), and
+/// The nearest line with a `wanted` comment after the cursor (or before it, going `back`), and
 /// whether it is a removed line beside a new one. Without a cursor, looks from
 /// row `top`. Goes round at either end.
 fn next_comment(
     comments: &Comments,
+    wanted: impl Fn(&Comment) -> bool,
     line_rows: &[LineRow],
     cursor: Option<LinePos>,
     top: usize,
@@ -1768,7 +1790,7 @@ fn next_comment(
             (first, first)
         }
     };
-    let found = |&&(_, pos, _): &&(usize, LinePos, bool)| comments.at(pos).next().is_some();
+    let found = |&&(_, pos, _): &&(usize, LinePos, bool)| comments.at(pos).any(&wanted);
     let side = if back {
         let (start, end) = sides.split_at(before);
         start.iter().rev().chain(end.iter().rev()).find(found)
