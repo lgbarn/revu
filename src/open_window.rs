@@ -126,8 +126,9 @@ fn command(opener: Opener, dir: &Path, cwd: &Path, argv: &[OsString]) -> Result<
 }
 
 /// Split the session the agent runs in, or the current one if that is gone.
+/// By id: macOS does not always know the app by the name "iTerm2".
 const ITERM_SCRIPT: &str = r#"on run argv
-    tell application "iTerm2"
+    tell application id "com.googlecode.iterm2"
         set target to current session of current window
         repeat with w in windows
             repeat with t in tabs of w
