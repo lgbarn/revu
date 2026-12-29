@@ -36,6 +36,41 @@ pub struct Hunk {
     pub lines: Vec<DiffLine>,
 }
 
+/// What happened to a file as a whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileStatus {
+    #[default]
+    Modified,
+    Added,
+    Deleted,
+    Renamed,
+    Copied,
+}
+
+impl FileStatus {
+    /// The one-letter code git's own `--name-status` uses.
+    pub fn letter(self) -> char {
+        match self {
+            FileStatus::Modified => 'M',
+            FileStatus::Added => 'A',
+            FileStatus::Deleted => 'D',
+            FileStatus::Renamed => 'R',
+            FileStatus::Copied => 'C',
+        }
+    }
+}
+
+/// File-level facts from git's extended headers. A pure rename or a mode change
+/// has no hunks, so without these it would render as an unexplained empty file.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FileMeta {
+    pub status: FileStatus,
+    /// The path before a rename or copy.
+    pub old_path: Option<String>,
+    pub old_mode: Option<String>,
+    pub new_mode: Option<String>,
+}
+
 /// All changes to one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileDiff {
@@ -43,6 +78,7 @@ pub struct FileDiff {
     /// Native path bytes kept separate from the lossy display string.
     pub path_bytes: Vec<u8>,
     pub binary: bool,
+    pub meta: FileMeta,
     pub hunks: Vec<Hunk>,
     /// Commit metadata that precedes this file in a multi-commit patch. The
     /// first commit stays in [`DiffModel::preamble`] for compatibility.
@@ -102,6 +138,9 @@ fn build_model<I: Iterator<Item = (String, bool)>>(lines: I) -> DiffModel {
     let mut cur_file: Option<FileDiff> = None;
     let mut cur_hunk: Option<Hunk> = None;
     let mut hunk_remaining: Option<(usize, usize)> = None;
+    // Prefix columns per content line: 1 normally, one per parent in the
+    // combined diff (`@@@ ... @@@`) git prints for merges and conflicts.
+    let mut prefix_cols = 1usize;
     // Metadata lines preceding the first file (the `git show` commit header).
     let mut preamble: Vec<String> = Vec::new();
     // Metadata preceding a later file in a multi-commit patch.
@@ -126,17 +165,32 @@ fn build_model<I: Iterator<Item = (String, bool)>>(lines: I) -> DiffModel {
             hunk_remaining = None;
         }
 
-        if let Some(rest) = line.strip_prefix("diff --git ") {
+        // Combined hunks have no simple line count, so they end at the first line
+        // that cannot be content (every content line starts with ' ', '+', '-').
+        if prefix_cols > 1 && cur_hunk.is_some() && !line.starts_with([' ', '+', '-', '@']) {
+            flush_hunk(&mut cur_file, &mut cur_hunk);
+        }
+
+        let combined = line
+            .strip_prefix("diff --cc ")
+            .or_else(|| line.strip_prefix("diff --combined "));
+        if let Some(rest) = line.strip_prefix("diff --git ").or(combined) {
             flush_hunk(&mut cur_file, &mut cur_hunk);
             hunk_remaining = None;
             if let Some(f) = cur_file.take() {
                 files.push(f);
             }
-            let path = parse_diff_git_path(rest);
+            // A combined header names one path, with no `a/`/`b/` prefixes.
+            let path = match combined {
+                Some(rest) => parse_path_token(rest, false)
+                    .unwrap_or_else(|| parsed_path(rest.as_bytes().to_vec(), false)),
+                None => parse_diff_git_path(rest),
+            };
             cur_file = Some(FileDiff {
                 path: path.display,
                 path_bytes: path.bytes,
                 binary: false,
+                meta: FileMeta::default(),
                 hunks: Vec::new(),
                 preamble: take_trimmed(&mut pending_preamble),
             });
@@ -148,7 +202,8 @@ fn build_model<I: Iterator<Item = (String, bool)>>(lines: I) -> DiffModel {
             if let Some(f) = cur_file.take() {
                 files.push(f);
             }
-            pending_preamble.clear();
+            // Keep an earlier commit that had no diff (a merge in `git log -p`):
+            // its header is still waiting here, already ending in a blank line.
             pending_preamble.push(line);
             pending_old_path = None;
         } else if line.starts_with("Binary files ") {
@@ -158,6 +213,7 @@ fn build_model<I: Iterator<Item = (String, bool)>>(lines: I) -> DiffModel {
         } else if line.starts_with("@@") {
             flush_hunk(&mut cur_file, &mut cur_hunk);
             hunk_remaining = parse_hunk_counts(&line);
+            prefix_cols = line.bytes().take_while(|b| *b == b'@').count().max(2) - 1;
             cur_hunk = Some(Hunk {
                 header: line.clone(),
                 lines: Vec::new(),
@@ -170,25 +226,39 @@ fn build_model<I: Iterator<Item = (String, bool)>>(lines: I) -> DiffModel {
             }
             let git_header = cur_file.is_some();
             pending_old_path = parse_path_token(&line[4..], git_header);
-            if let (Some(f), Some(path)) = (cur_file.as_mut(), pending_old_path.as_ref()) {
-                set_file_path(f, path.clone());
+            match (cur_file.as_mut(), pending_old_path.as_ref()) {
+                (Some(f), Some(path)) => set_file_path(f, path.clone()),
+                (Some(f), None) => f.meta.status = FileStatus::Added,
+                (None, _) => {}
             }
         } else if cur_hunk.is_none() && line.starts_with("+++ ") {
             let git_header = cur_file.is_some();
             let new_path = parse_path_token(&line[4..], git_header);
             if cur_file.is_none() {
+                let status = match (&pending_old_path, &new_path) {
+                    (None, _) => FileStatus::Added,
+                    (_, None) => FileStatus::Deleted,
+                    _ => FileStatus::Modified,
+                };
                 let path = new_path.clone().or_else(|| pending_old_path.clone());
                 if let Some(path) = path {
                     cur_file = Some(FileDiff {
                         path: path.display,
                         path_bytes: path.bytes,
                         binary: false,
+                        meta: FileMeta {
+                            status,
+                            ..FileMeta::default()
+                        },
                         hunks: Vec::new(),
                         preamble: take_trimmed(&mut pending_preamble),
                     });
                 }
-            } else if let (Some(f), Some(path)) = (cur_file.as_mut(), new_path) {
-                set_file_path(f, path);
+            } else if let Some(f) = cur_file.as_mut() {
+                match new_path {
+                    Some(path) => set_file_path(f, path),
+                    None => f.meta.status = FileStatus::Deleted,
+                }
             }
             pending_old_path = None;
         } else if cur_hunk.is_none()
@@ -201,11 +271,16 @@ fn build_model<I: Iterator<Item = (String, bool)>>(lines: I) -> DiffModel {
             if let (Some(f), Some(path)) = (cur_file.as_mut(), parse_path_token(rest, false)) {
                 set_file_path(f, path);
             }
+        } else if cur_hunk.is_none() && cur_file.is_some() {
+            if let Some(f) = cur_file.as_mut() {
+                parse_extended_header(&line, &mut f.meta);
+            }
         } else if let Some(hunk) = cur_hunk.as_mut() {
             // Inside a hunk, classify by the first character. The `---`/`+++`
             // file headers never reach here because they appear before the
             // first `@@`, when `cur_hunk` is still `None`.
             let (kind, content) = match line.chars().next() {
+                _ if prefix_cols > 1 => split_combined_line(&line, prefix_cols),
                 Some('+') => (LineKind::Add, line[1..].to_string()),
                 Some('-') => (LineKind::Remove, line[1..].to_string()),
                 Some(' ') => (LineKind::Context, line[1..].to_string()),
@@ -250,6 +325,47 @@ fn build_model<I: Iterator<Item = (String, bool)>>(lines: I) -> DiffModel {
     DiffModel { files, preamble }
 }
 
+/// Record a git extended header line (`new file mode`, `rename from`, ...).
+/// Lines with no file-level meaning for a reader (`index`, `similarity`) are
+/// ignored.
+fn parse_extended_header(line: &str, meta: &mut FileMeta) {
+    if line.starts_with("new file mode ") {
+        meta.status = FileStatus::Added;
+    } else if line.starts_with("deleted file mode ") {
+        meta.status = FileStatus::Deleted;
+    } else if let Some(mode) = line.strip_prefix("old mode ") {
+        meta.old_mode = Some(mode.to_string());
+    } else if let Some(mode) = line.strip_prefix("new mode ") {
+        meta.new_mode = Some(mode.to_string());
+    } else if let Some(path) = line.strip_prefix("rename from ") {
+        meta.status = FileStatus::Renamed;
+        meta.old_path = parse_path_token(path, false).map(|p| p.display);
+    } else if let Some(path) = line.strip_prefix("copy from ") {
+        meta.status = FileStatus::Copied;
+        meta.old_path = parse_path_token(path, false).map(|p| p.display);
+    }
+}
+
+/// Split a combined-diff content line into its kind and text. Each of the
+/// leading `cols` columns compares the result with one parent; a line missing
+/// from the result has a `-`, and a line new to any parent has a `+`.
+fn split_combined_line(line: &str, cols: usize) -> (LineKind, String) {
+    let markers = line
+        .bytes()
+        .take(cols)
+        .take_while(|b| matches!(b, b' ' | b'+' | b'-'))
+        .count();
+    let (prefix, content) = line.split_at(markers);
+    let kind = if prefix.contains('-') {
+        LineKind::Remove
+    } else if prefix.contains('+') {
+        LineKind::Add
+    } else {
+        LineKind::Context
+    };
+    (kind, content.to_string())
+}
+
 fn take_trimmed(lines: &mut Vec<String>) -> Vec<String> {
     while lines.last().is_some_and(|line| line.trim().is_empty()) {
         lines.pop();
@@ -281,7 +397,7 @@ fn parse_range_count(range: &str, prefix: char) -> Option<usize> {
 /// ponytail: only CSI (`ESC [`) sequences are handled; other escape forms
 /// (OSC, etc.) do not appear in `git diff` color output, so they are out of
 /// scope. Final bytes other than `m` are treated as non-SGR and ignored.
-fn strip_sgr(line: &str) -> (String, Vec<u16>) {
+pub(crate) fn strip_sgr(line: &str) -> (String, Vec<u16>) {
     let mut clean = String::with_capacity(line.len());
     let mut codes: Vec<u16> = Vec::new();
     let mut chars = line.chars().peekable();
@@ -760,5 +876,107 @@ index 1111111..2222222 100644
             let model = parse_unified_diff_colored(&colored);
             assert!(!model.files[0].hunks[0].lines[0].moved, "SGR {sgr}");
         }
+    }
+
+    #[test]
+    fn extended_headers_describe_renames_modes_and_file_creation() {
+        let model = parse_unified_diff(
+            "diff --git a/keep.txt b/renamed.txt\nsimilarity index 100%\nrename from keep.txt\nrename to renamed.txt\n\
+             diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n\
+             diff --git a/new.ts b/new.ts\nnew file mode 100644\n--- /dev/null\n+++ b/new.ts\n@@ -0,0 +1 @@\n+x\n\
+             diff --git a/del b/del\ndeleted file mode 100644\n--- a/del\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n",
+        );
+        let metas: Vec<_> = model
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.meta.clone()))
+            .collect();
+        let status = |status| FileMeta {
+            status,
+            ..FileMeta::default()
+        };
+        assert_eq!(
+            metas,
+            vec![
+                (
+                    "renamed.txt",
+                    FileMeta {
+                        old_path: Some("keep.txt".into()),
+                        ..status(FileStatus::Renamed)
+                    }
+                ),
+                (
+                    "run.sh",
+                    FileMeta {
+                        old_mode: Some("100644".into()),
+                        new_mode: Some("100755".into()),
+                        ..status(FileStatus::Modified)
+                    }
+                ),
+                ("new.ts", status(FileStatus::Added)),
+                ("del", status(FileStatus::Deleted)),
+            ]
+        );
+    }
+
+    #[test]
+    fn combined_merge_diff_strips_one_column_per_parent() {
+        // A conflict as `git diff` prints it, followed by an ordinary file.
+        let model = parse_unified_diff(
+            "diff --cc f.txt\nindex dc5f618,3aa1d73..0000000\n--- a/f.txt\n+++ b/f.txt\n\
+             @@@ -1,2 -1,2 +1,4 @@@ ctx\n  same\n++<<<<<<< HEAD\n +ours\n- gone\n\
+             diff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-a\n+ b\n",
+        );
+        let lines = |file: usize| -> Vec<(LineKind, &str)> {
+            model.files[file].hunks[0]
+                .lines
+                .iter()
+                .map(|l| (l.kind.clone(), l.content.as_str()))
+                .collect()
+        };
+        assert_eq!(model.files[0].path, "f.txt");
+        assert_eq!(model.preamble, Vec::<String>::new());
+        assert_eq!(
+            lines(0),
+            vec![
+                (LineKind::Context, "same"),
+                (LineKind::Add, "<<<<<<< HEAD"),
+                (LineKind::Add, "ours"),
+                (LineKind::Remove, "gone"),
+            ]
+        );
+        // The column count resets for the next file.
+        assert_eq!(model.files[1].path, "g");
+        assert_eq!(
+            lines(1),
+            vec![(LineKind::Remove, "a"), (LineKind::Add, " b")]
+        );
+    }
+
+    #[test]
+    fn log_keeps_the_header_of_a_commit_without_a_diff() {
+        let file = |p: &str| {
+            format!("diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1 +1 @@\n-a\n+b\n")
+        };
+        let text = format!(
+            "commit 111\n\n    one\n\n{}\ncommit 222\nMerge: 1 2\n\n    merge\n\ncommit 333\n\n    three\n\n{}",
+            file("x"),
+            file("y")
+        );
+        let model = parse_unified_diff(&text);
+        assert_eq!(model.preamble[0], "commit 111");
+        assert_eq!(
+            model.files[1].preamble,
+            [
+                "commit 222",
+                "Merge: 1 2",
+                "",
+                "    merge",
+                "",
+                "commit 333",
+                "",
+                "    three"
+            ]
+        );
     }
 }

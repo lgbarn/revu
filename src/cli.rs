@@ -61,7 +61,7 @@ pub struct DisplayFlags {
     theme: Option<String>,
     /// Layout mode: `auto` (width-responsive), `split`, `stack`/`unified`, or
     /// `vertical` (old block above new block)
-    #[arg(long)]
+    #[arg(long, value_parser = ["auto", "split", "stack", "unified", "vertical"])]
     mode: Option<String>,
 }
 
@@ -94,7 +94,7 @@ fn flag_pair(yes: bool, no: bool) -> Option<bool> {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Review the working-tree diff
+    /// Review the working tree, the index, or the changes between revisions
     Diff {
         /// Show only staged changes (alias: --cached)
         #[arg(long, visible_alias = "cached")]
@@ -113,9 +113,14 @@ pub enum Command {
         #[command(flatten)]
         display: DisplayFlags,
 
-        /// Limit the review to matching paths, or diff two files when given
-        /// exactly two existing paths. Arguments after `--` land here too.
+        /// Revisions to compare (`main`, `main...HEAD`, `v1 v2`), then paths to
+        /// limit the review to. Exactly two existing paths are diffed against
+        /// each other. A name that is both a path and a revision is a path.
         targets: Vec<String>,
+
+        /// Paths to limit the review to, never read as revisions
+        #[arg(last = true)]
+        paths: Vec<String>,
     },
 
     /// Review a commit (defaults to HEAD)
@@ -286,5 +291,23 @@ mod tests {
             }
             _ => panic!("expected Pager"),
         }
+    }
+
+    #[test]
+    fn diff_keeps_arguments_after_the_separator_as_paths() {
+        let cli = Cli::try_parse_from(["revu", "diff", "main", "src", "--", "main"]).unwrap();
+        let Command::Diff { targets, paths, .. } = cli.command else {
+            panic!("parsed a different subcommand");
+        };
+        assert_eq!(targets, ["main", "src"]);
+        assert_eq!(paths, ["main"]);
+    }
+
+    #[test]
+    fn unknown_layout_mode_is_rejected() {
+        let error = Cli::try_parse_from(["revu", "diff", "--mode", "bogus"])
+            .err()
+            .expect("bogus mode must not parse");
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
     }
 }

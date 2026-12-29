@@ -3,11 +3,13 @@
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 
 use crate::app;
 use crate::config::ConfigOverrides;
+use crate::diff::strip_sgr;
 use crate::live::DiffSource;
 
 /// Where a `patch` review should read its input from.
@@ -88,7 +90,7 @@ pub fn run_patch(file: Option<String>, overrides: ConfigOverrides) -> Result<()>
         }
         PatchSource::File(path) => {
             // A patch file CAN be re-read, so `r` reloads it from disk.
-            let fetch: app::ReloadFn = Box::new(move || {
+            let fetch: app::ReloadFn = Arc::new(move || {
                 fs::read_to_string(&path)
                     .with_context(|| format!("failed to read patch file `{path}`"))
             });
@@ -119,8 +121,15 @@ pub fn patch_source(arg: Option<&str>) -> PatchSource {
 /// always emit a `diff --git` header; a hunk header is a strong secondary
 /// signal. Plain `git log`/status output has neither.
 pub fn looks_like_diff(text: &str) -> bool {
-    text.lines()
-        .any(|l| l.starts_with("diff --git ") || (l.starts_with("@@ ") && l.contains(" @@")))
+    text.lines().any(|raw| {
+        // git colors what it sends to its pager, so the header is usually
+        // preceded by an escape sequence.
+        let (l, _) = strip_sgr(raw);
+        ["diff --git ", "diff --cc ", "diff --combined "]
+            .iter()
+            .any(|header| l.starts_with(header))
+            || (l.starts_with("@@ ") && l.contains(" @@"))
+    })
 }
 
 /// Resolve the plain-text pager command: `$HUNK_TEXT_PAGER`, else `$PAGER`,
@@ -229,5 +238,17 @@ mod tests {
         assert_eq!(pager_action(false, false), PagerAction::PassThrough);
         assert_eq!(pager_action(true, true), PagerAction::ReviewDiff);
         assert_eq!(pager_action(true, false), PagerAction::PageText);
+    }
+
+    #[test]
+    fn looks_like_diff_sees_through_the_colors_git_sends_its_pager() {
+        assert!(looks_like_diff(
+            "\x1b[33mcommit 1\x1b[m\n\n\x1b[1mdiff --git a/f b/f\x1b[m\n"
+        ));
+        assert!(looks_like_diff("\x1b[36m@@ -1 +1 @@\x1b[m\n"));
+        assert!(looks_like_diff("diff --cc f\n"));
+        assert!(!looks_like_diff(
+            "\x1b[33mcommit 1\x1b[m\n\n    mention of diff --git a/f\n"
+        ));
     }
 }

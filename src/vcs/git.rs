@@ -20,8 +20,21 @@ pub struct GitAdapter {
     cwd: Option<PathBuf>,
 }
 
-fn add_stable_diff_colors(args: &mut Vec<String>) {
+/// Start the argument list for a git command whose patch output revu parses.
+///
+/// The output format is pinned here because the user's own git config can
+/// change it: an external diff tool replaces the patch entirely, and
+/// `diff.noprefix` / `diff.mnemonicPrefix` / `diff.relative` alter the paths.
+///
+/// - `color.ui=always` and `--color-moved=zebra` mark moved blocks with fixed
+///   colors, which `parse_unified_diff_colored` reads and strips.
+/// - `--unified=100000` loads the whole file as context. The renderer folds
+///   long unchanged runs, so the view stays small (see src/fold.rs).
+fn patch_args(command: &[&str]) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
     for setting in [
+        "color.ui=always",
+        "core.quotepath=true",
         "color.diff.old=red",
         "color.diff.new=green",
         "color.diff.oldMoved=magenta",
@@ -31,6 +44,20 @@ fn add_stable_diff_colors(args: &mut Vec<String>) {
     ] {
         args.extend(["-c".to_string(), setting.to_string()]);
     }
+    args.extend(command.iter().map(|arg| arg.to_string()));
+    args.extend(
+        [
+            "--no-ext-diff",
+            "--no-relative",
+            "--submodule=short",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--color-moved=zebra",
+            "--unified=100000",
+        ]
+        .map(str::to_string),
+    );
+    args
 }
 
 #[cfg(unix)]
@@ -87,13 +114,61 @@ impl GitAdapter {
     }
 
     fn run(&self, args: &[&str]) -> Result<Output> {
-        let mut cmd = Command::new(&self.program);
+        let mut cmd = self.command();
         cmd.args(args);
+        cmd.output()
+            .with_context(|| format!("failed to execute `{}` (is git installed?)", self.program))
+    }
+
+    /// A git command in this adapter's directory. `GIT_OPTIONAL_LOCKS=0` stops
+    /// the live poll from taking the index lock, which would make a `git add`
+    /// or `git commit` in another terminal fail at random.
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(&self.program);
+        cmd.env("GIT_OPTIONAL_LOCKS", "0");
         if let Some(cwd) = &self.cwd {
             cmd.current_dir(cwd);
         }
-        cmd.output()
-            .with_context(|| format!("failed to execute `{}` (is git installed?)", self.program))
+        cmd
+    }
+
+    /// Whether `arg` names a commit, or a `A..B` / `A...B` range of them (an
+    /// omitted side means `HEAD`, as in git).
+    pub fn is_revision(&self, arg: &str) -> bool {
+        let sides = match arg.split_once("...").or_else(|| arg.split_once("..")) {
+            Some((a, b)) => vec![a, b],
+            None => vec![arg],
+        };
+        if sides.iter().all(|side| side.is_empty()) {
+            return false;
+        }
+        sides.iter().all(|side| {
+            let side = if side.is_empty() { "HEAD" } else { side };
+            let commit = format!("{side}^{{commit}}");
+            self.run(&["rev-parse", "--verify", "-q", "--end-of-options", &commit])
+                .is_ok_and(|out| out.status.success())
+        })
+    }
+
+    /// Whether git knows a path matching `arg`, including an untracked file that
+    /// is not ignored, and a tracked file that was deleted from the working tree
+    /// or from the index.
+    pub fn is_known_path(&self, arg: &str) -> bool {
+        let lists: [&[&str]; 2] = [
+            &[
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "--",
+                arg,
+            ],
+            &["diff", "--cached", "--name-only", "--", arg],
+        ];
+        lists.iter().any(|args| {
+            self.run(args)
+                .is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
+        })
     }
 }
 
@@ -115,29 +190,11 @@ impl VcsAdapter for GitAdapter {
     }
 
     fn diff(&self, opts: &DiffOptions) -> Result<String> {
-        // `-c color.ui=always` forces colored output regardless of the user's
-        // git config, and `--color-moved=zebra` annotates moved blocks with the
-        // move palette. The ANSI-aware parser (`parse_unified_diff_colored`)
-        // recovers clean text and reads the move colors. Untracked files are
-        // synthesized plain below (no move detection there — acceptable).
-        let mut args: Vec<String> = vec![
-            "-c".into(),
-            "color.ui=always".into(),
-            "-c".into(),
-            "core.quotepath=true".into(),
-        ];
-        add_stable_diff_colors(&mut args);
-        args.extend([
-            "diff".into(),
-            "--color-moved=zebra".into(),
-            // Load the WHOLE file as context (not git's default 3 lines) so the
-            // model holds every line; the renderer folds long unchanged runs into
-            // collapsible bars, keeping the visible render small (see src/fold.rs).
-            "--unified=100000".into(),
-        ]);
+        let mut args = patch_args(&["diff"]);
         if opts.staged {
             args.push("--staged".into());
         }
+        args.extend(opts.revs.iter().cloned());
         if !opts.paths.is_empty() {
             args.push("--".into());
             args.extend(opts.paths.iter().cloned());
@@ -172,29 +229,10 @@ impl VcsAdapter for GitAdapter {
     }
 
     fn revision_show(&self, reff: &str) -> Result<String> {
-        // `-c color.ui=always` + `--color-moved=zebra` mirror `diff` so the
-        // ANSI-aware parser and move detection apply identically. git prints
-        // commit metadata before the diff; the parser ignores non-hunk header
-        // lines, so only the diff renders.
-        //
-        // ponytail: commit metadata (author/message) is not displayed in v1.
-        // Surfacing it (e.g. as a synthetic header pane) is a later enhancement.
         // `--end-of-options` stops a ref that begins with `-` from being parsed
         // as a flag, while still treating it as a revision (unlike `--`, which
         // would force pathspec interpretation).
-        let mut args = vec![
-            "-c".to_string(),
-            "color.ui=always".to_string(),
-            "-c".to_string(),
-            "core.quotepath=true".to_string(),
-        ];
-        add_stable_diff_colors(&mut args);
-        args.extend([
-            "show".to_string(),
-            "--color-moved=zebra".to_string(),
-            // Full-file context (see `diff`): fold long unchanged runs at render.
-            "--unified=100000".to_string(),
-        ]);
+        let mut args = patch_args(&["show"]);
         args.extend(["--end-of-options".to_string(), reff.to_string()]);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = self.run(&refs)?;
@@ -212,21 +250,7 @@ impl VcsAdapter for GitAdapter {
             return Err(anyhow!("git stash show failed: {}", stderr.trim()));
         }
 
-        let mut args = vec![
-            "-c".to_string(),
-            "color.ui=always".to_string(),
-            "-c".to_string(),
-            "core.quotepath=true".to_string(),
-        ];
-        add_stable_diff_colors(&mut args);
-        args.extend([
-            "stash".to_string(),
-            "show".to_string(),
-            "-p".to_string(),
-            "--color-moved=zebra".to_string(),
-            // Full-file context (see `diff`): fold long unchanged runs at render.
-            "--unified=100000".to_string(),
-        ]);
+        let mut args = patch_args(&["stash", "show", "-p"]);
         args.extend(["--end-of-options".to_string(), reff.to_string()]);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = self.run(&refs)?;
@@ -250,7 +274,7 @@ impl VcsAdapter for GitAdapter {
         // it, the working-tree file is blamed. `--` separates the pathspec so a
         // path beginning with `-` is never read as a flag.
         let resolved_ref;
-        let mut command = Command::new(&self.program);
+        let mut command = self.command();
         if let Some(r) = reff {
             let verify = format!("{r}^{{commit}}");
             let out = self.run(&["rev-parse", "--verify", "--end-of-options", &verify])?;
@@ -267,9 +291,6 @@ impl VcsAdapter for GitAdapter {
             command.args(["blame", "--porcelain", "--"]);
         }
         command.arg(path);
-        if let Some(cwd) = &self.cwd {
-            command.current_dir(cwd);
-        }
         let out = command
             .output()
             .with_context(|| format!("failed to execute `{}` (is git installed?)", self.program))?;
@@ -326,7 +347,7 @@ impl GitAdapter {
     /// differ, which is the normal, expected case here, so only a status > 1 or
     /// a spawn failure is treated as an error.
     fn no_index_diff(&self, left: &OsStr, right: &OsStr) -> Result<String> {
-        let mut command = Command::new(&self.program);
+        let mut command = self.command();
         command
             .args([
                 "-c",
@@ -335,14 +356,14 @@ impl GitAdapter {
                 "core.quotepath=true",
                 "diff",
                 "--no-index",
+                "--no-ext-diff",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
                 "--unified=100000",
                 "--",
             ])
             .arg(left)
             .arg(right);
-        if let Some(cwd) = &self.cwd {
-            command.current_dir(cwd);
-        }
         let out = command
             .output()
             .with_context(|| format!("failed to execute `{}` (is git installed?)", self.program))?;
@@ -423,6 +444,7 @@ mod tests {
         let adapter = GitAdapter::in_dir(dir.path());
         let out = adapter
             .diff(&DiffOptions {
+                revs: vec![],
                 staged: false,
                 paths: vec![],
                 include_untracked: true,
@@ -452,6 +474,7 @@ mod tests {
         let adapter = GitAdapter::in_dir(dir.path());
         let out = adapter
             .diff(&DiffOptions {
+                revs: vec![],
                 staged: true,
                 paths: vec![],
                 include_untracked: true,
@@ -476,6 +499,7 @@ mod tests {
         let adapter = GitAdapter::in_dir(dir.path());
         let out = adapter
             .diff(&DiffOptions {
+                revs: vec![],
                 staged: false,
                 paths: vec![],
                 include_untracked: false,
@@ -497,6 +521,7 @@ mod tests {
         let adapter = GitAdapter::in_dir(dir.path());
         let out = adapter
             .diff(&DiffOptions {
+                revs: vec![],
                 staged: false,
                 paths: vec!["committed.txt".to_string()],
                 include_untracked: true,
@@ -528,6 +553,7 @@ mod tests {
         let adapter = GitAdapter::in_dir(root.join("sub"));
         let out = adapter
             .diff(&DiffOptions {
+                revs: vec![],
                 staged: false,
                 paths: Vec::new(),
                 include_untracked: true,
@@ -539,6 +565,7 @@ mod tests {
 
         let scoped = adapter
             .diff(&DiffOptions {
+                revs: vec![],
                 staged: false,
                 paths: vec!["in.txt".to_string()],
                 include_untracked: true,
@@ -582,6 +609,7 @@ mod tests {
         let adapter = GitAdapter::in_dir(p);
         let text = adapter
             .diff(&DiffOptions {
+                revs: vec![],
                 staged: false,
                 paths: vec![],
                 include_untracked: false,
@@ -621,6 +649,7 @@ mod tests {
 
         let text = GitAdapter::in_dir(root)
             .diff(&DiffOptions {
+                revs: vec![],
                 staged: false,
                 paths: Vec::new(),
                 include_untracked: false,
@@ -743,5 +772,71 @@ mod tests {
                 .is_err(),
             "a ref beginning with '-' must not become a blame option"
         );
+    }
+
+    #[test]
+    fn diff_output_ignores_the_users_diff_config() {
+        let dir = fixture_repo();
+        let root = dir.path();
+        git(root, &["config", "diff.external", "true"]);
+        git(root, &["config", "diff.mnemonicPrefix", "true"]);
+        let adapter = GitAdapter::in_dir(root);
+        let paths = || {
+            let out = adapter.diff(&DiffOptions::default()).unwrap();
+            let model = crate::diff::parse_unified_diff_colored(&out);
+            let paths: Vec<String> = model.files.into_iter().map(|f| f.path).collect();
+            paths
+        };
+        assert_eq!(paths(), ["committed.txt"]);
+
+        git(root, &["config", "--unset", "diff.mnemonicPrefix"]);
+        git(root, &["config", "diff.noprefix", "true"]);
+        assert_eq!(paths(), ["committed.txt"]);
+    }
+
+    #[test]
+    fn diff_compares_revisions_and_ranges() {
+        let dir = fixture_repo();
+        let root = dir.path();
+        git(root, &["commit", "-q", "-m", "second"]); // commits staged.txt
+        let adapter = GitAdapter::in_dir(root);
+        let paths = |revs: &[&str]| {
+            let options = DiffOptions {
+                revs: revs.iter().map(|r| r.to_string()).collect(),
+                ..DiffOptions::default()
+            };
+            let out = adapter.diff(&options).unwrap();
+            let model = crate::diff::parse_unified_diff_colored(&out);
+            let paths: Vec<String> = model.files.into_iter().map(|f| f.path).collect();
+            paths
+        };
+        // One revision: against the working tree, which has an unstaged edit.
+        assert_eq!(paths(&["HEAD~1"]), ["committed.txt", "staged.txt"]);
+        // Both sides committed: only the second commit.
+        assert_eq!(paths(&["HEAD~1..HEAD"]), ["staged.txt"]);
+        assert_eq!(paths(&["HEAD~1", "HEAD"]), ["staged.txt"]);
+    }
+
+    #[test]
+    fn revisions_and_paths_are_told_apart() {
+        let dir = fixture_repo();
+        let root = dir.path();
+        git(root, &["branch", "topic"]);
+        let adapter = GitAdapter::in_dir(root);
+        for rev in ["topic", "HEAD", "topic..HEAD", "topic...", "..topic"] {
+            assert!(adapter.is_revision(rev), "{rev} is a revision");
+        }
+        for other in ["committed.txt", "nope", "topic..nope", "..", "...", ""] {
+            assert!(!adapter.is_revision(other), "{other} is not a revision");
+        }
+
+        fs::remove_file(root.join("committed.txt")).unwrap();
+        assert!(adapter.is_known_path("committed.txt"), "deleted, unstaged");
+        git(root, &["rm", "-q", "--cached", "committed.txt"]);
+        assert!(adapter.is_known_path("committed.txt"), "deleted, staged");
+        assert!(!adapter.is_known_path("nope"));
+
+        fs::write(root.join("fresh.new"), "x").unwrap();
+        assert!(adapter.is_known_path("*.new"), "glob, untracked only");
     }
 }

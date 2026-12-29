@@ -75,6 +75,22 @@ impl Search {
         }
     }
 
+    /// Move to the first match on or after `line`, wrapping to the first match.
+    pub fn seek(&mut self, line: usize) {
+        self.current = self
+            .matches
+            .iter()
+            .position(|m| m.line >= line)
+            .unwrap_or(0);
+    }
+
+    /// The same search over re-rendered lines, keeping its place in the list.
+    pub fn refreshed(&self, lines: &[String]) -> Self {
+        let mut search = Self::new(self.query.clone(), lines);
+        search.current = self.current.min(search.matches.len().saturating_sub(1));
+        search
+    }
+
     /// Number of matches found.
     pub fn len(&self) -> usize {
         self.matches.len()
@@ -243,5 +259,23 @@ mod tests {
         s2.next();
         s2.prev();
         assert_eq!(s2.current_match(), None);
+    }
+
+    #[test]
+    fn seek_starts_from_a_line_and_refreshed_keeps_the_place() {
+        let lines: Vec<String> = ["x", "-", "x", "x"].map(String::from).to_vec();
+        let mut search = Search::new("x".into(), &lines);
+        search.seek(1);
+        assert_eq!(search.current_match().map(|m| m.line), Some(2));
+        search.seek(3);
+        assert_eq!(search.current_ordinal(), 3);
+
+        assert_eq!(search.refreshed(&lines).current_ordinal(), 3);
+        // Fewer matches after the refresh: the last one that is left.
+        assert_eq!(search.refreshed(&lines[..3]).current_ordinal(), 2);
+        assert_eq!(search.refreshed(&lines[1..2]).current_match(), None);
+
+        search.seek(4); // past the last match: wrap to the first
+        assert_eq!(search.current_ordinal(), 1);
     }
 }

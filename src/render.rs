@@ -4,13 +4,14 @@
 //! draws can be snapshot-tested against an in-memory buffer.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::diff::{DiffLine, DiffModel, FileDiff, Hunk, LineKind};
+use crate::diff::{DiffLine, DiffModel, FileDiff, FileStatus, Hunk, LineKind};
 use crate::fold::{compute_hunk_folds, file_fold_id, is_expanded, is_generated, FoldId};
-use crate::highlight::Highlighter;
+use crate::highlight::{Highlighter, Paint};
 use crate::theme::Theme;
 
 /// The layout the renderer emits: the classic unified (stack) view, or a
@@ -77,9 +78,9 @@ pub struct RenderedDiff {
     pub hunk_starts: Vec<usize>,
     pub fold_bars: Vec<(usize, FoldId)>,
     /// Rendered ROW index -> `(file index, new-side line number)` for each
-    /// content line that exists on the new side (context + adds), so the app can
-    /// render an optional blame gutter aligned to those rows. Only the stack
-    /// layout populates this; split/vertical leave it empty.
+    /// content line that exists on the new side (context + adds). The app uses it
+    /// for the blame gutter (stack layout only) and to open the editor at the
+    /// line on screen (every layout).
     pub blame_keys: HashMap<usize, (usize, usize)>,
 }
 
@@ -88,6 +89,7 @@ pub struct RenderedDiff {
 pub struct FileSummary {
     pub path: String,
     pub path_bytes: Vec<u8>,
+    pub status: FileStatus,
     pub additions: usize,
     pub deletions: usize,
 }
@@ -114,6 +116,7 @@ pub fn file_summaries(model: &DiffModel) -> Vec<FileSummary> {
             FileSummary {
                 path: file.path.clone(),
                 path_bytes: file.path_bytes.clone(),
+                status: file.meta.status,
                 additions,
                 deletions,
             }
@@ -121,36 +124,51 @@ pub fn file_summaries(model: &DiffModel) -> Vec<FileSummary> {
         .collect()
 }
 
-/// Render the model as a flat list of styled lines (unified/stack layout).
+/// Lay out the whole model in plain text, recording where each file, hunk, and
+/// fold begins. Content is not syntax-colored: that is slow, so the app calls
+/// [`highlight_file`] for just the files on screen.
 ///
-/// `highlighter` provides syntax coloring for the diff content. The leading
-/// `+`/`-`/space prefix keeps its add/remove color (the change signal), while
-/// the content after it is colored by language token. `opts` controls the
-/// optional line-number gutter, hunk headers, and context collapsing.
-///
-/// Thin wrapper over [`render_diff`] that drops the per-file offsets, kept so
-/// existing callers (and the snapshot test) need no change. The live UI now
-/// calls [`render_diff`] directly for the offsets, leaving this used only by
-/// tests in this binary crate — hence the `allow`.
-#[allow(dead_code)]
-pub fn render_lines(
+/// `width` is the available content width in columns. Split and vertical size
+/// their cells with it; stack only pads the add/remove row tint to it.
+pub fn render_layout(
     model: &DiffModel,
     highlighter: &Highlighter,
     theme: &Theme,
     opts: &RenderOptions,
+    folds: &HashSet<FoldId>,
     width: u16,
-) -> Vec<Line<'static>> {
-    // No expanded folds: all foldable runs collapse (the default view).
-    render_diff(model, highlighter, theme, opts, &HashSet::new(), width).lines
+) -> RenderedDiff {
+    layout_rows(model, highlighter, theme, opts, folds, width, Paint::Plain)
 }
 
-/// Render the model, also recording where each file begins so the UI can jump
-/// the scroll offset to a selected file. See [`RenderedDiff`].
-///
-/// `width` is the available content width in columns; only [`LayoutMode::Split`]
-/// uses it (for column sizing). [`LayoutMode::Stack`] ignores it entirely and
-/// produces byte-identical output regardless of `width`. Thin delegator over
-/// [`layout_rows`], the pure row-generation core.
+/// The syntax-colored rows of one file. They replace that file's rows from
+/// [`render_layout`] one for one, starting at its `file_starts` entry, provided
+/// the other arguments are the same: coloring never changes text or row count.
+pub fn highlight_file(
+    model: &DiffModel,
+    file_idx: usize,
+    highlighter: &Highlighter,
+    theme: &Theme,
+    opts: &RenderOptions,
+    folds: &HashSet<FoldId>,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let only = file_idx..file_idx + 1;
+    file_rows(
+        model,
+        only,
+        highlighter,
+        theme,
+        opts,
+        folds,
+        width,
+        Paint::Syntax,
+    )
+    .lines
+}
+
+/// The whole model with every file syntax-colored, as the tests inspect it.
+#[cfg(test)]
 pub fn render_diff(
     model: &DiffModel,
     highlighter: &Highlighter,
@@ -159,12 +177,22 @@ pub fn render_diff(
     folds: &HashSet<FoldId>,
     width: u16,
 ) -> RenderedDiff {
-    layout_rows(model, highlighter, theme, opts, folds, width)
+    layout_rows(model, highlighter, theme, opts, folds, width, Paint::Syntax)
 }
 
-/// Pure row generation over `(model, opts, width)`: the single entry point the
-/// unit tests drive for each [`LayoutMode`]. Dispatches to the unified or split
-/// builder; the empty-model placeholder is shared by both.
+/// [`render_diff`] with every fold collapsed, lines only.
+#[cfg(test)]
+pub fn render_lines(
+    model: &DiffModel,
+    highlighter: &Highlighter,
+    theme: &Theme,
+    opts: &RenderOptions,
+    width: u16,
+) -> Vec<Line<'static>> {
+    render_diff(model, highlighter, theme, opts, &HashSet::new(), width).lines
+}
+
+/// All rows of the view: the commit header (if any) and every file.
 fn layout_rows(
     model: &DiffModel,
     highlighter: &Highlighter,
@@ -172,24 +200,19 @@ fn layout_rows(
     opts: &RenderOptions,
     folds: &HashSet<FoldId>,
     width: u16,
+    paint: Paint,
 ) -> RenderedDiff {
     let mut rendered = if model.files.is_empty() {
         RenderedDiff {
-            lines: vec![Line::from("No changes in the working tree.")],
+            lines: vec![Line::from("No changes to review.")],
             file_starts: Vec::new(),
             hunk_starts: Vec::new(),
             fold_bars: Vec::new(),
             blame_keys: HashMap::new(),
         }
     } else {
-        match opts.mode {
-            LayoutMode::Stack => stack_rows(model, highlighter, theme, opts, folds, width),
-            // ponytail: split renders every CONTEXT line uncollapsed (no per-hunk
-            // folds); folding its paired change-groups is a later add. It does honor
-            // whole-file generated-file collapse, so noise files fold in both layouts.
-            LayoutMode::Split => split_rows(model, highlighter, theme, opts, folds, width),
-            LayoutMode::Vertical => vertical_rows(model, highlighter, theme, opts, folds, width),
-        }
+        let all = 0..model.files.len();
+        file_rows(model, all, highlighter, theme, opts, folds, width, paint)
     };
     // The `git show` commit header (hash/author/date/message) renders above the
     // diff; prepending here covers all three layouts in one place.
@@ -197,6 +220,26 @@ fn layout_rows(
         prepend_commit_header(&mut rendered, &model.preamble, theme);
     }
     rendered
+}
+
+/// The rows of the files in `files`, in the layout `opts.mode` selects.
+#[allow(clippy::too_many_arguments)]
+fn file_rows(
+    model: &DiffModel,
+    files: Range<usize>,
+    highlighter: &Highlighter,
+    theme: &Theme,
+    opts: &RenderOptions,
+    folds: &HashSet<FoldId>,
+    width: u16,
+    paint: Paint,
+) -> RenderedDiff {
+    let rows = match opts.mode {
+        LayoutMode::Stack => stack_rows,
+        LayoutMode::Split => split_rows,
+        LayoutMode::Vertical => vertical_rows,
+    };
+    rows(model, files, highlighter, theme, opts, folds, width, paint)
 }
 
 /// Prepend the commit/stash metadata header (the model preamble) above the
@@ -310,19 +353,22 @@ fn gutter_cell(n: Option<usize>, w: usize) -> String {
 /// background-style change drawn on top. The change-bar keeps its vivid
 /// `theme.add`/`theme.remove` background (its bg is set explicitly, so the
 /// full-row tint in `apply_row_bg` skips it).
+#[allow(clippy::too_many_arguments)]
 fn stack_rows(
     model: &DiffModel,
+    files: Range<usize>,
     highlighter: &Highlighter,
     theme: &Theme,
     opts: &RenderOptions,
     folds: &HashSet<FoldId>,
     width: u16,
+    paint: Paint,
 ) -> RenderedDiff {
     // One column width for the whole render so every line's gutter aligns.
     let gw = gutter_width(model);
 
     let mut out: Vec<Line<'static>> = Vec::new();
-    let mut file_starts: Vec<usize> = Vec::with_capacity(model.files.len());
+    let mut file_starts: Vec<usize> = Vec::with_capacity(files.len());
     // Row where each hunk begins, ascending; drives `{`/`}` hunk navigation.
     let mut hunk_starts: Vec<usize> = Vec::new();
     // Row -> (file index, new-side line number) for the optional blame gutter.
@@ -330,7 +376,8 @@ fn stack_rows(
     // Row -> FoldId for every emitted fold bar, ascending by row (we append top
     // to bottom). The app uses this to find the fold nearest the viewport.
     let mut fold_bars: Vec<(usize, FoldId)> = Vec::new();
-    for (file_idx, file) in model.files.iter().enumerate() {
+    for file_idx in files {
+        let file = &model.files[file_idx];
         // Record the first rendered line index for this file before emitting it.
         file_starts.push(out.len());
         // Folds are numbered per file, sequentially across its hunks.
@@ -384,7 +431,7 @@ fn stack_rows(
             // (open strings/comments spanning hunk boundaries) resets at each
             // `@@`. Acceptable for diff review — hunks are non-contiguous slices
             // of the file anyway. Whole-file state would need the full source.
-            let mut hl = highlighter.line_highlighter(syntax);
+            let mut hl = highlighter.painter(syntax, paint);
 
             for (i, dl) in hunk.lines.iter().enumerate() {
                 // A fold bar prints just above its first line: `▼` collapsed (the
@@ -413,7 +460,7 @@ fn stack_rows(
 
                 // Always feed the highlighter in order so its token state stays
                 // correct even when a context line is collapsed (not rendered).
-                let highlighted = highlighter.highlight_line(&mut hl, &dl.content);
+                let highlighted = hl.paint(&dl.content);
 
                 // Suppress a line when the all-context toggle hides it OR when it
                 // falls inside a collapsed fold's hidden range. Either way the
@@ -572,23 +619,27 @@ const SEP: u16 = 1;
 /// to at least 1 so a pathologically narrow pane truncates to a single column
 /// instead of panicking (the app uses `auto` to avoid split below ~120 cols, so
 /// this clamp only bites when split is forced on a tiny terminal).
+#[allow(clippy::too_many_arguments)]
 fn split_rows(
     model: &DiffModel,
+    files: Range<usize>,
     highlighter: &Highlighter,
     theme: &Theme,
     opts: &RenderOptions,
     folds: &HashSet<FoldId>,
     width: u16,
+    paint: Paint,
 ) -> RenderedDiff {
     let col_w = (width.saturating_sub(SEP) / 2).max(1) as usize;
     let gw = gutter_width(model).max(4);
 
     let mut out: Vec<Line<'static>> = Vec::new();
-    let mut file_starts: Vec<usize> = Vec::with_capacity(model.files.len());
+    let mut file_starts: Vec<usize> = Vec::with_capacity(files.len());
     let mut hunk_starts: Vec<usize> = Vec::new();
-    // Split emits only whole-file (generated) fold bars, not per-hunk context folds.
+    let mut blame_keys: HashMap<usize, (usize, usize)> = HashMap::new();
     let mut fold_bars: Vec<(usize, FoldId)> = Vec::new();
-    for (file_idx, file) in model.files.iter().enumerate() {
+    for file_idx in files {
+        let file = &model.files[file_idx];
         let mut fold_index = 0usize;
         // Same file_starts contract as stack: the header row index per file.
         file_starts.push(out.len());
@@ -614,12 +665,9 @@ fn split_rows(
             // Pre-highlight every line of the hunk in order so syntect's token
             // state matches what stack would feed it; cells then reference the
             // precomputed spans regardless of which side they land on.
-            let mut hl = highlighter.line_highlighter(syntax);
-            let highlighted: Vec<Vec<(Color, String)>> = hunk
-                .lines
-                .iter()
-                .map(|dl| highlighter.highlight_line(&mut hl, &dl.content))
-                .collect();
+            let mut hl = highlighter.painter(syntax, paint);
+            let highlighted: Vec<Vec<(Color, String)>> =
+                hunk.lines.iter().map(|dl| hl.paint(&dl.content)).collect();
 
             let mut bar_fold: Vec<Option<(FoldId, usize)>> = vec![None; hunk.lines.len()];
             let mut hidden = vec![false; hunk.lines.len()];
@@ -651,6 +699,9 @@ fn split_rows(
                             build_cell(dl, &highlighted[i], old_line, theme, opts, gw, col_w);
                         let right =
                             build_cell(dl, &highlighted[i], new_line, theme, opts, gw, col_w);
+                        if let Some(n) = new_line {
+                            blame_keys.insert(out.len(), (file_idx, n));
+                        }
                         out.push(compose_row(left, right, theme));
                     }
                     old_line = old_line.map(|n| n + 1);
@@ -701,6 +752,9 @@ fn split_rows(
                                 gw,
                                 col_w,
                             );
+                            if let Some(n) = new_line {
+                                blame_keys.insert(out.len(), (file_idx, n));
+                            }
                             new_line = new_line.map(|n| n + 1);
                             cell
                         }
@@ -718,8 +772,7 @@ fn split_rows(
         file_starts,
         hunk_starts,
         fold_bars,
-        // Blame gutter is stack-only; split/vertical render no blame keys.
-        blame_keys: HashMap::new(),
+        blame_keys,
     }
 }
 
@@ -729,22 +782,27 @@ fn split_rows(
 /// row looks exactly like one side of the split layout. Line numbers stay
 /// correct because the old counter advances on context+remove and the new on
 /// context+add — the same as the interleaved walk, just split into two passes.
+#[allow(clippy::too_many_arguments)]
 fn vertical_rows(
     model: &DiffModel,
+    files: Range<usize>,
     highlighter: &Highlighter,
     theme: &Theme,
     opts: &RenderOptions,
     folds: &HashSet<FoldId>,
     width: u16,
+    paint: Paint,
 ) -> RenderedDiff {
     let full_w = width.max(1) as usize;
     let gw = gutter_width(model).max(4);
 
     let mut out: Vec<Line<'static>> = Vec::new();
-    let mut file_starts: Vec<usize> = Vec::with_capacity(model.files.len());
+    let mut file_starts: Vec<usize> = Vec::with_capacity(files.len());
     let mut hunk_starts: Vec<usize> = Vec::new();
+    let mut blame_keys: HashMap<usize, (usize, usize)> = HashMap::new();
     let mut fold_bars: Vec<(usize, FoldId)> = Vec::new();
-    for (file_idx, file) in model.files.iter().enumerate() {
+    for file_idx in files {
+        let file = &model.files[file_idx];
         let mut fold_index = 0usize;
         file_starts.push(out.len());
         push_file_header(&mut out, file, theme);
@@ -765,12 +823,9 @@ fn vertical_rows(
             let mut new_line = parse_hunk_new_start(&hunk.header);
 
             // Pre-highlight in order so syntect's token state matches stack/split.
-            let mut hl = highlighter.line_highlighter(syntax);
-            let highlighted: Vec<Vec<(Color, String)>> = hunk
-                .lines
-                .iter()
-                .map(|dl| highlighter.highlight_line(&mut hl, &dl.content))
-                .collect();
+            let mut hl = highlighter.painter(syntax, paint);
+            let highlighted: Vec<Vec<(Color, String)>> =
+                hunk.lines.iter().map(|dl| hl.paint(&dl.content)).collect();
 
             let mut bar_fold: Vec<Option<(FoldId, usize)>> = vec![None; hunk.lines.len()];
             let mut hidden = vec![false; hunk.lines.len()];
@@ -826,6 +881,9 @@ fn vertical_rows(
                 }
                 if !(hidden[i] || opts.context_collapsed && dl.kind == LineKind::Context) {
                     let cell = build_cell(dl, &highlighted[i], new_line, theme, opts, gw, full_w);
+                    if let Some(n) = new_line {
+                        blame_keys.insert(out.len(), (file_idx, n));
+                    }
                     out.push(Line::from(cell));
                 }
                 new_line = new_line.map(|n| n + 1);
@@ -839,8 +897,7 @@ fn vertical_rows(
         file_starts,
         hunk_starts,
         fold_bars,
-        // Blame gutter is stack-only; split/vertical render no blame keys.
-        blame_keys: HashMap::new(),
+        blame_keys,
     }
 }
 
@@ -998,6 +1055,9 @@ fn fit_to_width(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
 }
 
 fn expand_tabs(spans: Vec<Span<'static>>) -> Vec<Span<'static>> {
+    if !spans.iter().any(|span| span.content.contains('\t')) {
+        return spans;
+    }
     const TAB_STOP: usize = 8;
     let mut out = Vec::with_capacity(spans.len());
     let mut column = 0usize;
@@ -1039,7 +1099,7 @@ fn compose_row(
 /// last file whose start line is `<= offset`. This derives the active file from
 /// the scroll position so plain scrolling moves through files. Returns 0 when
 /// `file_starts` is empty or `offset` precedes the first file. `file_starts` is
-/// ascending (as produced by [`render_diff`]), so a partition point locates the
+/// ascending (as produced by [`render_layout`]), so a partition point locates the
 /// boundary in O(log n).
 pub fn file_at_offset(file_starts: &[usize], offset: usize) -> usize {
     match file_starts.partition_point(|&start| start <= offset) {
@@ -1051,7 +1111,13 @@ pub fn file_at_offset(file_starts: &[usize], offset: usize) -> usize {
 /// Parse the old-side start line from a unified hunk header `@@ -old,n +new,m @@`,
 /// returning `old`. Mirrors [`parse_hunk_new_start`] for the left column's
 /// gutter. Returns `None` if no `-<digits>` group is present.
+///
+/// `None` too for a combined (merge) hunk: it has one old side per parent, and
+/// a single old number would be wrong for at least one of them.
 pub fn parse_hunk_old_start(header: &str) -> Option<usize> {
+    if header.starts_with("@@@") {
+        return None;
+    }
     // The first `-` in a hunk header precedes the old-side range; take the
     // leading digit run after it.
     let after_minus = header.split('-').nth(1)?;
@@ -1147,26 +1213,51 @@ fn styled_segment(
 /// Emit a file's header line (and a marker line for binary files). Shared by the
 /// stack and split layouts so the header format has one source of truth.
 fn push_file_header(out: &mut Vec<Line<'static>>, file: &FileDiff, theme: &Theme) {
-    for (i, raw) in file.preamble.iter().enumerate() {
-        let color = if i == 0 {
+    for raw in &file.preamble {
+        let color = if raw.starts_with("commit ") {
             theme.file_header
         } else {
             theme.gutter
         };
         out.push(Line::styled(raw.clone(), Style::default().fg(color)));
     }
-    out.push(Line::from(Span::styled(
-        format!("── {} ", file.path),
+    let title = match &file.meta.old_path {
+        Some(old) => format!("── {old} → {} ", file.path),
+        None => format!("── {} ", file.path),
+    };
+    let mut header = vec![Span::styled(
+        title,
         Style::default()
             .fg(theme.file_header)
             .add_modifier(Modifier::BOLD),
-    )));
+    )];
+    if let Some(note) = file_note(file) {
+        header.push(Span::styled(note, Style::default().fg(theme.gutter)));
+    }
+    out.push(Line::from(header));
     if file.binary {
         out.push(Line::from(Span::styled(
             "  (binary file differs)",
             Style::default().fg(theme.gutter),
         )));
     }
+}
+
+/// What happened to the file as a whole, e.g. `(renamed, mode 100644 → 100755)`.
+/// `None` for an ordinary edit.
+fn file_note(file: &FileDiff) -> Option<String> {
+    let mut notes: Vec<String> = Vec::new();
+    match file.meta.status {
+        FileStatus::Modified => {}
+        FileStatus::Added => notes.push("new file".to_string()),
+        FileStatus::Deleted => notes.push("deleted".to_string()),
+        FileStatus::Renamed => notes.push("renamed".to_string()),
+        FileStatus::Copied => notes.push("copied".to_string()),
+    }
+    if let (Some(old), Some(new)) = (&file.meta.old_mode, &file.meta.new_mode) {
+        notes.push(format!("mode {old} → {new}"));
+    }
+    (!notes.is_empty()).then(|| format!("({})", notes.join(", ")))
 }
 
 /// Emit a hunk's `@@` header line when hunk headers are enabled. Shared by both
@@ -2443,5 +2534,63 @@ index 0000000..1111111
             !text.iter().any(|l| l.contains("version =")),
             "split also hides a collapsed generated file: {text:?}"
         );
+    }
+
+    #[test]
+    fn highlighted_file_rows_replace_the_plain_layout_rows() {
+        let model = crate::diff::parse_unified_diff(
+            "commit 1\n\ndiff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,2 +1,2 @@\n fn a() {}\n-let x\t= 1;\n+let y\t= \"two\";\n\
+             diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -5000,2 +5000,3 @@\n /* open\n+still */ fn b() {}\n done\n",
+        );
+        let highlighter = Highlighter::new();
+        let theme = Theme::default();
+        let folds = HashSet::new();
+        for mode in [LayoutMode::Stack, LayoutMode::Split, LayoutMode::Vertical] {
+            let opts = RenderOptions {
+                mode,
+                ..RenderOptions::default()
+            };
+            let mut plain = render_layout(&model, &highlighter, &theme, &opts, &folds, 60);
+            let expected = render_diff(&model, &highlighter, &theme, &opts, &folds, 60);
+            assert_ne!(plain.lines, expected.lines, "{mode:?} layout is plain");
+            for file in 0..model.files.len() {
+                let rows = highlight_file(&model, file, &highlighter, &theme, &opts, &folds, 60);
+                let start = plain.file_starts[file];
+                plain.lines.splice(start..start + rows.len(), rows);
+            }
+            assert_eq!(plain.lines, expected.lines, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn every_layout_maps_rows_to_new_side_line_numbers() {
+        let model = crate::diff::parse_unified_diff(
+            "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -10,2 +20,3 @@\n ctx\n-old\n+new1\n+new2\n",
+        );
+        for mode in [LayoutMode::Stack, LayoutMode::Split, LayoutMode::Vertical] {
+            let opts = RenderOptions {
+                mode,
+                ..RenderOptions::default()
+            };
+            let rendered = render_diff(
+                &model,
+                &Highlighter::new(),
+                &Theme::default(),
+                &opts,
+                &HashSet::new(),
+                60,
+            );
+            let mut keys: Vec<_> = rendered.blame_keys.into_iter().collect();
+            keys.sort_unstable();
+            let numbers: Vec<_> = keys.iter().map(|&(_, key)| key).collect();
+            assert_eq!(numbers, [(0, 20), (0, 21), (0, 22)], "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn combined_hunk_header_yields_only_a_new_side_start() {
+        let header = "@@@ -17,7 -18,7 +19,11 @@@ ctx";
+        assert_eq!(parse_hunk_old_start(header), None);
+        assert_eq!(parse_hunk_new_start(header), Some(19));
     }
 }

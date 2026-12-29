@@ -1,12 +1,11 @@
 ---
 source: src/app.rs
-assertion_line: 1789
 expression: terminal.backend()
 ---
 "┌ files ───────────────────┐── src/main.rs                                      "
-"│src/lib.rs           +2 -1│@@ -1 +1,2 @@                                       "
-"│src/main.rs          +1 -0│   1   1  fn main() {}                              "
-"│README.md            +1 -2│       2 +// note                                   "
+"│M src/lib.rs         +2 -1│@@ -1 +1,2 @@                                       "
+"│M src/main.rs        +1 -0│   1   1  fn main() {}                              "
+"│M README.md          +1 -2│       2 +// note                                   "
 "│                          │                                                    "
 "│                          │── README.md                                        "
 "│                          │@@ -1,2 +1,1 @@                                     "

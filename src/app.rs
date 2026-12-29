@@ -3,14 +3,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-#[cfg(unix)]
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{anyhow, bail, Result};
 use ratatui::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
     MouseButton, MouseEventKind,
@@ -23,13 +23,14 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::config::{Config, ConfigOverrides};
-use crate::diff::{parse_unified_diff_colored, DiffModel, FileDiff};
+use crate::diff::{parse_unified_diff_colored, DiffModel, FileDiff, FileStatus};
 use crate::fold::{fold_at_cursor, FoldId};
 use crate::highlight::Highlighter;
 use crate::live::DiffSource;
 use crate::osc;
 use crate::render::{
-    file_at_offset, file_summaries, render_diff, FileSummary, LayoutMode, RenderOptions,
+    file_at_offset, file_summaries, highlight_file, render_layout, FileSummary, LayoutMode,
+    RenderOptions,
 };
 use crate::search::{Match, Search};
 use crate::state::ViewState;
@@ -41,20 +42,21 @@ use crate::worddiff::compute_word_emphasis;
 /// Load the selected diff and review it interactively.
 ///
 /// `revu diff <fileA> <fileB>` (two existing paths) diffs those files directly
-/// and does not require a repository. Otherwise `targets` are treated as a path
-/// filter on the working-tree (or staged) diff. `overrides` carries the CLI
+/// and does not require a repository. Otherwise `targets` are revisions followed
+/// by path filters, and `paths` (after `--`) are always path filters. `overrides` carries the CLI
 /// display flags into config resolution.
 pub fn run_diff(
     staged: bool,
     exclude_untracked: bool,
     pr: Option<u64>,
     targets: Vec<String>,
+    paths: Vec<String>,
     overrides: ConfigOverrides,
 ) -> Result<()> {
     // `--pr <n>` reviews a GitHub PR by delegating the fetch to the user's `gh`
     // (revu itself makes no network call). It supersedes the working-tree paths.
     if let Some(number) = pr {
-        let fetch: ReloadFn = Box::new(move || gh_pr_diff(number));
+        let fetch: ReloadFn = Arc::new(move || gh_pr_diff(number));
         let diff_text = fetch()?;
         // A PR's new side isn't the local working tree, so blame is disabled.
         // Re-fetchable for `r`, but never auto-polled (it hits the network).
@@ -75,24 +77,41 @@ pub fn run_diff(
     // `r` reload share one source of truth. It captures the source parameters
     // and re-runs git on each call.
     let two_file = targets.len() == 2
+        && paths.is_empty()
+        && !staged
         && std::path::Path::new(&targets[0]).exists()
         && std::path::Path::new(&targets[1]).exists();
     let editor_target = two_file.then(|| PathBuf::from(&targets[1]));
-    let repo_root = (!two_file)
-        .then(|| GitAdapter::new().repo_root().ok())
-        .flatten();
+    // Outside a repository there is nothing to review but two files.
+    let repo_root = if two_file {
+        None
+    } else {
+        Some(GitAdapter::new().repo_root()?)
+    };
+    // Whether both sides are commits, so the diff can never change under us.
+    let mut between_commits = false;
     let fetch: ReloadFn = if two_file {
         // Two-file mode: arbitrary file comparison, no repo required.
         let left = targets[0].clone();
         let right = targets[1].clone();
-        Box::new(move || GitAdapter::new().diff_files(&left, &right))
+        Arc::new(move || GitAdapter::new().diff_files(&left, &right))
     } else {
+        let git = GitAdapter::new();
+        let (revs, mut filters) = split_targets(
+            targets,
+            |arg| Path::new(arg).exists(),
+            |arg| git.is_revision(arg),
+            |arg| git.is_known_path(arg),
+        )?;
+        filters.extend(paths);
+        between_commits = revs.len() > 1 || revs.iter().any(|rev| rev.contains(".."));
         let opts = DiffOptions {
             staged,
-            paths: targets,
-            include_untracked: !exclude_untracked,
+            revs,
+            paths: filters,
+            include_untracked: !exclude_untracked && !between_commits,
         };
-        Box::new(move || {
+        Arc::new(move || {
             let adapter = GitAdapter::new();
             // Fail fast (and cleanly) if not in a repo.
             adapter.repo_root()?;
@@ -103,11 +122,13 @@ pub fn run_diff(
     // Blame (`git blame` of the working tree) maps cleanly only to an unstaged
     // working-tree diff. Two-file and staged diffs have a different new side, so
     // blame is disabled there to avoid showing the wrong revision's authorship.
-    let blame_enabled = !two_file && !staged;
+    let blame_enabled = !two_file && !staged && !between_commits;
     // Working-tree and staged diffs change as you edit/stage, so they auto-poll
     // by default; an arbitrary two-file comparison is re-fetchable but opt-in.
     let source = if two_file {
         DiffSource::TwoFile
+    } else if between_commits {
+        DiffSource::Fixed
     } else if staged {
         DiffSource::Staged
     } else {
@@ -126,6 +147,32 @@ pub fn run_diff(
     )
 }
 
+/// Split `revu diff` arguments into leading revisions and trailing paths, as
+/// `git diff` does. An existing path wins over a revision of the same name. An
+/// argument that is neither is an error: silently filtering on it would show an
+/// empty review for a mistyped branch.
+fn split_targets(
+    targets: Vec<String>,
+    exists: impl Fn(&str) -> bool,
+    is_revision: impl Fn(&str) -> bool,
+    is_known_path: impl Fn(&str) -> bool,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let mut revs = Vec::new();
+    let mut paths = Vec::new();
+    for target in targets {
+        if exists(&target) {
+            paths.push(target);
+        } else if paths.is_empty() && is_revision(&target) {
+            revs.push(target);
+        } else if is_known_path(&target) {
+            paths.push(target);
+        } else {
+            bail!("`{target}` is not a revision or a path in this repository");
+        }
+    }
+    Ok((revs, paths))
+}
+
 /// The argv (after the `gh` program name) that fetches PR `number`'s diff.
 /// Split out as a pure function so it is unit-testable without invoking `gh`,
 /// mirroring the git-argv tests in `vcs::git`.
@@ -138,7 +185,7 @@ fn gh_pr_diff_args(number: u64) -> Vec<String> {
 /// Surfaces a clear, actionable error when `gh` is missing or the command fails
 /// (not installed, not a GitHub repo, unknown PR, not authenticated).
 fn gh_pr_diff(number: u64) -> Result<String> {
-    use anyhow::{bail, Context};
+    use anyhow::Context;
 
     let output = std::process::Command::new("gh")
         .args(gh_pr_diff_args(number))
@@ -160,7 +207,7 @@ fn gh_pr_diff(number: u64) -> Result<String> {
 /// default for `show`).
 pub fn run_show(reff: Option<String>, overrides: ConfigOverrides) -> Result<()> {
     let reff = reff.unwrap_or_else(|| "HEAD".to_string());
-    let fetch: ReloadFn = Box::new(move || {
+    let fetch: ReloadFn = Arc::new(move || {
         let adapter = GitAdapter::new();
         // Fail fast (and cleanly) if not in a repo.
         adapter.repo_root()?;
@@ -186,7 +233,7 @@ pub fn run_show(reff: Option<String>, overrides: ConfigOverrides) -> Result<()> 
 /// display flags (currently always default for `stash show`).
 pub fn run_stash_show(reff: Option<String>, overrides: ConfigOverrides) -> Result<()> {
     let reff = reff.unwrap_or_else(|| "stash@{0}".to_string());
-    let fetch: ReloadFn = Box::new(move || {
+    let fetch: ReloadFn = Arc::new(move || {
         let adapter = GitAdapter::new();
         // Fail fast (and cleanly) if not in a repo.
         adapter.repo_root()?;
@@ -223,7 +270,7 @@ pub fn run_difftool(
     overrides: ConfigOverrides,
 ) -> Result<()> {
     let right_target = PathBuf::from(&right);
-    let fetch: ReloadFn = Box::new(move || GitAdapter::new().diff_files(&left, &right));
+    let fetch: ReloadFn = Arc::new(move || GitAdapter::new().diff_files(&left, &right));
     let text = fetch()?;
     let repo_root = GitAdapter::new().repo_root().ok();
     let editor_target = path.map(PathBuf::from).map(|path| {
@@ -252,7 +299,9 @@ pub fn run_difftool(
 
 /// Re-fetches the diff text from its original source on demand (the `r` reload
 /// key). `None` for sources that cannot be re-fetched, like piped stdin.
-pub type ReloadFn = Box<dyn Fn() -> Result<String>>;
+///
+/// Shared and thread-safe so live refresh can run it off the UI thread.
+pub type ReloadFn = Arc<dyn Fn() -> Result<String> + Send + Sync>;
 
 /// Filesystem identity carried alongside display-only diff paths.
 #[derive(Debug, Default)]
@@ -282,12 +331,6 @@ fn apply_path_hint(model: &mut DiffModel, context: &ReviewContext) {
     }
 }
 
-/// The compare-before-rebuild decision for a live re-fetch: rebuild the model
-/// only when the freshly fetched text differs from what is on screen, else do
-/// nothing. Returning `None` on no change is what keeps an idle poll cheap AND
-/// gates the live blame refetch — blame is refreshed only inside the `Some`
-/// (changed) branch, so an unchanged diff never re-runs `git blame`. Pulled out
-/// of `run_loop` so this rule is unit-testable in isolation.
 /// Cycle the layout mode for the `m` key: `auto -> split -> stack -> vertical
 /// -> auto`. `unified` is an alias for `stack`; any unrecognized value resets to
 /// `auto`. Pure, so the cycle order is unit-testable.
@@ -301,6 +344,12 @@ fn next_layout_mode(mode: &str) -> String {
     .to_string()
 }
 
+/// The compare-before-rebuild decision for a live re-fetch: rebuild the model
+/// only when the freshly fetched text differs from what is on screen, else do
+/// nothing. Returning `None` on no change is what keeps an idle poll cheap AND
+/// gates the live blame refetch — blame is refreshed only inside the `Some`
+/// (changed) branch, so an unchanged diff never re-runs `git blame`. Pulled out
+/// of `run_loop` so this rule is unit-testable in isolation.
 fn apply_live_fetch(current_text: &str, fetched: &str) -> Option<DiffModel> {
     if fetched == current_text {
         None
@@ -358,6 +407,9 @@ pub fn review_text(
     source: DiffSource,
     context: ReviewContext,
 ) -> Result<()> {
+    if !std::io::stdout().is_terminal() {
+        bail!("output is not a terminal; to pipe a diff, use git directly");
+    }
     let mut model = build_model(diff_text);
     apply_path_hint(&mut model, &context);
 
@@ -484,22 +536,34 @@ fn write_mouse_disable(mut writer: impl std::io::Write) -> std::io::Result<()> {
     execute!(writer, DisableMouseCapture)
 }
 
-/// Redirect `/dev/tty` onto stdin (fd 0) so the interactive loop can read key
+/// Redirect the terminal onto stdin (fd 0) so the interactive loop can read key
 /// events even when the diff was piped in. Uses rustix (no libc).
 #[cfg(unix)]
 fn reopen_controlling_tty() -> Result<()> {
     use anyhow::Context;
     use std::fs::OpenOptions;
 
+    let path = terminal_path();
     let tty = OpenOptions::new()
         .read(true)
         .write(true)
-        .open("/dev/tty")
-        .context("failed to open /dev/tty for interactive input")?;
+        .open(&path)
+        .with_context(|| format!("failed to open {} for input", path.display()))?;
     // dup2 makes fd 0 an independent handle on the tty; dropping `tty`
     // afterwards closes only the extra fd, leaving fd 0 valid.
-    rustix::stdio::dup2_stdin(&tty).context("failed to redirect /dev/tty onto stdin")?;
+    rustix::stdio::dup2_stdin(&tty).context("failed to redirect the terminal onto stdin")?;
     Ok(())
+}
+
+/// The terminal's device file. macOS cannot wait for input on the `/dev/tty`
+/// alias (kqueue rejects it), so there we use the real device behind stdout.
+#[cfg(unix)]
+fn terminal_path() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Ok(name) = rustix::fs::getpath(std::io::stdout()) {
+        return path_from_bytes(name.as_bytes(), "");
+    }
+    PathBuf::from("/dev/tty")
 }
 
 /// Preferred sidebar width in columns (border + content). The sidebar is
@@ -515,11 +579,40 @@ fn diff_content_width(main_width: u16, blame_on: bool, wrap: bool, has_blame_row
     }
 }
 
-/// Clamp a scroll offset to the last scrollable row: `total` lines shown in a
-/// `view_h`-row viewport scroll to at most `total - view_h`. Keeps a preserved
-/// offset in-bounds after the diff shrinks on a live reload.
-fn clamp_offset(offset: usize, total: usize, view_h: usize) -> usize {
-    offset.min(total.saturating_sub(view_h))
+/// Run `fetch` on its own thread; the result arrives on the returned channel.
+/// Dropping the channel abandons the fetch.
+fn spawn_fetch(fetch: &ReloadFn) -> Receiver<Result<String>> {
+    let (sender, receiver) = mpsc::channel();
+    let fetch = Arc::clone(fetch);
+    std::thread::spawn(move || {
+        let _ = sender.send(fetch());
+    });
+    receiver
+}
+
+fn toggle_fold(expanded: &mut HashSet<FoldId>, id: FoldId) {
+    if !expanded.insert(id) {
+        expanded.remove(&id);
+    }
+}
+
+/// Carry expanded folds over to a refreshed model. Fold ids hold a file index,
+/// so a file added or removed above would otherwise open folds in another file.
+fn remap_folds(expanded: &HashSet<FoldId>, old: &DiffModel, new: &DiffModel) -> HashSet<FoldId> {
+    let new_index: HashMap<&str, usize> = new
+        .files
+        .iter()
+        .enumerate()
+        .map(|(index, file)| (file.path.as_str(), index))
+        .collect();
+    expanded
+        .iter()
+        .filter_map(|id| {
+            let path = old.files.get(id.file)?.path.as_str();
+            let file = *new_index.get(path)?;
+            Some(FoldId { file, ..*id })
+        })
+        .collect()
 }
 
 #[derive(Debug, Default)]
@@ -680,6 +773,16 @@ fn run_loop(
     let mut summaries = file_summaries(&model);
     let mut offset: usize = 0;
     let mut show_help = false;
+    let mut help_scroll: u16 = 0;
+    // Which files' rows in `lines` are syntax-colored. A render lays everything
+    // out plain; files are colored as they come on screen.
+    let mut painted: Vec<bool> = Vec::new();
+    // Widest rendered line, which bounds horizontal scrolling.
+    let mut widest_line: usize = 0;
+    // Where to return after a live refresh: a file and the rows below its start.
+    let mut keep_place: Option<(String, usize)> = None;
+    // Offset when `/` was pressed: searches run forward from it, Esc returns.
+    let mut search_origin: usize = 0;
     // Sidebar starts visible. The active file is DERIVED from the scroll offset
     // every frame (see `file_at_offset`), so plain scrolling moves through files
     // and the sidebar/status follow automatically — there is no separately-held
@@ -702,13 +805,14 @@ fn run_loop(
     let mut search_input: Option<String> = None;
     // Mouse drag-selection (line granularity): `drag_anchor` is the line the
     // press started on; `selection` is the inclusive line range to highlight;
-    // `copy_notice` is the transient "copied N lines" status after release.
+    // `notice` is the transient "copied N lines" status after release.
     let mut drag_anchor: Option<usize> = None;
     // Whether a Drag event has occurred since the last press — a plain click
     // (no drag) must not copy.
     let mut dragged = false;
     let mut selection: Option<(usize, usize)> = None;
-    let mut copy_notice: Option<String> = None;
+    // One-shot message (a copy, an editor failure), cleared by the next key.
+    let mut notice: Option<String> = None;
     let mut reload_notice: Option<String> = None;
 
     // Live auto-refresh: poll the reload source on an interval and rebuild only
@@ -720,6 +824,8 @@ fn run_loop(
     let mut live_on = initial_live_enabled(source, live_default, live_explicit, reload.is_some());
     let live_interval = Duration::from_millis(live_interval_ms);
     let mut last_fetch = Instant::now();
+    // A live fetch running on another thread, so a slow git never blocks input.
+    let mut pending_fetch: Option<Receiver<Result<String>>> = None;
 
     loop {
         if termination_signal.load(Ordering::Relaxed) != 0 {
@@ -728,7 +834,8 @@ fn run_loop(
         // Resolve the effective layout from the configured mode + live width so a
         // resize (which changes the width here) re-evaluates `auto` and split
         // column sizing without any extra event.
-        let term_width = terminal.size()?.width;
+        let term_size = terminal.size()?;
+        let term_width = term_size.width;
         let main_width = main_content_width(term_width, sidebar_visible);
         let eff_mode = effective_mode(&mode, main_width);
         // Rebuild lines only when something that affects them changed: a toggle
@@ -740,7 +847,7 @@ fn run_loop(
             || (width_dependent && main_width != cur_width)
         {
             opts.mode = eff_mode;
-            let r = render_diff(
+            let r = render_layout(
                 &model,
                 &highlighter,
                 &theme,
@@ -754,14 +861,20 @@ fn run_loop(
             hunk_starts = r.hunk_starts;
             fold_bars = r.fold_bars;
             blame_keys = r.blame_keys;
+            painted = vec![false; file_starts.len()];
+            widest_line = line_texts
+                .iter()
+                .map(|line| Span::raw(line).width())
+                .max()
+                .unwrap_or(0);
             cur_mode = Some(eff_mode);
             cur_width = main_width;
             needs_render = false;
             // A re-render can shift line indices (folds, toggled gutters), so
             // recompute an active search against the new text to keep matches
-            // valid. Cursor resets to the first match — acceptable on a toggle.
+            // valid.
             if let Some(s) = &search {
-                search = Some(Search::new(s.query.clone(), &line_texts));
+                search = Some(s.refreshed(&line_texts));
             }
             visual_rows.starts.clear();
         }
@@ -773,13 +886,48 @@ fn run_loop(
             visual_rows = VisualRows::build(&lines, main_width, wrap);
         }
 
-        // Clamp rather than `as u16` so a diff over 65535 lines saturates
-        // instead of silently wrapping the scroll bound.
+        // After a live refresh, stay on the same file even if files above it
+        // appeared, vanished, or changed length.
+        if let Some((path, below)) = keep_place.take() {
+            if let Some(file) = model.files.iter().position(|f| f.path == path) {
+                offset = visual_rows.visual_start(file_starts[file]) + below;
+            }
+        }
+
         let total = visual_rows.total;
+        // Plain scrolling stops when the last line reaches the bottom. Jumps may
+        // go further, so a short file or hunk near the end can still be selected.
+        let view_h = term_size.height.saturating_sub(1) as usize;
+        let max_offset = total.saturating_sub(view_h);
+        let last_jump = file_starts.last().max(hunk_starts.last());
+        let jump_max = last_jump.map_or(max_offset, |&row| {
+            max_offset.max(visual_rows.visual_start(row))
+        });
+        offset = offset.min(jump_max);
         let (logical_offset, _) = visual_rows.logical_at(offset);
         // Derive the active file from the current scroll offset so the sidebar
         // highlight and the "file X/Y" status follow scrolling for free.
         let active_file = file_at_offset(&file_starts, logical_offset);
+        for file in active_file..file_starts.len() {
+            let start = file_starts[file];
+            if start > logical_offset + view_h {
+                break;
+            }
+            if !std::mem::replace(&mut painted[file], true) {
+                let rows = highlight_file(
+                    &model,
+                    file,
+                    &highlighter,
+                    &theme,
+                    &opts,
+                    &expanded_folds,
+                    main_width,
+                );
+                for (line, row) in lines[start..].iter_mut().zip(rows) {
+                    *line = row;
+                }
+            }
+        }
         // Status line for the search prompt / counter, shown in place of the
         // normal status bar while typing a query or with a search active.
         let search_status = search_status_text(search_input.as_deref(), search.as_ref());
@@ -801,6 +949,7 @@ fn run_loop(
             wrap,
             sidebar_visible,
             show_help,
+            help_scroll,
             show_theme_selector,
             catalog: &catalog,
             theme_cursor,
@@ -808,7 +957,7 @@ fn run_loop(
             search_current,
             search_status,
             selection,
-            copy_notice: copy_notice.clone(),
+            notice: notice.clone(),
             reload_notice: reload_notice.clone(),
             blame_on,
             blame_cache: &blame_cache,
@@ -817,19 +966,12 @@ fn run_loop(
             live_on,
             live_toggleable: live_policy.toggleable,
         };
-        let mut view_h = 0u16;
-        terminal.draw(|frame| view_h = draw_review(frame, &view))?;
+        terminal.draw(|frame| draw_review(frame, &view))?;
 
-        let view_h = view_h as usize;
-        let max_offset = total.saturating_sub(view_h);
-        offset = clamp_offset(offset, total, view_h);
         let page = view_h.saturating_sub(2).max(1);
-        let content_width = diff_content_width(main_width, blame_on, wrap, !blame_keys.is_empty());
-        let h_max = line_texts
-            .iter()
-            .map(|line| Span::raw(line).width())
-            .max()
-            .unwrap_or(0)
+        let has_blame_rows = eff_mode == LayoutMode::Stack && !blame_keys.is_empty();
+        let content_width = diff_content_width(main_width, blame_on, wrap, has_blame_rows);
+        let h_max = widest_line
             .saturating_sub(content_width as usize)
             .min(u16::MAX as usize) as u16;
 
@@ -841,55 +983,71 @@ fn run_loop(
         // active search is re-validated in the render block (needs_render).
         // Best-effort: a fetch error is swallowed and retried next interval, so
         // a mid-save/rebase hiccup never crashes or blanks the view.
-        if live_on && last_fetch.elapsed() >= live_interval {
+        if live_on && pending_fetch.is_none() && last_fetch.elapsed() >= live_interval {
+            pending_fetch = reload.as_ref().map(spawn_fetch);
+        }
+        let fetched = match pending_fetch.as_ref().map(Receiver::try_recv) {
+            None | Some(Err(TryRecvError::Empty)) => None,
+            Some(Ok(result)) => Some(result),
+            Some(Err(TryRecvError::Disconnected)) => {
+                Some(Err(anyhow!("the refresh stopped unexpectedly")))
+            }
+        };
+        if let Some(result) = fetched {
+            pending_fetch = None;
             last_fetch = Instant::now();
-            if let Some(result) = reload.as_ref().map(|fetch| fetch()) {
-                match result {
-                    Ok(text) => {
-                        reload_notice = None;
-                        // `apply_live_fetch` returns the rebuilt model only when the text
-                        // changed; an unchanged diff yields `None`, so the whole block —
-                        // including the blame refetch — is skipped (no rebuild, no
-                        // `git blame`, no flicker).
-                        if let Some(new_model) = apply_live_fetch(&current_text, &text) {
-                            let mut new_model = new_model;
-                            apply_path_hint(&mut new_model, &context);
-                            current_text = text;
-                            // Content changed, so a live blame gutter is now stale.
-                            if blame_on {
-                                blame_cache = refresh_blame_scoped(
-                                    &model,
-                                    &new_model,
-                                    &blame_cache,
-                                    context.repo_root.as_deref(),
-                                );
-                            }
-                            model = new_model;
-                            summaries = file_summaries(&model);
-                            file_count = model.files.len();
-                            drag_anchor = None;
-                            selection = None;
-                            dragged = false;
-                            needs_render = true;
+            match result {
+                Ok(text) => {
+                    reload_notice = None;
+                    // `apply_live_fetch` returns the rebuilt model only when the
+                    // text changed; an unchanged diff skips the whole block (no
+                    // rebuild, no `git blame`, no flicker).
+                    if let Some(mut new_model) = apply_live_fetch(&current_text, &text) {
+                        apply_path_hint(&mut new_model, &context);
+                        current_text = text;
+                        // Content changed, so a live blame gutter is now stale.
+                        if blame_on {
+                            blame_cache = refresh_blame_scoped(
+                                &model,
+                                &new_model,
+                                &blame_cache,
+                                context.repo_root.as_deref(),
+                            );
                         }
+                        keep_place = file_starts.get(active_file).and_then(|&start| {
+                            let below = offset.checked_sub(visual_rows.visual_start(start))?;
+                            Some((model.files[active_file].path.clone(), below))
+                        });
+                        expanded_folds = remap_folds(&expanded_folds, &model, &new_model);
+                        model = new_model;
+                        summaries = file_summaries(&model);
+                        file_count = model.files.len();
+                        drag_anchor = None;
+                        selection = None;
+                        dragged = false;
+                        needs_render = true;
+                        continue;
                     }
-                    Err(error) => reload_notice = Some(format!("reload failed: {error}")),
                 }
+                Err(error) => reload_notice = Some(format!("reload failed: {error}")),
             }
         }
 
-        if !event::poll(Duration::from_millis(250))? {
+        let tick = if pending_fetch.is_some() { 50 } else { 250 };
+        if !event::poll(Duration::from_millis(tick))? {
             continue;
         }
         let ev = event::read()?;
         // Mouse: the wheel scrolls; a left-button drag selects whole lines and
         // copies them to the clipboard (OSC 52) on release. Both are inert while
-        // an overlay (theme selector / search prompt) is open. The main view's
+        // an overlay (help / theme selector / search prompt) is open. A plain
+        // click selects a sidebar file or toggles a fold bar. The main view's
         // top is row 0, so a body row maps to line `offset + row`.
         if let Event::Mouse(me) = &ev {
-            if !show_theme_selector && search_input.is_none() {
+            if !show_theme_selector && !show_help && search_input.is_none() {
+                let in_sidebar = main_width < term_width && me.column < SIDEBAR_W;
                 // Clamp a body row to a valid line index (rows >= view_h are the
-                // status bar). `view_h == 0` on the first frame -> no lines yet.
+                // status bar).
                 let line_at = |row: u16| {
                     let r = (row as usize).min(view_h.saturating_sub(1));
                     visual_rows
@@ -903,10 +1061,16 @@ fn run_loop(
                             offset = n;
                         }
                     }
+                    MouseEventKind::Down(MouseButton::Left) if in_sidebar => {
+                        let clicked = sidebar_file_at(me.row, view_h, active_file, summaries.len());
+                        if let Some(file) = clicked {
+                            offset = visual_rows.visual_start(file_starts[file]);
+                        }
+                    }
                     // Drag-select is line-granular and unreliable while wrapping
                     // (one logical line spans several rows), so it's disabled then.
                     MouseEventKind::Down(MouseButton::Left) if !wrap && !lines.is_empty() => {
-                        copy_notice = None;
+                        notice = None;
                         if (me.row as usize) < view_h {
                             let l = line_at(me.row);
                             drag_anchor = Some(l);
@@ -924,6 +1088,13 @@ fn run_loop(
                         let was_dragging = drag_anchor.take().is_some();
                         // Only an actual drag copies — a plain click must not
                         // silently clobber the clipboard.
+                        if was_dragging && !dragged {
+                            let row = line_at(me.row);
+                            if let Ok(bar) = fold_bars.binary_search_by_key(&row, |bar| bar.0) {
+                                toggle_fold(&mut expanded_folds, fold_bars[bar].1);
+                                needs_render = true;
+                            }
+                        }
                         if was_dragging && dragged {
                             if let Some((s, e)) = selection {
                                 let text = osc::selected_lines_text(&line_texts, s, e);
@@ -931,7 +1102,7 @@ fn run_loop(
                                     let _ = write_osc52_copy(&text);
                                     let n = s.max(e) - s.min(e) + 1;
                                     let plural = if n == 1 { "" } else { "s" };
-                                    copy_notice =
+                                    notice =
                                         Some(format!(" copied {n} line{plural} to clipboard "));
                                 }
                             }
@@ -949,9 +1120,39 @@ fn run_loop(
             }
             // Any key dismisses a transient copy notice / lingering selection
             // and cancels an in-progress drag (e.g. toggling wrap mid-hold).
-            copy_notice = None;
+            notice = None;
             selection = None;
             drag_anchor = None;
+            // Ctrl-C and Ctrl-Z work everywhere: no overlay may trap them. In raw
+            // mode they arrive as key events rather than signals.
+            if key.modifiers.contains(KeyModifiers::CONTROL) {
+                match key.code {
+                    KeyCode::Char('c') => break,
+                    // Suspend to the shell with the terminal restored, then resume
+                    // into a fresh alternate screen.
+                    #[cfg(unix)]
+                    KeyCode::Char('z') => {
+                        suspend_and_resume(terminal);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            // Help is longer than many terminals, so it scrolls.
+            if show_help {
+                let max = help_max_scroll(term_size.height);
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('?' | 'q') => show_help = false,
+                    KeyCode::Down | KeyCode::Char('j') => help_scroll = (help_scroll + 1).min(max),
+                    KeyCode::Up | KeyCode::Char('k') => help_scroll = help_scroll.saturating_sub(1),
+                    KeyCode::PageDown | KeyCode::Char(' ') => {
+                        help_scroll = (help_scroll + 10).min(max);
+                    }
+                    KeyCode::PageUp => help_scroll = help_scroll.saturating_sub(10),
+                    _ => {}
+                }
+                continue;
+            }
             // When the theme selector is open it captures navigation/confirm keys
             // so they don't also scroll the diff. Enter applies the highlighted
             // theme live (swap the palette + rebuild the highlighter on its
@@ -989,6 +1190,7 @@ fn run_loop(
                     KeyCode::Esc => {
                         search_input = None;
                         search = None;
+                        offset = search_origin;
                     }
                     KeyCode::Enter => {
                         search_input = None;
@@ -998,13 +1200,6 @@ fn run_loop(
                             b.pop();
                         }
                         recompute = true;
-                    }
-                    // Ctrl-C and Ctrl-Z keep working from the prompt rather than
-                    // being typed into the query (the prompt must not trap them).
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
-                    #[cfg(unix)]
-                    KeyCode::Char('z') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        suspend_and_resume(terminal);
                     }
                     KeyCode::Char(c) => {
                         if let Some(b) = search_input.as_mut() {
@@ -1016,7 +1211,8 @@ fn run_loop(
                 }
                 if recompute {
                     let q = search_input.clone().unwrap_or_default();
-                    let s = Search::new(q, &line_texts);
+                    let mut s = Search::new(q, &line_texts);
+                    s.seek(visual_rows.logical_at(search_origin).0);
                     jump_to_match(&s, &visual_rows, &mut offset, &mut h_offset, max_offset);
                     search = Some(s);
                 }
@@ -1045,23 +1241,19 @@ fn run_loop(
             }
             match key.code {
                 KeyCode::Char('q') => break,
-                // Ctrl-C: in raw mode crossterm delivers it as a key event, not
-                // a signal, so quit explicitly (the shared restore path runs).
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
-                // Ctrl-Z: suspend to the shell with the terminal restored, then
-                // resume into a fresh alternate screen. Unix only; elsewhere the
-                // event falls through to the no-op arm.
-                #[cfg(unix)]
-                KeyCode::Char('z') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    suspend_and_resume(terminal);
-                }
                 // Open the active file (derived from the scroll offset) in
                 // $EDITOR. No-op when the diff has no files.
                 KeyCode::Char('e') => {
-                    let active = file_at_offset(&file_starts, visual_rows.logical_at(offset).0);
-                    if let Some(summary) = summaries.get(active) {
+                    if let Some(summary) = summaries.get(active_file) {
                         let path = review_path(&context, summary);
-                        open_in_editor(terminal, &path);
+                        notice = if summary.status == FileStatus::Deleted {
+                            Some(format!(" {} is deleted ", summary.path))
+                        } else {
+                            let end = file_starts.get(active_file + 1).copied();
+                            let rows = logical_offset..end.unwrap_or(lines.len());
+                            let line = rows.filter_map(|row| blame_keys.get(&row)).next();
+                            open_in_editor(terminal, &path, line.map(|&(_, line)| line))
+                        };
                     }
                 }
                 // Reload: re-fetch the diff from its source and rebuild the
@@ -1071,6 +1263,8 @@ fn run_loop(
                 // since line indices and fold ids change with the new diff.
                 KeyCode::Char('r') => {
                     if let Some(fetch) = &reload {
+                        // Drop any poll in flight: its text predates this fetch.
+                        pending_fetch = None;
                         match fetch() {
                             Ok(text) => {
                                 reload_notice = None;
@@ -1106,21 +1300,23 @@ fn run_loop(
                         }
                     }
                 }
-                // Esc clears an active search first, then closes help, then quits.
+                // Esc clears an active search first, then quits.
                 KeyCode::Esc => {
                     if search.is_some() {
                         search = None;
-                    } else if show_help {
-                        show_help = false;
                     } else {
                         break;
                     }
                 }
-                KeyCode::Char('?') => show_help = !show_help,
+                KeyCode::Char('?') => {
+                    show_help = true;
+                    help_scroll = 0;
+                }
                 // Open the incremental-search prompt (cleared of any prior search).
                 KeyCode::Char('/') => {
                     search_input = Some(String::new());
                     search = None;
+                    search_origin = offset;
                 }
                 // `n`/`N` step matches while a search is active; otherwise `n`
                 // keeps its normal job of toggling the line-number gutter.
@@ -1156,15 +1352,13 @@ fn run_loop(
                     opts.context_collapsed = !opts.context_collapsed;
                     needs_render = true;
                 }
-                // Folds: toggle the fold nearest the viewport top (`o`/Enter),
+                // Folds: toggle the first fold on screen (`o`/Enter),
                 // expand all (`O`), or collapse all (`C`). `fold_bars` lists every
                 // fold's bar row, so expand-all just inserts them all.
                 KeyCode::Char('o') | KeyCode::Enter => {
-                    if let Some(id) = fold_at_cursor(&fold_bars, visual_rows.logical_at(offset).0) {
-                        // insert() returns false when already expanded -> collapse it.
-                        if !expanded_folds.insert(id) {
-                            expanded_folds.remove(&id);
-                        }
+                    let end = visual_rows.logical_at(offset + view_h).0;
+                    if let Some(id) = fold_at_cursor(&fold_bars, logical_offset, end) {
+                        toggle_fold(&mut expanded_folds, id);
                         needs_render = true;
                     }
                 }
@@ -1211,6 +1405,7 @@ fn run_loop(
                 // first poll lands within one interval, not after a stale one.
                 KeyCode::Char('L') if live_policy.toggleable && reload.is_some() => {
                     live_on = !live_on;
+                    pending_fetch = None;
                     if live_on {
                         last_fetch = Instant::now();
                     }
@@ -1252,16 +1447,41 @@ fn editor_command(visual: Option<&str>, editor: Option<&str>) -> (String, Vec<St
     (program, args)
 }
 
-/// Build the complete editor invocation, including the file path.
+/// Build the complete editor invocation, including the file path and, for
+/// editors whose syntax we know, the line to open at.
 fn editor_invocation(
     visual: Option<&str>,
     editor: Option<&str>,
     path: &Path,
+    line: Option<usize>,
 ) -> (String, Vec<OsString>) {
     let (program, args) = editor_command(visual, editor);
     let mut args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
-    args.push(OsString::from("--"));
-    args.push(path.as_os_str().to_os_string());
+    let name = Path::new(&program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(&program);
+    let mut target = path.as_os_str().to_os_string();
+    if let Some(line) = line {
+        match name {
+            "vi" | "vim" | "nvim" | "nano" | "emacs" | "emacsclient" | "kak" | "micro" => {
+                args.push(OsString::from(format!("+{line}")));
+            }
+            "code" | "code-insiders" | "codium" | "cursor" | "windsurf" => {
+                args.push(OsString::from("--goto"));
+                target.push(format!(":{line}"));
+            }
+            "hx" | "helix" | "subl" | "zed" => target.push(format!(":{line}")),
+            _ => {}
+        }
+    }
+    // An absolute path cannot be mistaken for an option, so only other paths need
+    // the `--` guard. It has a cost: the VS Code family drops `--goto` handling
+    // after it, and micro opens it as a file of that name when it follows `+LINE`.
+    if !path.is_absolute() {
+        args.push(OsString::from("--"));
+    }
+    args.push(target);
     (program, args)
 }
 
@@ -1302,20 +1522,28 @@ fn path_bytes(path: &Path) -> Vec<u8> {
 /// stdio so the editor takes over the terminal), then re-enter the alternate
 /// screen. The path is a discrete arg-vector element appended after the
 /// editor's base args, so there is no shell and nothing in it can be
-/// interpreted as a command. Best-effort: a spawn failure must not break the
-/// review, but we always re-enter the UI afterwards.
-fn open_in_editor(terminal: &mut DefaultTerminal, path: &Path) {
+/// interpreted as a command. Always re-enters the UI; returns a message when the
+/// editor could not be started.
+fn open_in_editor(
+    terminal: &mut DefaultTerminal,
+    path: &Path,
+    line: Option<usize>,
+) -> Option<String> {
     let visual = std::env::var("VISUAL").ok();
     let editor = std::env::var("EDITOR").ok();
-    let (program, args) = editor_invocation(visual.as_deref(), editor.as_deref(), path);
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let (program, args) = editor_invocation(visual.as_deref(), editor.as_deref(), &path, line);
 
     // Leave the alternate screen + raw mode (and mouse capture) so the editor
     // owns the terminal.
     restore_review_terminal();
-    let _ = std::process::Command::new(&program).args(&args).status();
+    let result = std::process::Command::new(&program).args(&args).status();
     // Re-enter our UI regardless of how (or whether) the editor ran. The next
     // loop iteration redraws.
     *terminal = init_review_terminal();
+    result
+        .err()
+        .map(|error| format!(" could not run editor `{program}`: {error} "))
 }
 
 /// Suspend the process to the shell (Ctrl-Z semantics) with the terminal
@@ -1354,6 +1582,8 @@ struct ReviewFrame<'a> {
     wrap: bool,
     sidebar_visible: bool,
     show_help: bool,
+    /// First help line shown, for terminals shorter than the help text.
+    help_scroll: u16,
     /// Whether the theme-selector overlay is open.
     show_theme_selector: bool,
     /// The curated catalog the selector lists.
@@ -1369,7 +1599,7 @@ struct ReviewFrame<'a> {
     /// Inclusive line range currently drag-selected, reversed for highlight.
     selection: Option<(usize, usize)>,
     /// Transient "copied N lines" notice shown in the status bar after a copy.
-    copy_notice: Option<String>,
+    notice: Option<String>,
     /// Most recent automatic/manual reload error, cleared on recovery.
     reload_notice: Option<String>,
     /// Whether the blame gutter is shown (stack layout only).
@@ -1387,9 +1617,9 @@ struct ReviewFrame<'a> {
 }
 
 /// Paint one frame: optional sidebar + scrolled main view + status bar (+ help
-/// overlay). Returns the main view height so the caller can clamp the scroll
-/// offset for the next iteration.
-fn draw_review(frame: &mut Frame, v: &ReviewFrame) -> u16 {
+/// overlay). Only the rows on screen are touched, so the cost of a frame does not
+/// grow with the size of the diff.
+fn draw_review(frame: &mut Frame, v: &ReviewFrame) {
     let area = frame.area();
     // Split off a 1-line status bar at the bottom; the rest is the body.
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
@@ -1412,60 +1642,47 @@ fn draw_review(frame: &mut Frame, v: &ReviewFrame) -> u16 {
 
     // Optional blame gutter: a fixed-width column at the left of the main area,
     // scrolled in sync with the diff so each row lines up. Stack layout only
-    // (split/vertical leave `blame_keys` empty, so this is skipped there).
+    // (the other layouts have no single column of new-side lines).
     // Suppressed while wrapping: a wrapped logical line spans several terminal
     // rows, but the gutter is one row per logical line, so it can't stay aligned.
-    let main = if v.blame_on && !v.wrap && !v.blame_keys.is_empty() && main.width > BLAME_W + 10 {
+    let has_blame = v.opts.mode == LayoutMode::Stack && !v.blame_keys.is_empty();
+    let main = if v.blame_on && !v.wrap && has_blame && main.width > BLAME_W + 10 {
         let cols =
             Layout::horizontal([Constraint::Length(BLAME_W), Constraint::Min(0)]).split(main);
-        let mut gutter = blame_gutter_lines(v, BLAME_W as usize);
-        let gutter_scroll = if v.wrap {
-            v.offset.min(u16::MAX as usize) as u16
-        } else {
-            gutter = gutter.into_iter().skip(v.offset).collect();
-            0
-        };
-        frame.render_widget(Paragraph::new(gutter).scroll((gutter_scroll, 0)), cols[0]);
+        let rows = v.offset..v.lines.len().min(v.offset + main.height as usize);
+        let gutter = blame_gutter_lines(v, rows, BLAME_W as usize);
+        frame.render_widget(Paragraph::new(gutter), cols[0]);
         cols[1]
     } else {
         main
     };
 
-    // ponytail: clone per frame is wasteful for huge diffs; revisit if it ever
-    // shows up in a profile. Fine for interactive review sizes. When a search is
-    // active, overlay the match highlight on the (few) matched lines only.
-    let mut display_lines: Vec<Line<'static>> = if v.search_matches.is_empty() {
-        v.lines.to_vec()
-    } else {
-        // Group matches by line once (O(matches)) so each highlighted line does
-        // an O(1) lookup instead of re-scanning the whole match set per line.
-        let mut by_line: HashMap<usize, Vec<Match>> = HashMap::new();
-        for m in v.search_matches {
-            by_line.entry(m.line).or_default().push(*m);
-        }
-        v.lines
-            .iter()
-            .enumerate()
-            .map(|(i, l)| match by_line.get(&i) {
-                Some(ms) => highlight_line(l, ms, v.search_current),
-                None => l.clone(),
-            })
-            .collect()
-    };
+    // Every logical line fills at least one row, so `height + 1` lines always
+    // cover the view even when the first is partly scrolled off.
+    let (logical_start, intra_line) = v.visual_rows.logical_at(v.offset);
+    let logical_end = v.lines.len().min(logical_start + main.height as usize + 1);
+    let on_screen = logical_start..logical_end;
+    let mut display_lines: Vec<Line<'static>> = v.lines[on_screen.clone()].to_vec();
+    // Overlay the search highlight; matches are sorted by line.
+    let first = v
+        .search_matches
+        .partition_point(|m| m.line < on_screen.start);
+    let after = v.search_matches.partition_point(|m| m.line < on_screen.end);
+    for matches in v.search_matches[first..after].chunk_by(|a, b| a.line == b.line) {
+        let line = &mut display_lines[matches[0].line - logical_start];
+        *line = highlight_line(line, matches, v.search_current);
+    }
     // Reverse the drag-selected line range so the user sees what will be copied.
     if let Some((a, b)) = v.selection {
-        if !display_lines.is_empty() {
-            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-            let hi = hi.min(display_lines.len() - 1);
-            for line in display_lines.iter_mut().take(hi + 1).skip(lo) {
+        let selected = a.min(b)..=a.max(b);
+        for (line, row) in display_lines.iter_mut().zip(on_screen) {
+            if selected.contains(&row) {
                 for span in line.spans.iter_mut() {
                     span.style = span.style.add_modifier(Modifier::REVERSED);
                 }
             }
         }
     }
-    let (logical_start, intra_line) = v.visual_rows.logical_at(v.offset);
-    display_lines = display_lines.into_iter().skip(logical_start).collect();
     let local_offset = if v.wrap {
         intra_line.min(u16::MAX as usize) as u16
     } else {
@@ -1481,7 +1698,7 @@ fn draw_review(frame: &mut Frame, v: &ReviewFrame) -> u16 {
     let max_off = v.total.saturating_sub(main.height as usize);
     if let Some(text) = status_notice(
         v.search_status.as_deref(),
-        v.copy_notice.as_deref(),
+        v.notice.as_deref(),
         v.reload_notice.as_deref(),
     ) {
         // The search prompt/counter (or, after a copy, the copy notice) takes
@@ -1509,12 +1726,11 @@ fn draw_review(frame: &mut Frame, v: &ReviewFrame) -> u16 {
     }
 
     if v.show_help {
-        render_help(frame, area, &v.theme.name);
+        render_help(frame, area, &v.theme.name, v.help_scroll);
     }
     if v.show_theme_selector {
         render_theme_selector(frame, area, v.catalog, v.theme_cursor, &v.theme.name);
     }
-    main.height
 }
 
 fn status_notice<'a>(
@@ -1527,8 +1743,12 @@ fn status_notice<'a>(
 
 /// Compute the new scroll offset for the scroll / file-navigation keys, or
 /// `None` when `key` is not one of them (the caller then handles it). Pure: all
-/// inputs are passed in, so it is unit-testable without a terminal. The
-/// expressions mirror the inline arms they replaced, so behavior is unchanged.
+/// inputs are passed in, so it is unit-testable without a terminal.
+///
+/// Stepping stops at `max_offset` (last line at the bottom of the view). File and
+/// hunk jumps always put their target at the top, even past `max_offset`:
+/// the active file is derived from the top row, so a clamped jump could never
+/// select the last files of a diff.
 fn scroll_offset(
     key: KeyCode,
     offset: usize,
@@ -1539,13 +1759,15 @@ fn scroll_offset(
 ) -> Option<usize> {
     // Half a page (>= 1) for the `d`/`u` keys.
     let half = (page / 2).max(1);
+    // A jump may already be past `max_offset`; stepping down must not pull it back.
+    let floor = max_offset.max(offset);
     let new_offset = match key {
-        KeyCode::Down | KeyCode::Char('j') => (offset + 1).min(max_offset),
+        KeyCode::Down | KeyCode::Char('j') => (offset + 1).min(floor),
         KeyCode::Up | KeyCode::Char('k') => offset.saturating_sub(1),
-        KeyCode::PageDown | KeyCode::Char(' ') => (offset + page).min(max_offset),
+        KeyCode::PageDown | KeyCode::Char(' ') => (offset + page).min(floor),
         KeyCode::PageUp => offset.saturating_sub(page),
         // Half-page steps (vim `Ctrl-D`/`Ctrl-U`, here plain `d`/`u`).
-        KeyCode::Char('d') => (offset + half).min(max_offset),
+        KeyCode::Char('d') => (offset + half).min(floor),
         KeyCode::Char('u') => offset.saturating_sub(half),
         // `g`/Home jump to the top; pressing `g` twice (vim `gg`) lands there too.
         KeyCode::Home | KeyCode::Char('g') => 0,
@@ -1555,16 +1777,14 @@ fn scroll_offset(
                 return None;
             }
             let current = file_at_offset(file_starts, offset);
-            let target = (current + 1).min(file_starts.len() - 1);
-            file_to_offset(file_starts, target, max_offset)
+            file_starts[(current + 1).min(file_starts.len() - 1)]
         }
         KeyCode::BackTab | KeyCode::Char('[') => {
             if file_starts.is_empty() {
                 return None;
             }
             let current = file_at_offset(file_starts, offset);
-            let target = current.saturating_sub(1);
-            file_to_offset(file_starts, target, max_offset)
+            file_starts[current.saturating_sub(1)]
         }
         // `{`/`}` hop between hunks. Unlike files (whose first start is row 0),
         // hunk_starts[0] sits below the file header, so the "current region +/- 1"
@@ -1578,7 +1798,7 @@ fn scroll_offset(
             let target = hunk_starts
                 .partition_point(|&s| s <= offset)
                 .min(hunk_starts.len() - 1);
-            file_to_offset(hunk_starts, target, max_offset)
+            hunk_starts[target]
         }
         KeyCode::Char('{') => {
             if hunk_starts.is_empty() {
@@ -1587,7 +1807,7 @@ fn scroll_offset(
             let target = hunk_starts
                 .partition_point(|&s| s < offset)
                 .saturating_sub(1);
-            file_to_offset(hunk_starts, target, max_offset)
+            hunk_starts[target]
         }
         _ => return None,
     };
@@ -1622,7 +1842,7 @@ fn wheel_scroll(
     max_offset: usize,
 ) -> Option<usize> {
     match kind {
-        MouseEventKind::ScrollDown => Some((offset + step).min(max_offset)),
+        MouseEventKind::ScrollDown => Some((offset + step).min(max_offset.max(offset))),
         MouseEventKind::ScrollUp => Some(offset.saturating_sub(step)),
         _ => None,
     }
@@ -1770,20 +1990,17 @@ fn take_display_prefix(text: &str, max: usize) -> String {
 }
 
 /// The blame gutter as one `Line` per rendered row (parallel to `v.lines`), so a
-/// `Paragraph` scrolled by the same offset lines up with the diff.
-fn blame_gutter_lines(v: &ReviewFrame, width: usize) -> Vec<Line<'static>> {
+/// `Paragraph` of the visible `rows` lines up with the diff.
+fn blame_gutter_lines(
+    v: &ReviewFrame,
+    rows: std::ops::Range<usize>,
+    width: usize,
+) -> Vec<Line<'static>> {
     let dim = Style::default()
         .fg(v.theme.gutter)
         .add_modifier(Modifier::DIM);
-    (0..v.lines.len())
-        .map(|row| Line::from(Span::styled(blame_cell(v, row, width), dim)))
+    rows.map(|row| Line::from(Span::styled(blame_cell(v, row, width), dim)))
         .collect()
-}
-
-/// Map a selected file index to a clamped scroll offset for the main view.
-fn file_to_offset(file_starts: &[usize], idx: usize, max_offset: usize) -> usize {
-    let start = file_starts.get(idx).copied().unwrap_or(0);
-    start.min(max_offset)
 }
 
 /// After the search cursor moves, scroll so the current match sits at the
@@ -1908,12 +2125,27 @@ fn truncate_path(path: &str, max: usize) -> String {
     format!("..{tail}")
 }
 
-/// The file sidebar: a bordered list of changed files, each row showing the
-/// (truncated) path with right-aligned `+adds -dels` counts. The selected row
+/// Index of the first file listed in a sidebar with room for `visible` rows.
+fn sidebar_first(selected: usize, visible: usize, len: usize) -> usize {
+    selected
+        .saturating_add(1)
+        .saturating_sub(visible)
+        .min(len.saturating_sub(visible))
+}
+
+/// The file listed at terminal row `row` of a sidebar `height` rows tall, or
+/// `None` on its border or below the last file.
+fn sidebar_file_at(row: u16, height: usize, selected: usize, len: usize) -> Option<usize> {
+    let visible = height.saturating_sub(2);
+    let listed = (row as usize).checked_sub(1).filter(|r| *r < visible)?;
+    let file = sidebar_first(selected, visible, len) + listed;
+    (file < len).then_some(file)
+}
+
+/// The file sidebar: a bordered list of changed files, each row showing its
+/// status letter and (truncated) path with right-aligned `+adds -dels` counts. The selected row
 /// is drawn as a reversed/bold bar. Empty diffs render an empty list.
-///
-/// ponytail: no internal scrolling — if there are more files than rows, the
-/// overflow is clipped. Fine for typical review sizes; revisit for huge diffs.
+/// The list scrolls to keep the selected file in view.
 fn sidebar(
     summaries: &[FileSummary],
     selected: usize,
@@ -1928,17 +2160,18 @@ fn sidebar(
     let inner_w = (SIDEBAR_W as usize).saturating_sub(2);
 
     let visible = height.saturating_sub(2) as usize;
-    let start = selected
-        .saturating_add(1)
-        .saturating_sub(visible)
-        .min(summaries.len().saturating_sub(visible));
+    let start = sidebar_first(selected, visible, summaries.len());
     let mut rows: Vec<Line<'static>> = Vec::new();
     for (i, s) in summaries.iter().enumerate().skip(start).take(visible) {
         let counts = format!("+{} -{}", s.additions, s.deletions);
         // Reserve room for the counts (plus a one-column gap); the rest is the
         // path budget.
-        let path_budget = inner_w.saturating_sub(counts.len() + 1).max(1);
-        let path = truncate_path(&s.path, path_budget);
+        let path_budget = inner_w.saturating_sub(counts.len() + 3).max(1);
+        let path = format!(
+            "{} {}",
+            s.status.letter(),
+            truncate_path(&s.path, path_budget)
+        );
         let pad = inner_w.saturating_sub(Span::raw(&path).width() + counts.len());
 
         if i == selected {
@@ -2052,62 +2285,78 @@ fn status_bar(
 
 /// Render the centered, bordered help overlay listing every keybinding. The
 /// active theme name is shown so the user can see what `t` will be switching from.
-fn render_help(frame: &mut Frame, area: Rect, active_theme: &str) {
-    let theme_line = format!("  theme: {active_theme}");
-    let help = [
-        "  Keybindings",
-        "",
-        "  j / Down      scroll down",
-        "  k / Up        scroll up",
-        "  Space / PgDn  page down",
-        "  PgUp          page up",
-        "  d / u         half page down / up",
-        "  Left / Right  scroll horizontally",
-        "  g / Home      jump to top",
-        "  G / End       jump to bottom",
-        "",
-        "  Tab / ]       next file",
-        "  Shift-Tab / [ previous file",
-        "  } / {         next / prev hunk",
-        "  s             toggle sidebar",
-        "",
-        "  /   search   (n / N next / prev)",
-        "  n   toggle line numbers",
-        "  w   toggle line wrap",
-        "  H   toggle hunk headers",
-        "  c   toggle context collapse",
-        "  o / Enter   toggle fold",
-        "  O   expand all folds",
-        "  C   collapse all folds",
-        "  m   cycle layout auto/split/stack/vertical",
-        "  t   theme selector",
-        "",
-        "  e   open file in $EDITOR",
-        "  r   reload the diff from its source",
-        "  L   toggle live auto-refresh",
-        "  B   blame gutter (working-tree diff)",
-        "  drag   select lines; release copies (OSC52)",
-        "  Ctrl-Z suspend  Ctrl-C quit",
-        "",
-        &theme_line,
-        "  ?   toggle this help",
-        "  q   quit   (Esc closes help)",
-    ];
-    let lines: Vec<Line<'static>> = help.iter().map(|s| Line::from(s.to_string())).collect();
+fn render_help(frame: &mut Frame, area: Rect, active_theme: &str, scroll: u16) {
+    let mut lines: Vec<Line<'static>> = HELP.iter().map(|s| Line::from(*s)).collect();
+    lines.push(Line::from(format!("  theme: {active_theme}")));
 
     // Size the box to its content, clamped to the available area.
-    let width = 38.min(area.width);
+    let content_width = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
+    let width = (content_width + 4).min(area.width);
     let height = (lines.len() as u16 + 2).min(area.height);
     let popup = centered_rect(width, height, area);
 
+    let title = if help_max_scroll(area.height) > 0 {
+        " help (j/k scroll, q close) "
+    } else {
+        " help (q close) "
+    };
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(" help ")
+        .title(title)
         .style(Style::default().fg(Color::White).bg(Color::Black));
     // Clear the cells behind the popup so the diff does not bleed through.
     frame.render_widget(Clear, popup);
-    frame.render_widget(Paragraph::new(lines).block(block), popup);
+    frame.render_widget(
+        Paragraph::new(lines).block(block).scroll((scroll, 0)),
+        popup,
+    );
 }
+
+/// How far the help overlay can scroll in a terminal `height` rows tall: its
+/// text, the theme line, and two border rows, less what fits.
+fn help_max_scroll(height: u16) -> u16 {
+    (HELP.len() as u16 + 3).saturating_sub(height)
+}
+
+const HELP: &[&str] = &[
+    "  q / Ctrl-C    quit   (Esc clears a search first)",
+    "  ?             this help",
+    "",
+    "  j / Down      scroll down",
+    "  k / Up        scroll up",
+    "  Space / PgDn  page down",
+    "  PgUp          page up",
+    "  d / u         half page down / up",
+    "  Left / Right  scroll horizontally",
+    "  g / Home      jump to top",
+    "  G / End       jump to bottom",
+    "",
+    "  Tab / ]       next file",
+    "  Shift-Tab / [ previous file",
+    "  } / {         next / prev hunk",
+    "  s             toggle sidebar",
+    "",
+    "  /   search   (n / N next / prev)",
+    "  n   toggle line numbers",
+    "  w   toggle line wrap",
+    "  H   toggle hunk headers",
+    "  c   toggle context collapse",
+    "  o / Enter   toggle fold",
+    "  O   expand all folds",
+    "  C   collapse all folds",
+    "  m   cycle layout auto/split/stack/vertical",
+    "  t   theme selector",
+    "",
+    "  e   open file in $EDITOR at this line",
+    "  r   reload the diff from its source",
+    "  L   toggle live auto-refresh",
+    "  B   blame gutter (working-tree diff)",
+    "  Ctrl-Z   suspend",
+    "",
+    "  click   select a sidebar file / toggle a fold",
+    "  drag    select lines; release copies (OSC52)",
+    "",
+];
 
 /// Render the centered theme-selector overlay: the curated catalog with the
 /// cursor row highlighted and the currently-active theme marked. Mirrors the
@@ -2231,7 +2480,8 @@ index 5555555..6666666 100644
 
     #[test]
     fn editor_argv_places_terminator_before_path() {
-        let (program, args) = editor_invocation(None, Some("vim -f"), Path::new("+!touch PWN"));
+        let (program, args) =
+            editor_invocation(None, Some("vim -f"), Path::new("+!touch PWN"), None);
         assert_eq!(program, "vim");
         assert_eq!(
             args,
@@ -2248,6 +2498,7 @@ index 5555555..6666666 100644
         let summary = FileSummary {
             path: "sub/file.rs".to_string(),
             path_bytes: b"sub/file.rs".to_vec(),
+            status: FileStatus::Modified,
             additions: 0,
             deletions: 0,
         };
@@ -2408,6 +2659,7 @@ index 5555555..6666666 100644
             wrap: false,
             sidebar_visible: true,
             show_help: false,
+            help_scroll: 0,
             show_theme_selector: false,
             catalog: &catalog,
             theme_cursor: 0,
@@ -2415,7 +2667,7 @@ index 5555555..6666666 100644
             search_current: None,
             search_status: None,
             selection: None,
-            copy_notice: None,
+            notice: None,
             reload_notice: None,
             blame_on: false,
             blame_cache: &blame_empty,
@@ -2476,6 +2728,7 @@ index 5555555..6666666 100644
             wrap: false,
             sidebar_visible: false, // full width to the diff + blame column
             show_help: false,
+            help_scroll: 0,
             show_theme_selector: false,
             catalog: &catalog,
             theme_cursor: 0,
@@ -2483,7 +2736,7 @@ index 5555555..6666666 100644
             search_current: None,
             search_status: None,
             selection: None,
-            copy_notice: None,
+            notice: None,
             reload_notice: None,
             blame_on: true,
             blame_cache: &blame_cache,
@@ -2606,8 +2859,13 @@ index 5555555..6666666 100644
             scroll_offset(KeyCode::BackTab, 10, 10, 100, fs, hs),
             Some(0)
         );
-        // file_to_offset clamps the target to max_offset.
-        assert_eq!(scroll_offset(KeyCode::Tab, 0, 10, 5, fs, hs), Some(5));
+        // A file that starts past max_offset is still put at the top, or it
+        // could never become the active file.
+        assert_eq!(scroll_offset(KeyCode::Tab, 0, 10, 5, fs, hs), Some(10));
+        assert_eq!(scroll_offset(KeyCode::Tab, 10, 10, 5, fs, hs), Some(25));
+        // Stepping down from there stays put rather than jumping back up.
+        assert_eq!(scroll_offset(KeyCode::Down, 25, 10, 5, fs, hs), Some(25));
+        assert_eq!(scroll_offset(KeyCode::Up, 25, 10, 5, fs, hs), Some(24));
         // With no files, Tab/BackTab are not handled here (return None).
         assert_eq!(scroll_offset(KeyCode::Tab, 0, 10, 100, &[], hs), None);
     }
@@ -2678,17 +2936,6 @@ index 5555555..6666666 100644
         assert_eq!(wheel_scroll(MouseEventKind::ScrollUp, 2, 3, 10), Some(0));
         // A non-scroll mouse event (e.g. a move) is not handled here.
         assert_eq!(wheel_scroll(MouseEventKind::Moved, 5, 3, 10), None);
-    }
-
-    #[test]
-    fn clamp_offset_keeps_scroll_in_bounds_after_shrink() {
-        // Within bounds: a scrollable diff keeps the offset untouched.
-        assert_eq!(clamp_offset(40, 100, 20), 40);
-        // The diff shrinks on a live reload (100 -> 30 lines): an offset past
-        // the new last scrollable row (30 - 20 = 10) is pulled back in-bounds.
-        assert_eq!(clamp_offset(40, 30, 20), 10);
-        // Diff shorter than the viewport -> no scrolling, offset pinned to 0.
-        assert_eq!(clamp_offset(5, 8, 20), 0);
     }
 
     #[test]
@@ -2777,16 +3024,6 @@ index 5555555..6666666 100644
     }
 
     #[test]
-    fn file_to_offset_clamps_index_and_max() {
-        let fs = [0usize, 10, 25];
-        assert_eq!(file_to_offset(&fs, 1, 100), 10);
-        // Out-of-range index falls back to 0.
-        assert_eq!(file_to_offset(&fs, 9, 100), 0);
-        // Start beyond max_offset is clamped down.
-        assert_eq!(file_to_offset(&fs, 2, 20), 20);
-    }
-
-    #[test]
     fn renders_auto_split_when_wide() {
         // `auto` at a wide main width selects split; render the full frame the
         // way run_loop would (mode resolved, then drawn) so the snapshot covers
@@ -2837,6 +3074,7 @@ index 5555555..6666666 100644
             wrap: false,
             sidebar_visible,
             show_help: false,
+            help_scroll: 0,
             show_theme_selector: false,
             catalog: &catalog,
             theme_cursor: 0,
@@ -2844,7 +3082,7 @@ index 5555555..6666666 100644
             search_current: None,
             search_status: None,
             selection: None,
-            copy_notice: None,
+            notice: None,
             reload_notice: None,
             blame_on: false,
             blame_cache: &blame_empty,
@@ -2863,5 +3101,122 @@ index 5555555..6666666 100644
             .unwrap();
 
         insta::assert_snapshot!(terminal.backend());
+    }
+
+    #[test]
+    fn split_targets_separates_revisions_from_paths() {
+        let split = |args: &[&str]| {
+            split_targets(
+                args.iter().map(|arg| arg.to_string()).collect(),
+                |arg| matches!(arg, "src" | "docs"),
+                |arg| matches!(arg, "main" | "v1" | "main...HEAD" | "docs"),
+                |arg| matches!(arg, "deleted.rs"),
+            )
+        };
+        let owned = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(split(&[]).unwrap(), (owned(&[]), owned(&[])));
+        assert_eq!(
+            split(&["main...HEAD"]).unwrap(),
+            (owned(&["main...HEAD"]), owned(&[]))
+        );
+        assert_eq!(
+            split(&["main", "v1", "src"]).unwrap(),
+            (owned(&["main", "v1"]), owned(&["src"]))
+        );
+        // Both a directory and a branch: the path wins.
+        assert_eq!(split(&["docs"]).unwrap(), (owned(&[]), owned(&["docs"])));
+        assert_eq!(
+            split(&["deleted.rs"]).unwrap(),
+            (owned(&[]), owned(&["deleted.rs"]))
+        );
+        assert_eq!(
+            split(&["mian"]).unwrap_err().to_string(),
+            "`mian` is not a revision or a path in this repository"
+        );
+        // A revision cannot follow a path.
+        assert_eq!(
+            split(&["src", "main"]).unwrap_err().to_string(),
+            "`main` is not a revision or a path in this repository"
+        );
+    }
+
+    #[test]
+    fn editor_opens_at_the_line_in_each_known_editor_syntax() {
+        let argv = |editor: &str, line| {
+            let (program, args) = editor_invocation(None, Some(editor), Path::new("/r/a.rs"), line);
+            let mut argv = vec![program];
+            argv.extend(args.into_iter().map(|arg| arg.into_string().unwrap()));
+            argv.join(" ")
+        };
+        assert_eq!(argv("nvim", Some(42)), "nvim +42 /r/a.rs");
+        assert_eq!(
+            argv("/usr/bin/vim -f", Some(42)),
+            "/usr/bin/vim -f +42 /r/a.rs"
+        );
+        assert_eq!(argv("code -w", Some(42)), "code -w --goto /r/a.rs:42");
+        assert_eq!(argv("hx", Some(42)), "hx /r/a.rs:42");
+        // Unknown editor, or no line on screen: just the file.
+        assert_eq!(argv("ed", Some(42)), "ed /r/a.rs");
+        assert_eq!(argv("nvim", None), "nvim /r/a.rs");
+    }
+
+    #[test]
+    fn sidebar_click_maps_rows_to_files() {
+        // Height 5 leaves 3 listed rows (1..=3) between the borders.
+        assert_eq!(sidebar_file_at(0, 5, 0, 10), None);
+        assert_eq!(sidebar_file_at(1, 5, 0, 10), Some(0));
+        assert_eq!(sidebar_file_at(3, 5, 0, 10), Some(2));
+        assert_eq!(sidebar_file_at(4, 5, 0, 10), None);
+        // With file 5 selected the list has scrolled to show files 3, 4, 5.
+        assert_eq!(sidebar_file_at(1, 5, 5, 10), Some(3));
+        // Below the last file of a short list.
+        assert_eq!(sidebar_file_at(3, 5, 0, 2), None);
+    }
+
+    #[test]
+    fn expanded_folds_follow_their_file_across_a_refresh() {
+        let diff = |paths: &[&str]| {
+            let text: String = paths
+                .iter()
+                .map(|p| {
+                    format!("diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1 +1 @@\n-a\n+b\n")
+                })
+                .collect();
+            parse_unified_diff_colored(&text)
+        };
+        let expanded = HashSet::from([FoldId { file: 0, index: 4 }, FoldId { file: 1, index: 7 }]);
+        // `a` is gone and `new` was added above `b`.
+        let remapped = remap_folds(&expanded, &diff(&["a", "b"]), &diff(&["n1", "n2", "b"]));
+        assert_eq!(remapped, HashSet::from([FoldId { file: 2, index: 7 }]));
+    }
+
+    #[test]
+    fn every_help_line_is_readable_on_a_24_row_terminal() {
+        let screen_at = |scroll: u16| {
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            terminal
+                .draw(|frame| render_help(frame, frame.area(), "nord", scroll))
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            buffer
+                .content()
+                .chunks(80)
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let top = screen_at(0);
+        let bottom = screen_at(help_max_scroll(24));
+        assert!(top.contains("q / Ctrl-C    quit"), "{top}");
+        assert!(bottom.contains("theme: nord"), "{bottom}");
+        // The widest line is not cut off at the border.
+        let all = top + &bottom;
+        assert!(
+            all.contains("cycle layout auto/split/stack/vertical"),
+            "{all}"
+        );
+        // A terminal tall enough for everything does not scroll.
+        assert_eq!(help_max_scroll(100), 0);
     }
 }

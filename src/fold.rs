@@ -159,23 +159,17 @@ pub fn compute_hunk_folds(lines: &[DiffLine], file: usize, next_index: &mut usiz
     folds
 }
 
-/// The fold whose bar the cursor (the viewport's top row `offset`) sits on: the
-/// LAST bar at or above `offset`, else the FIRST bar below it. `None` when there
-/// are no fold bars. `fold_bars` must be ascending by row (as the renderer emits
-/// them). This is the selection the `o`/Enter toggle acts on.
-pub fn fold_at_cursor(fold_bars: &[(usize, FoldId)], offset: usize) -> Option<FoldId> {
-    let mut candidate: Option<FoldId> = None;
-    for &(row, id) in fold_bars {
-        if row <= offset {
-            candidate = Some(id);
-        } else if candidate.is_none() {
-            // No bar at or above the cursor: take the first one below it.
-            return Some(id);
-        } else {
-            break;
-        }
-    }
-    candidate
+/// The fold the `o`/Enter toggle acts on, given the viewport rows `[top, end)`:
+/// the first bar on screen, else the nearest bar above (the reader is inside a
+/// long expanded fold), else the first bar below. `None` without any bars.
+/// `fold_bars` must be ascending by row (as the renderer emits them).
+pub fn fold_at_cursor(fold_bars: &[(usize, FoldId)], top: usize, end: usize) -> Option<FoldId> {
+    let below = fold_bars.partition_point(|&(row, _)| row < top);
+    let on_screen = fold_bars.get(below).filter(|&&(row, _)| row < end);
+    on_screen
+        .or_else(|| below.checked_sub(1).and_then(|above| fold_bars.get(above)))
+        .or_else(|| fold_bars.get(below))
+        .map(|&(_, id)| id)
 }
 
 /// Whether `expanded` contains `id` — a tiny readability wrapper used by the
@@ -325,19 +319,19 @@ mod tests {
     }
 
     #[test]
-    fn fold_at_cursor_picks_last_at_or_above_else_first_below() {
+    fn fold_at_cursor_prefers_a_bar_on_screen() {
         let id = |i| FoldId { file: 0, index: i };
         let bars = [(2usize, id(0)), (10, id(1)), (20, id(2))];
 
-        // No bars: None.
-        assert_eq!(fold_at_cursor(&[], 5), None);
-        // Cursor before the first bar: first below.
-        assert_eq!(fold_at_cursor(&bars, 0), Some(id(0)));
-        // Cursor exactly on a bar: that bar.
-        assert_eq!(fold_at_cursor(&bars, 10), Some(id(1)));
-        // Cursor between bars: the last one at or above.
-        assert_eq!(fold_at_cursor(&bars, 15), Some(id(1)));
-        // Cursor past the last bar: the last bar.
-        assert_eq!(fold_at_cursor(&bars, 999), Some(id(2)));
+        assert_eq!(fold_at_cursor(&[], 5, 15), None);
+        // The first bar on screen, not one scrolled off above it.
+        assert_eq!(fold_at_cursor(&bars, 5, 15), Some(id(1)));
+        // The top row is on screen; the end row is not.
+        assert_eq!(fold_at_cursor(&bars, 10, 15), Some(id(1)));
+        assert_eq!(fold_at_cursor(&bars, 11, 20), Some(id(1)));
+        // Nothing on screen: the nearest above, else the first below.
+        assert_eq!(fold_at_cursor(&bars, 12, 18), Some(id(1)));
+        assert_eq!(fold_at_cursor(&bars, 0, 2), Some(id(0)));
+        assert_eq!(fold_at_cursor(&bars, 999, 1020), Some(id(2)));
     }
 }

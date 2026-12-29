@@ -32,8 +32,8 @@ startup. revu gives you the same day-to-day reviewing experience with:
 
 ## Features
 
-- **Review anything**: the working tree, staged changes, a commit, a stash, a
-  patch file, or two arbitrary files. `show` and `stash show` display the commit
+- **Review anything**: the working tree, staged changes, a branch or revision
+  range, a commit, a stash, a merge, a patch file, or two arbitrary files. `show` and `stash show` display the commit
   metadata header (hash, author, date, message) above the diff.
 - **Drop-in git pager**: set `revu pager` as git's `core.pager` and every
   `git diff` / `git show` opens in revu; non-diff output falls back to your
@@ -41,9 +41,12 @@ startup. revu gives you the same day-to-day reviewing experience with:
 - **Side-by-side, unified, or top/bottom**: `--mode split`, `stack`, `vertical`
   (old block above new), or `auto` (responsive to terminal width); cycle live
   with `m`.
-- **Syntax highlighting** by language, plus **intra-line word-diff** emphasis and
+- **Syntax highlighting** for the languages `bat` supports, plus **intra-line word-diff** emphasis and
   **moved-line** coloring (via git's `--color-moved`).
-- **File sidebar** with add/remove counts and keyboard navigation.
+- **File sidebar** with git status letters and add/remove counts; move with the
+  keyboard or click a file.
+- **Fast on large diffs**: only the files on screen are highlighted, and live
+  refresh runs in the background.
 - **Search, blame, and reload**: in-diff search (`/`), an optional `git blame`
   gutter (`B`, working-tree diffs), and reload-from-source (`r`).
 - **12 built-in themes** + custom TOML themes + automatic light/dark detection,
@@ -52,7 +55,7 @@ startup. revu gives you the same day-to-day reviewing experience with:
   `.revu/config.toml`, using the same key names as hunk (copy your config over
   verbatim). View toggles persist between runs.
 - **Good terminal citizen**: clean `Ctrl-Z` suspend/resume, `Ctrl-C` exit, and
-  open-in-`$EDITOR`.
+  open-in-`$EDITOR` at the line you are reading.
 
 ## Install
 
@@ -85,6 +88,9 @@ cargo install --git https://github.com/lgbarn/revu
 ```sh
 revu diff                     # working-tree changes
 revu diff --staged            # only staged changes
+revu diff main                # working tree against a branch
+revu diff main...HEAD         # what this branch changed, as in a pull request
+revu diff v1.0 v1.1           # between two revisions
 revu diff -- src/             # scope to a path
 revu diff old.txt new.txt     # compare two arbitrary files
 revu diff --pr 123            # review GitHub PR #123 (via your gh CLI)
@@ -94,6 +100,9 @@ revu stash show               # review the latest stash
 revu patch changes.patch      # review a patch file
 git diff | revu patch -       # review a piped diff
 ```
+
+An argument that is both a path and a revision is read as the path; write
+`refs/heads/<name>` for the branch. Arguments after `--` are always paths.
 
 ### Use as git's pager
 
@@ -153,8 +162,9 @@ the CLI flag wins when both are set.
 | `H` | hunk headers | `r` | reload diff from source |
 | `c` | collapse all context | `B` | blame gutter (working-tree diff) |
 | `L` | toggle live refresh | | |
-| `o` / `Enter` | toggle fold at cursor | `O` / `C` | expand / collapse all folds |
+| `o` / `Enter` | toggle first fold on screen | `O` / `C` | expand / collapse all folds |
 | mouse wheel | scroll | drag | select lines; release copies (OSC52) |
+| click a file | jump to it | click a fold | toggle it |
 | `?` | help | `Ctrl-Z` | suspend (resume with `fg`) |
 | `q` / `Esc` / `Ctrl-C` | quit | | |
 
@@ -165,7 +175,7 @@ with CLI flags taking precedence:
 
 ```toml
 theme = "auto"          # "auto", or any built-in / custom theme name
-mode = "auto"           # "auto", "split", "stack", "vertical"
+mode = "auto"           # "auto", "split", "stack" (default), "vertical"
 line_numbers = true
 wrap_lines = false
 hunk_headers = true
