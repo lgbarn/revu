@@ -44,6 +44,8 @@ trust:
   keyboard or click a file.
 - **Fast on large diffs**: only the files on screen are highlighted, and live
   refresh runs in the background.
+- **Line comments**: leave notes on lines as you read and get them back as plain
+  text for a person or a coding agent (see [Comments](#comments)).
 - **Search, blame, and reload**: in-diff search (`/`), an optional `git blame`
   gutter (`B`, working-tree diffs), and reload-from-source (`r`).
 - **12 built-in themes** + custom TOML themes + automatic light/dark detection,
@@ -109,6 +111,36 @@ git config --global core.pager "revu pager"
 
 `revu difftool <local> <remote>` is also wired for `git difftool`.
 
+### Comments
+
+Press `a` to put a cursor on the first change in view (or click a line), move it
+with `j` / `k`, and press `Enter` to write a comment. It appears below its line.
+`Enter` on a commented line edits it, `x` deletes it, and `Esc` puts the cursor
+away. In the split layout, `Left` / `Right` choose the old or new side.
+
+Quitting prints your comments, `y` copies them to the clipboard at any time, and
+`--comments <FILE>` saves them to a file on exit instead of printing them:
+
+```text
+src/app.rs:42
+> let total = 0;
+Rename this to `count`.
+
+src/app.rs:57 (removed line)
+> validate(&input)?;
+Why was this check dropped?
+```
+
+To have a coding agent act on a review, run
+`revu diff --comments /tmp/review.txt` and point the agent at that file.
+
+- A comment follows its line through a refresh. If the line is changed or gone,
+  the comment moves to the nearest line left, marked outdated, and the export
+  says `no longer in the diff`.
+- A comment on a line that is folded away is hidden with it, but still exported.
+- Comments last for one session. revu never sends them anywhere, and does not
+  submit GitHub reviews.
+
 ### Options
 
 Run `revu --help` or `revu <command> --help` for the authoritative list; this is
@@ -140,8 +172,9 @@ Display flags — override the config file, and are accepted by `diff`, `show`,
 | `--wrap` / `--no-wrap` | Wrap / truncate long lines |
 | `--hunk-headers` / `--no-hunk-headers` | Show / hide `@@` hunk headers |
 | `--live` / `--no-live` | Enable / disable automatic refresh for reloadable sources |
+| `--comments <FILE>` | Save line comments to `<FILE>` on exit, replacing its contents (empty when there are none) |
 
-Each display flag mirrors a key in `config.toml` (see [Configuration](#configuration));
+Each display flag except `--comments` mirrors a key in `config.toml` (see [Configuration](#configuration));
 the CLI flag wins when both are set.
 
 ## Keybindings
@@ -157,10 +190,12 @@ the CLI flag wins when both are set.
 | `w` | line wrap | `e` | open file in `$EDITOR` |
 | `H` | hunk headers | `r` | reload diff from source |
 | `c` | collapse all context | `B` | blame gutter (working-tree diff) |
-| `L` | toggle live refresh | | |
+| `L` | toggle live refresh | `y` | copy all comments (OSC52) |
+| `a` | comment on a line | `x` | delete the comment at the cursor |
 | `o` / `Enter` | toggle first fold on screen | `O` / `C` | expand / collapse all folds |
 | mouse wheel | scroll | drag | select lines; release copies (OSC52) |
 | click a file | jump to it | click a fold | toggle it |
+| click a line | put the comment cursor on it | | |
 | `?` | help | `Ctrl-Z` | suspend (resume with `fg`) |
 | `q` / `Esc` / `Ctrl-C` | quit | | |
 

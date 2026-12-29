@@ -7,6 +7,7 @@
 mod app;
 mod blame;
 mod cli;
+mod comments;
 mod config;
 mod diff;
 mod fold;

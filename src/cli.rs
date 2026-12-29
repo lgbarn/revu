@@ -3,6 +3,8 @@
 //! the shared `DisplayFlags` that carry display overrides into config
 //! resolution.
 
+use std::path::PathBuf;
+
 use clap::{Args, Parser, Subcommand};
 
 use crate::config::ConfigOverrides;
@@ -59,6 +61,11 @@ pub struct DisplayFlags {
     /// `vertical` (old block above new block)
     #[arg(long, value_parser = ["auto", "split", "stack", "unified", "vertical"])]
     mode: Option<String>,
+
+    /// Save your line comments to FILE on exit, replacing its contents (empty
+    /// when you leave none), instead of printing them
+    #[arg(long, value_name = "FILE")]
+    comments: Option<PathBuf>,
 }
 
 impl DisplayFlags {
@@ -71,6 +78,7 @@ impl DisplayFlags {
             wrap_lines: flag_pair(self.wrap, self.no_wrap),
             hunk_headers: flag_pair(self.hunk_headers, self.no_hunk_headers),
             live: flag_pair(self.live, self.no_live),
+            comments: self.comments,
         }
     }
 }
@@ -191,6 +199,18 @@ mod tests {
         match cli.command {
             Command::Diff { pr, .. } => assert!(pr.is_none()),
             _ => panic!("expected Diff"),
+        }
+    }
+
+    #[test]
+    fn comments_file_reaches_the_overrides() {
+        let cli = Cli::parse_from(["revu", "show", "--comments", "review.txt"]);
+        match cli.command {
+            Command::Show { display, .. } => {
+                let file = display.into_overrides().comments;
+                assert_eq!(file, Some(PathBuf::from("review.txt")));
+            }
+            _ => panic!("expected Show"),
         }
     }
 

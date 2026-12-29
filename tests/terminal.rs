@@ -590,3 +590,149 @@ fn errors_are_reported_without_opening_the_ui() {
     assert!(stderr.contains("output is not a terminal"), "{stderr}");
     assert!(output.stdout.is_empty(), "{output:?}");
 }
+
+#[test]
+fn comments_are_shown_copied_and_printed_on_quit() {
+    let sandbox = Sandbox::with_changes();
+    let mut revu = sandbox.revu(&["diff", "--mode", "stack"]);
+    revu.wait_for("a comment");
+    // The cursor starts on the first change, a removed line; the next is added.
+    revu.press("a");
+    revu.wait_for("removed line 5  j/k move");
+    revu.press("j\r");
+    revu.wait_for("Comment on line 5 ");
+    // Keys that are commands elsewhere are just text here.
+    revu.press("quit? no\r");
+    let screen = revu.wait_for("┃ quit? no");
+    let rows: Vec<&str> = screen.lines().collect();
+    let commented = rows.iter().position(|row| row.contains("┃ quit? no"));
+    let above = rows[commented.expect("comment row") - 1];
+    assert!(above.contains("+alpha needle one"), "{screen}");
+
+    // A second one, further down, then edit it.
+    revu.press("jjarename\r");
+    revu.wait_for("┃ rename");
+    revu.press("a this\r");
+    revu.wait_for("┃ rename this");
+    revu.press("y");
+    revu.wait_for("copied 2 comments to clipboard");
+    assert!(revu.raw().contains("\x1b]52;c;"), "no clipboard sequence");
+    // Esc only puts the cursor away.
+    revu.press("\x1b");
+    revu.wait_for("2 comments  o fold");
+
+    revu.press("q");
+    let screen = revu.expect_exit(0);
+    let expected = "alpha.txt:5\n> alpha needle one\nquit? no\n\n\
+                    alpha.txt:7\n> alpha line 6\nrename this\n";
+    assert!(screen.contains(expected), "{screen}");
+}
+
+#[test]
+fn comments_are_saved_to_a_file() {
+    let sandbox = Sandbox::with_changes();
+    let args = ["diff", "--mode", "stack", "--comments", "../review.txt"];
+    let mut revu = sandbox.revu(&args);
+    revu.wait_for("file 1/2");
+    revu.press("aakeep\r");
+    revu.wait_for("┃ keep");
+    revu.press("jadrop\r");
+    revu.wait_for("┃ drop");
+    revu.press("x");
+    revu.wait_for("comment deleted");
+    revu.wait_gone("┃ drop");
+    // Ctrl-C in the middle of a comment must not lose it.
+    revu.press("jahalf");
+    revu.wait_for("half█");
+    revu.press("\x03");
+    let screen = revu.expect_exit(0);
+    assert!(screen.contains("2 comments saved to ../review.txt"));
+    assert_eq!(
+        sandbox.read("review.txt"),
+        "alpha.txt:5 (removed line)\n> alpha line 5\nkeep\n\n\
+         alpha.txt:6\n> alpha needle extra\nhalf\n"
+    );
+
+    // No comments leave an empty file, not the last review's.
+    let revu = sandbox.revu(&args);
+    revu.wait_for("file 1/2");
+    revu.quit();
+    assert_eq!(sandbox.read("review.txt"), "");
+
+    // When the file cannot be written, the comments are printed instead.
+    let mut revu = sandbox.revu(&["diff", "--comments", "missing/review.txt"]);
+    revu.wait_for("file 1/2");
+    revu.press("aarescued\rq");
+    let screen = revu.expect_exit(1);
+    assert!(screen.contains("rescued"), "{screen}");
+    assert!(screen.contains("cannot save comments to missing/review.txt"));
+}
+
+#[test]
+fn a_comment_survives_live_refresh() {
+    let sandbox = Sandbox::with_changes();
+    let config = sandbox.root.path().join("home/revu/config.toml");
+    fs::write(config, "live_interval_ms = 250\n").expect("write config");
+    let mut revu = sandbox.revu(&["diff", "--mode", "stack"]);
+    revu.wait_for("file 1/2");
+    revu.press("ajafix");
+    revu.wait_for("Comment on line 5 ");
+    let alpha = sandbox.read("work/alpha.txt");
+    let grown = format!("new top\n{alpha}");
+    sandbox.write("alpha.txt", &grown);
+    // Several refresh intervals: the view must hold still under the prompt.
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(!revu.screen().contains("new top"), "{}", revu.screen());
+    revu.press(" me\r");
+    revu.wait_for("┃ fix me");
+    revu.wait_for("+new top");
+    revu.wait_for(" line 6  Enter edit comment");
+
+    sandbox.write("alpha.txt", &grown.replace("needle one", "fixed"));
+    revu.wait_for("┃ outdated: fix me");
+    revu.press("q");
+    let screen = revu.expect_exit(0);
+    let expected = "alpha.txt:6 (no longer in the diff)\n> alpha needle one\nfix me\n";
+    assert!(screen.contains(expected), "{screen}");
+}
+
+#[test]
+fn split_view_comments_on_either_side() {
+    let sandbox = Sandbox::with_changes();
+    let mut revu = sandbox.revu(&["diff", "--mode", "split"]);
+    revu.wait_for("[SPLIT");
+    revu.press("a");
+    revu.wait_for("\n line 5  j/k move");
+    revu.press("\x1b[D");
+    revu.wait_for("removed line 5  j/k move");
+    revu.press("aold side\r");
+    revu.wait_for("┃ on the removed line: old side");
+
+    // A click puts the cursor on the side it lands on.
+    let screen = revu.screen();
+    let row = screen.lines().position(|l| l.contains("+alpha needle two"));
+    let row = row.expect("second change") as u16;
+    // The new side is one line ahead of the old one.
+    for (column, label) in [(130, "\n line 15  j/k"), (40, "removed line 14  j/k")] {
+        revu.mouse(0, column, row, 'M');
+        revu.mouse(0, column, row, 'm');
+        revu.wait_for(label);
+    }
+    revu.quit();
+}
+
+#[test]
+fn pasted_text_never_runs_as_commands() {
+    let sandbox = Sandbox::with_changes();
+    let mut revu = sandbox.revu(&["diff", "--mode", "stack"]);
+    revu.wait_for("file 1/2");
+    revu.press("\x1b[200~q\x1b[201~");
+    revu.press("aa\x1b[200~first\nq\nlast\x1b[201~");
+    revu.wait_for("first q last█");
+    revu.press("\r");
+    revu.wait_for("┃ first q last");
+    revu.press("\x1b/\x1b[200~needle\x1b[201~");
+    revu.wait_for("/needle  3 matches");
+    revu.press("\r\x1b");
+    revu.quit();
+}
