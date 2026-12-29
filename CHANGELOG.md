@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-29
+
+### Security
+
+- A diff can no longer make revu show other code than it contains. Control
+  characters such as a backspace reached the terminal, which obeyed them, so one
+  piece of code could cover another. They are now shown as `<U+0008>`, as are lone
+  carriage returns, Unicode line separators, and more kinds of invisible characters,
+  also in file names, hunk headers, and what an agent reads.
+- A file marked as reviewed with `R` loses the mark when a binary file's contents,
+  a file mode, or a rename changes. Files marked before this version have to be
+  marked again.
+
 ## [0.5.1] - 2026-12-29
 
 ### Security
@@ -230,7 +243,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   detection; configuration via `~/.config/revu/config.toml` and a repo-local
   `.revu/config.toml`. No telemetry and zero network calls.
 
-[Unreleased]: https://github.com/lgbarn/revu/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/lgbarn/revu/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/lgbarn/revu/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/lgbarn/revu/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/lgbarn/revu/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/lgbarn/revu/compare/v0.3.1...v0.4.0

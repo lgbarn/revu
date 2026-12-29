@@ -45,7 +45,7 @@ pub struct Review {
     pub comments: Vec<Comment>,
     /// Reviewed files, with the fingerprint of the diff that was reviewed.
     #[serde(default)]
-    pub reviewed: BTreeMap<String, u64>,
+    pub reviewed_files: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]

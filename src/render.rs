@@ -10,7 +10,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::comments::{Comment, Comments, LinePos};
-use crate::diff::{DiffLine, DiffModel, FileDiff, FileStatus, Hunk, LineKind};
+use crate::diff::{revealed, DiffLine, DiffModel, FileDiff, FileStatus, Hunk, LineKind};
 use crate::fold::{compute_hunk_folds, file_fold_id, is_expanded, is_generated, FoldId};
 use crate::highlight::{Highlighter, Paint};
 use crate::theme::Theme;
@@ -135,7 +135,7 @@ pub fn file_summaries(model: &DiffModel) -> Vec<FileSummary> {
                 }
             }
             FileSummary {
-                path: file.path.clone(),
+                path: revealed(&file.path),
                 path_bytes: file.path_bytes.clone(),
                 status: file.meta.status,
                 additions,
@@ -1431,8 +1431,8 @@ fn push_file_header(out: &mut Vec<Line<'static>>, file: &FileDiff, theme: &Theme
         out.push(Line::styled(raw.clone(), Style::default().fg(color)));
     }
     let title = match &file.meta.old_path {
-        Some(old) => format!("── {old} → {} ", file.path),
-        None => format!("── {} ", file.path),
+        Some(old) => format!("── {} → {} ", revealed(old), revealed(&file.path)),
+        None => format!("── {} ", revealed(&file.path)),
     };
     let mut header = vec![Span::styled(
         title,

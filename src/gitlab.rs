@@ -260,7 +260,7 @@ fn changes_requested(request: &str, author: Option<u64>) -> bool {
 }
 
 /// SHA-1, only because GitLab names files by it. RFC 3174.
-fn sha1_hex(data: &[u8]) -> String {
+pub fn sha1_hex(data: &[u8]) -> String {
     let mut state: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
     let mut message = data.to_vec();
     message.push(0x80);

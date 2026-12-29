@@ -48,6 +48,7 @@ fn patch_args(command: &[&str]) -> Vec<String> {
     args.extend(
         [
             "--no-ext-diff",
+            "--full-index",
             "--no-relative",
             "--submodule=short",
             "--src-prefix=a/",
@@ -441,6 +442,7 @@ impl GitAdapter {
                 "diff",
                 "--no-index",
                 "--no-ext-diff",
+                "--full-index",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
                 "--unified=100000",

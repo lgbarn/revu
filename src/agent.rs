@@ -413,7 +413,11 @@ fn find_line(model: &DiffModel, place: &str) -> Result<LinePos> {
     let Some((path, line)) = split_place(place) else {
         bail!("`{place}` is not a place such as src/main.rs:42");
     };
-    let Some(file) = model.files.iter().position(|f| f.path == path) else {
+    let Some(file) = model
+        .files
+        .iter()
+        .position(|f| f.path == path || printable(&f.path) == path)
+    else {
         let paths: Vec<&str> = model.files.iter().map(|f| f.path.as_str()).collect();
         bail!(
             "`{path}` is not in the diff, which has: {}",

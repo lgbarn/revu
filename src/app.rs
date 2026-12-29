@@ -1002,7 +1002,10 @@ fn run_loop(
             live_on,
             live_toggleable: live_policy.toggleable,
         };
-        terminal.draw(|frame| draw_review(frame, &view))?;
+        terminal.draw(|frame| {
+            draw_review(frame, &view);
+            keep_terminal_safe(frame.buffer_mut());
+        })?;
 
         let page = view_h.saturating_sub(2).max(1);
         let has_blame_rows = eff_mode == LayoutMode::Stack && !blame_keys.is_empty();
@@ -2132,6 +2135,17 @@ struct ReviewFrame<'a> {
     live_on: bool,
     /// Whether `L` can toggle live here (drives the greyed-out indicator).
     live_toggleable: bool,
+}
+
+/// The last check on what reaches the terminal: ratatui passes control characters
+/// on. Diff text has none left by now; this covers whatever else came from outside.
+fn keep_terminal_safe(buffer: &mut ratatui::buffer::Buffer) {
+    for cell in &mut buffer.content {
+        if cell.symbol().contains(char::is_control) {
+            let safe: String = cell.symbol().chars().filter(|c| !c.is_control()).collect();
+            cell.set_symbol(if safe.is_empty() { " " } else { &safe });
+        }
+    }
 }
 
 /// Paint one frame: optional sidebar + scrolled main view + status bar (+ help

@@ -9,11 +9,10 @@
 //! without a store (a pipe, two files) it lives in memory. The app owns the keys
 //! and the clipboard.
 
-use std::hash::Hasher;
-
 use serde::{Deserialize, Serialize};
 
-use crate::diff::{DiffLine, DiffModel, FileDiff, Hunk, LineKind};
+use crate::diff::{revealed, DiffLine, DiffModel, FileDiff, Hunk, LineKind};
+use crate::gitlab::sha1_hex;
 use crate::render::{parse_hunk_new_start, parse_hunk_old_start};
 use crate::store::{Presence, Review, Reviews, Stamp, Store};
 
@@ -400,31 +399,26 @@ pub fn count_label(count: usize) -> String {
     format!("{count} comment{plural}")
 }
 
-/// Identifies a file's diff, to notice when a reviewed file changes. FNV-1a,
-/// because the value is saved and the standard hasher may change between builds.
-pub fn fingerprint(file: &FileDiff) -> u64 {
-    struct Fnv(u64);
-    impl Hasher for Fnv {
-        fn finish(&self) -> u64 {
-            self.0
-        }
-        fn write(&mut self, bytes: &[u8]) {
-            for &byte in bytes {
-                self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
-            }
-        }
+/// Identifies a file's diff, to notice when a reviewed file changes. Covers all
+/// that the reviewer saw, and takes a hash that nobody can easily find a second
+/// diff for: the file's author may want a change to pass as reviewed.
+pub fn fingerprint(file: &FileDiff) -> String {
+    let mut seen = format!("{:?}", (&file.meta.status, &file.meta.old_path)).into_bytes();
+    let modes = (&file.meta.old_mode, &file.meta.new_mode);
+    seen.extend(format!("{modes:?}").bytes());
+    if file.binary {
+        seen.extend(format!("{:?}", file.meta.index).bytes());
     }
-    let mut hasher = Fnv(0xcbf2_9ce4_8422_2325);
     for line in file.hunks.iter().flat_map(|hunk| &hunk.lines) {
         let kind = match line.kind {
             LineKind::Add => b'+',
             LineKind::Remove => b'-',
             LineKind::Context => b' ',
         };
-        hasher.write(&[b'\n', kind]);
-        hasher.write(line.content.as_bytes());
+        seen.extend([b'\n', kind]);
+        seen.extend(line.content.as_bytes());
     }
-    hasher.finish()
+    sha1_hex(&seen)
 }
 
 /// The comments and reviewed marks of the open review.
@@ -493,7 +487,7 @@ impl Comments {
                 });
                 let paths: Vec<&str> = model.files.iter().map(|f| f.path.as_str()).collect();
                 review
-                    .reviewed
+                    .reviewed_files
                     .retain(|path, _| paths.contains(&path.as_str()));
             }
         });
@@ -777,8 +771,8 @@ impl Comments {
     pub fn flag_reviewed(&self, model: &mut DiffModel) {
         let Some(review) = self.review() else { return };
         for file in &mut model.files {
-            let mark = review.reviewed.get(&file.path);
-            file.reviewed = mark.is_some_and(|&mark| mark == fingerprint(file));
+            let mark = review.reviewed_files.get(&file.path);
+            file.reviewed = mark.is_some_and(|mark| *mark == fingerprint(file));
         }
     }
 
@@ -789,9 +783,9 @@ impl Comments {
         let done = entry.reviewed;
         self.edit(model, |review, _| {
             if done {
-                review.reviewed.remove(&path);
+                review.reviewed_files.remove(&path);
             } else {
-                review.reviewed.insert(path, mark);
+                review.reviewed_files.insert(path, mark);
             }
         });
         self.flag_reviewed(model);
@@ -821,11 +815,9 @@ impl Review {
 /// `text` without control characters, which could drive the terminal. Tabs stay
 /// and line breaks become spaces, so the result is always one line.
 pub fn printable(text: &str) -> String {
-    text.replace("\r\n", " ")
-        .replace(['\n', '\r'], " ")
-        .chars()
-        .filter(|&c| c == '\t' || !c.is_control())
-        .collect()
+    let text = text.replace("\r\n", " ").replace(['\n', '\r'], " ");
+    let plain = |&c: &char| c == '\t' || !c.is_control();
+    revealed(&text.chars().filter(plain).collect::<String>())
 }
 
 /// `text` without control characters other than its line breaks.
@@ -958,6 +950,21 @@ diff --git a/a.rs b/a.rs
         // A reload keeps each comment on its own commit.
         comments.relocate(&model);
         assert_eq!(comments.export(), text);
+    }
+
+    #[test]
+    fn a_reviewed_mark_covers_binary_contents_and_modes() {
+        let print = |ids: &str, mode: &str| {
+            let text = format!(
+                "diff --git a/x b/x\nold mode 100644\nnew mode {mode}\nindex {ids}\n\
+                 Binary files a/x and b/x differ\n"
+            );
+            fingerprint(&parse_unified_diff(&text).files[0])
+        };
+        let seen = print("aa..bb", "100644");
+        assert_eq!(seen, print("aa..bb", "100644"));
+        assert_ne!(seen, print("aa..cc", "100644"));
+        assert_ne!(seen, print("aa..bb", "100755"));
     }
 
     #[test]
