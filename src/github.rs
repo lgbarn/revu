@@ -4,7 +4,8 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
 use crate::comments::Comment;
-use crate::forge::{items, Forge, Verdict, Version};
+use crate::diff::DiffModel;
+use crate::forge::{items, url_part, Forge, Verdict, Version};
 use crate::overview::{Check, Outcome, Overview, Remark, Thread};
 
 fn gh(args: &[&str], input: &str) -> Result<String> {
@@ -167,6 +168,15 @@ fn line_threads(page: &Value) -> Vec<Thread> {
     list(threads).filter_map(thread).collect()
 }
 
+/// <https://docs.github.com/en/rest/repos/contents#get-repository-content>
+pub fn file(commit: &str, path: &str) -> Result<String> {
+    let path: Vec<String> = path.split('/').map(url_part).collect();
+    let (path, commit) = (path.join("/"), url_part(commit));
+    let path = format!("repos/{{owner}}/{{repo}}/contents/{path}?ref={commit}");
+    let raw = "Accept: application/vnd.github.raw+json";
+    gh(&["api", "--header", raw, &path], "")
+}
+
 fn event(verdict: Verdict) -> &'static str {
     match verdict {
         Verdict::Comment => "COMMENT",
@@ -177,11 +187,13 @@ fn event(verdict: Verdict) -> &'static str {
 
 /// The review as GitHub's "create a review" call takes it.
 /// <https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request>
-fn payload(verdict: Verdict, head: Option<&str>, comments: &[Comment]) -> Value {
+fn payload(verdict: Verdict, head: Option<&str>, comments: &[Comment], model: &DiffModel) -> Value {
     let mut inline = Vec::new();
     let mut body = Vec::new();
     for comment in comments {
-        let place = comment.anchor.as_ref().filter(|_| !comment.outdated);
+        // GitHub refuses comments on lines that its own diff does not have.
+        let placed = !comment.outdated && comment.is_in_diff(model);
+        let place = comment.anchor.as_ref().filter(|_| placed);
         let Some((anchor, line)) = place.and_then(|a| Some((a, a.number()?))) else {
             // No line to hang it on: the whole change, or a line that is gone.
             body.push(match comment.anchor {
@@ -224,10 +236,11 @@ pub fn submit(
     version: Option<&Version>,
     verdict: Verdict,
     comments: &[Comment],
+    model: &DiffModel,
 ) -> Result<()> {
     let path = format!("repos/{{owner}}/{{repo}}/pulls/{number}/reviews");
     let head = version.map(|version| version.head.as_str());
-    let review = payload(verdict, head, comments).to_string();
+    let review = payload(verdict, head, comments, model).to_string();
     gh(&["api", "--method", "POST", &path, "--input", "-"], &review)?;
     Ok(())
 }
@@ -272,7 +285,12 @@ diff --git a/a.rs b/a.rs
             whole,
             gone,
         ];
-        let review = payload(Verdict::Comment, Some("abc"), &comments);
+        let review = payload(
+            Verdict::Comment,
+            Some("abc"),
+            &comments,
+            &parse_unified_diff(DIFF),
+        );
         assert_eq!(review["event"], "COMMENT");
         assert_eq!(review["commit_id"], "abc");
         assert_eq!(
@@ -334,10 +352,15 @@ diff --git a/a.rs b/a.rs
 
     #[test]
     fn a_request_for_changes_always_has_a_summary() {
-        let review = payload(Verdict::RequestChanges, None, &[comment(None, 2, "No")]);
+        let review = payload(
+            Verdict::RequestChanges,
+            None,
+            &[comment(None, 2, "No")],
+            &parse_unified_diff(DIFF),
+        );
         assert_ne!(review["body"], "");
         assert!(review.get("commit_id").is_none());
-        let review = payload(Verdict::Approve, None, &[]);
+        let review = payload(Verdict::Approve, None, &[], &parse_unified_diff(DIFF));
         assert_eq!(review["body"], "");
     }
 }

@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 
-use crate::diff::{DiffLine, LineKind};
+use crate::diff::{DiffLine, Hunk, LineKind};
 
 /// Lines of unchanged context kept visible on each side of a change. A context
 /// run is only foldable when collapsing it actually hides lines beyond these
@@ -38,6 +38,33 @@ pub fn file_fold_id(file: usize) -> FoldId {
         file,
         index: FILE_FOLD_INDEX,
     }
+}
+
+/// The bar for the unchanged lines left out above the `hunk`-th hunk of a pull
+/// request (see [`crate::expand`]). It is a fold only once they are loaded.
+pub fn gap_id(file: usize, hunk: usize) -> FoldId {
+    FoldId {
+        file,
+        index: FILE_FOLD_INDEX - 1 - hunk,
+    }
+}
+
+/// The hunk of a [`gap_id`]; `None` for any other fold.
+pub fn gap_hunk(id: FoldId) -> Option<usize> {
+    let hunk = (FILE_FOLD_INDEX - 1).checked_sub(id.index)?;
+    (hunk < FILE_FOLD_INDEX / 2).then_some(hunk)
+}
+
+/// Every fold in a file, with the hunk it is in.
+pub fn file_folds(hunks: &[Hunk], file: usize) -> Vec<(usize, Fold)> {
+    let mut next = 0;
+    let hunks = hunks.iter().enumerate();
+    hunks
+        .flat_map(|(hunk, lines)| {
+            let folds = compute_hunk_folds(&lines.lines, file, &mut next);
+            folds.into_iter().map(move |fold| (hunk, fold))
+        })
+        .collect()
 }
 
 /// Whether `path` names a generated/vendored file whose diff is noise to a
@@ -198,6 +225,7 @@ mod tests {
                     emphasis: Vec::new(),
                     moved: false,
                     no_newline: false,
+                    loaded: false,
                 }
             })
             .collect()

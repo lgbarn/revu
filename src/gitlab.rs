@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use crate::comments::{Comment, LinePos};
 use crate::diff::{DiffModel, LineKind};
-use crate::forge::{items, Forge, Verdict, Version};
+use crate::forge::{items, url_part, Forge, Verdict, Version};
 use crate::overview::{Check, Outcome, Overview, Remark, Thread};
 use crate::render::{parse_hunk_new_start, parse_hunk_old_start};
 
@@ -160,6 +160,14 @@ fn discuss(overview: &mut Overview, discussion: &Value, head: &Value) {
         remarks: remarks.collect(),
         pos: None,
     });
+}
+
+/// <https://docs.gitlab.com/api/repository_files/#retrieve-a-raw-file-from-a-repository>
+pub fn file(refs: &Refs, commit: &str, path: &str) -> Result<String> {
+    let (path, commit) = (url_part(path), url_part(commit));
+    let project = refs.project;
+    let path = format!("projects/{project}/repository/files/{path}/raw?ref={commit}");
+    glab(&["api", &path], "")
 }
 
 /// A line as GitLab names it, with its number on each side. For an added or

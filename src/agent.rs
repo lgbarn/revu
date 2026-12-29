@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 
-use crate::app::build_model;
+use crate::app::{apply_context, build_model};
 use crate::cli::DiffArgs;
 use crate::comments::{count_label, printable, Comment, Comments, LinePos, Reply, Stage};
 use crate::diff::{DiffLine, DiffModel, Hunk, LineKind};
@@ -46,9 +46,11 @@ fn load(args: &[String]) -> Result<(DiffModel, ReviewTarget)> {
 }
 
 fn model_of(loaded: Loaded) -> Result<(DiffModel, ReviewTarget)> {
+    let mut model = build_model(&loaded.text);
+    apply_context(&mut model, &loaded.context);
     let saved = loaded.context.saved;
     let target = saved.context("only a diff inside a repository can be reviewed with an agent")?;
-    Ok((build_model(&loaded.text), target))
+    Ok((model, target))
 }
 
 /// `revu ask`: get the reviewer's comments on a diff, opening it for them if it

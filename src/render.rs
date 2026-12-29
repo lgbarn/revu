@@ -11,7 +11,8 @@ use ratatui::text::{Line, Span};
 
 use crate::comments::{Comment, Comments, LinePos};
 use crate::diff::{revealed, DiffLine, DiffModel, FileDiff, FileStatus, Hunk, LineKind};
-use crate::fold::{compute_hunk_folds, file_fold_id, is_expanded, is_generated, FoldId};
+use crate::expand::{self, Gap};
+use crate::fold::{compute_hunk_folds, file_fold_id, gap_id, is_expanded, is_generated, FoldId};
 use crate::highlight::{Highlighter, Paint};
 use crate::theme::Theme;
 
@@ -561,6 +562,15 @@ fn stack_rows(
             // when headers are off) for `{`/`}` navigation.
             hunk_starts.push(out.len());
             push_hunk_header(&mut out, hunk, opts, theme);
+            push_gap(
+                &mut out,
+                &mut fold_bars,
+                file,
+                file_idx,
+                hunk_idx,
+                opts,
+                theme,
+            );
             let pos = |line| LinePos {
                 file: file_idx,
                 hunk: hunk_idx,
@@ -713,6 +723,10 @@ fn stack_rows(
             }
         }
 
+        if !file_collapsed {
+            let end = file.hunks.len();
+            push_gap(&mut out, &mut fold_bars, file, file_idx, end, opts, theme);
+        }
         out.push(Line::from(""));
     }
     RenderedDiff {
@@ -723,6 +737,27 @@ fn stack_rows(
         blame_keys,
         line_rows,
     }
+}
+
+/// The bar for the lines that a pull request's diff leaves out above a hunk, or
+/// below the last one.
+fn push_gap(
+    out: &mut Vec<Line<'static>>,
+    fold_bars: &mut Vec<(usize, FoldId)>,
+    file: &FileDiff,
+    file_idx: usize,
+    hunk: usize,
+    opts: &RenderOptions,
+    theme: &Theme,
+) {
+    let Some(gap) = expand::gap(file, hunk).filter(|_| !opts.context_collapsed) else {
+        return;
+    };
+    fold_bars.push((out.len(), gap_id(file_idx, hunk)));
+    out.push(match gap {
+        Gap::Lines(count) => fold_bar_line(count, false, theme),
+        Gap::Unknown => fold_bar("more unchanged lines", false, theme),
+    });
 }
 
 /// One collapsible fold bar: `▼ N unchanged lines` when collapsed, `▲ N
@@ -833,6 +868,15 @@ fn split_rows(
             }
             hunk_starts.push(out.len());
             push_hunk_header(&mut out, hunk, opts, theme);
+            push_gap(
+                &mut out,
+                &mut fold_bars,
+                file,
+                file_idx,
+                hunk_idx,
+                opts,
+                theme,
+            );
             let pos = |line| LinePos {
                 file: file_idx,
                 hunk: hunk_idx,
@@ -958,6 +1002,10 @@ fn split_rows(
             }
         }
 
+        if !file_collapsed {
+            let end = file.hunks.len();
+            push_gap(&mut out, &mut fold_bars, file, file_idx, end, opts, theme);
+        }
         out.push(Line::from(""));
     }
     RenderedDiff {
@@ -1013,6 +1061,15 @@ fn vertical_rows(
             }
             hunk_starts.push(out.len());
             push_hunk_header(&mut out, hunk, opts, theme);
+            push_gap(
+                &mut out,
+                &mut fold_bars,
+                file,
+                file_idx,
+                hunk_idx,
+                opts,
+                theme,
+            );
             let pos = |line| LinePos {
                 file: file_idx,
                 hunk: hunk_idx,
@@ -1103,6 +1160,10 @@ fn vertical_rows(
             }
         }
 
+        if !file_collapsed {
+            let end = file.hunks.len();
+            push_gap(&mut out, &mut fold_bars, file, file_idx, end, opts, theme);
+        }
         out.push(Line::from(""));
     }
     RenderedDiff {

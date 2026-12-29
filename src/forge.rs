@@ -273,6 +273,32 @@ impl PullRequest {
         Ok(text)
     }
 
+    /// The files at `paths`, as the newest commit on screen has them.
+    pub fn files(&self, paths: &[String]) -> Vec<Result<String>> {
+        let version = self.version.lock().expect("no panic while held").clone();
+        let load = |path: &String| {
+            let version = version.as_ref();
+            let version = version.context("cannot tell which commit this is; press r to reload")?;
+            // Fetched already, most of the time.
+            if let Some(text) = GitAdapter::new().file_at(&version.head, path) {
+                return Ok(text);
+            }
+            match &version.gitlab {
+                Some(refs) => gitlab::file(refs, &version.head, path),
+                None => github::file(&version.head, path),
+            }
+        };
+        let mut texts = Vec::new();
+        for some in paths.chunks(8) {
+            std::thread::scope(|scope| {
+                let loads: Vec<_> = some.iter().map(|path| scope.spawn(|| load(path))).collect();
+                let failed = |_| Err(anyhow!("loading stopped unexpectedly"));
+                texts.extend(loads.into_iter().map(|l| l.join().unwrap_or_else(failed)));
+            });
+        }
+        texts
+    }
+
     /// Load what the pull request says besides its diff. Takes a few calls, so run
     /// it beside the review. A part that fails to load is named in the result.
     pub fn overview(&self) -> Overview {
@@ -310,7 +336,7 @@ impl PullRequest {
         }
         match self.forge {
             Forge::GitHub => {
-                github::submit(self.number, version.as_ref(), verdict, comments)?;
+                github::submit(self.number, version.as_ref(), verdict, comments, model)?;
                 Ok(None)
             }
             Forge::GitLab => {
@@ -319,6 +345,21 @@ impl PullRequest {
             }
         }
     }
+}
+
+/// `text` as one part of a URL. Everything unusual is escaped, also because `gh`
+/// and `glab` replace words such as `:branch`.
+pub fn url_part(text: &str) -> String {
+    let mut part = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                part.push(byte.into())
+            }
+            _ => part.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    part
 }
 
 /// Every item in what a paged call printed: arrays, one for each page.
@@ -361,6 +402,11 @@ mod tests {
         ] {
             assert_eq!(host_of(url).as_deref(), host, "{url}");
         }
+    }
+
+    #[test]
+    fn paths_become_url_parts() {
+        assert_eq!(url_part("a/:owner?é"), "a%2F%3Aowner%3F%C3%A9");
     }
 
     #[test]

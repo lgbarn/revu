@@ -1340,7 +1340,8 @@ fn a_pull_request_shows_its_description_checks_and_discussion() {
 esac"#;
     sandbox.script("gh", gh);
     let mut revu = sandbox.revu(&["pr", "7", "--mode", "stack"]);
-    let screen = revu.wait_for("PR 7: Fix the letters");eprintln!("{screen}");
+    let screen = revu.wait_for("PR 7: Fix the letters");
+    eprintln!("{screen}");
     for part in [
         "open, by @eve: letters into main",
         "Checks: 1 failed (mac), 1 passed",
@@ -1350,7 +1351,8 @@ esac"#;
         assert!(screen.contains(part), "no {part:?} in\n{screen}");
     }
     revu.press(".");
-    let screen = revu.wait_for("┃ @dana: Is this [31mright?");eprintln!("{screen}");
+    let screen = revu.wait_for("┃ @dana: Is this [31mright?");
+    eprintln!("{screen}");
     assert!(screen.contains("┃ @dana: Second page"), "{screen}");
     assert!(screen.contains("line 5"), "{screen}");
     revu.quit();
@@ -1366,5 +1368,76 @@ esac"#;
     let screen = revu.wait_for("its description did not load");
     assert!(screen.contains("no access"), "{screen}");
     assert!(screen.contains("file 1/2"), "{screen}");
+    revu.quit();
+}
+
+#[test]
+fn unchanged_code_in_a_pull_request_loads_when_opened() {
+    let sandbox = Sandbox::with_changes();
+    let gh = r#"case "$*" in
+*headRefOid*) echo '{"headRefOid": "abc123"}';;
+"pr diff"*) git diff;;
+"api --method"*) cat > ../review;;
+*contents*) echo "$*" >> ../loads; f=${4##*/}; cat "${f%%\?*}";;
+*) exit 1;;
+esac"#;
+    sandbox.script("gh", gh);
+    let mut revu = sandbox.revu(&["pr", "7", "--mode", "stack"]);
+    revu.wait_for("▼ 1 unchanged lines");
+    revu.wait_for("▼ 2 unchanged lines");
+    let screen = revu.wait_for("more unchanged lines");
+    assert!(!screen.contains("alpha line 9"), "{screen}");
+    // The first fold on the screen, above the first change.
+    revu.press("o");
+    revu.wait_for("▲ 1 unchanged lines");
+    let loads = sandbox.read("loads");
+    assert!(
+        loads.contains("repos/{owner}/{repo}/contents/alpha.txt?ref=abc123"),
+        "{loads}"
+    );
+    revu.press("/alpha line 1\r");
+    let screen = revu.wait_for("   1   1  alpha line 1");
+    // Only what was asked for is open, and the rest now counts its lines.
+    assert!(screen.contains("▼ 2 unchanged lines"), "{screen}");
+    assert!(screen.contains("▼ 43 unchanged lines"), "{screen}");
+    revu.press("O");
+    revu.wait_for("▲ 2 unchanged lines");
+    revu.press("/beta line 50\r");
+    revu.wait_for("beta line 51");
+
+    // A comment there cannot hang on a line at GitHub, so it says where it is.
+    revu.press("/alpha line 40\r");
+    revu.wait_for("alpha line 40");
+    let row = |screen: &str| {
+        screen
+            .lines()
+            .position(|line| line.contains("alpha line 40"))
+    };
+    let at = row(&revu.screen()).expect("line 40 on screen") as u16;
+    revu.mouse(0, 60, at, 'M');
+    revu.mouse(0, 60, at, 'm');
+    revu.wait_for("line 41");
+    revu.press("\rFar away\r");
+    revu.wait_for("┃ Far away");
+    revu.quit();
+
+    // It is still there the next time, though the diff does not have its line.
+    let mut revu = sandbox.revu(&["pr", "7", "--mode", "stack"]);
+    revu.wait_for("▲ 43 unchanged lines");
+    revu.press(".");
+    revu.wait_for("┃ Far away");
+    revu.press("S\r");
+    revu.wait_for("submitted 1 comment");
+    let review = sandbox.read("review");
+    assert!(review.contains(r#""comments":[]"#), "{review}");
+    assert!(review.contains("alpha.txt:41"), "{review}");
+    revu.quit();
+
+    // Lines of another version are never shown.
+    sandbox.script("gh", &gh.replace("cat \"${f", "tac \"${f"));
+    let mut revu = sandbox.revu(&["pr", "7", "--mode", "stack"]);
+    revu.wait_for("▼ 1 unchanged lines");
+    revu.press("o");
+    revu.wait_for("alpha.txt did not load: the file does not match the diff");
     revu.quit();
 }

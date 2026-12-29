@@ -1,7 +1,7 @@
 //! Terminal setup and the interactive review loop shared by `diff`, `pager`,
 //! and `patch` (via [`review_text`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::ops::Range;
@@ -28,9 +28,11 @@ use crate::agent;
 use crate::comments::{self, count_label, printable, Anchor, Comment, Comments, LinePos};
 use crate::config::{Config, ConfigOverrides};
 use crate::diff::{
-    parse_unified_diff_colored, reveal_invisible, DiffModel, FileDiff, FileStatus, LineKind,
+    parse_unified_diff_colored, reveal_invisible, DiffLine, DiffModel, FileDiff, FileStatus,
+    LineKind,
 };
-use crate::fold::{file_fold_id, fold_at_cursor, FoldId};
+use crate::expand;
+use crate::fold::{file_fold_id, file_folds, fold_at_cursor, gap_hunk, FoldId};
 use crate::forge::{Forge, PullRequest, Verdict};
 use crate::highlight::Highlighter;
 use crate::live::DiffSource;
@@ -81,7 +83,30 @@ pub fn build_model(diff_text: &str) -> DiffModel {
     model
 }
 
-fn apply_path_hint(model: &mut DiffModel, context: &ReviewContext) {
+/// The lines of a file, prepared as [`build_model`] prepares those of a diff.
+pub fn whole_file(text: &str) -> Vec<DiffLine> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = text
+        .strip_suffix('\n')
+        .unwrap_or(text)
+        .split('\n')
+        .collect();
+    let count = lines.len();
+    let mut diff = format!("diff --git a/a b/a\n@@ -1,{count} +1,{count} @@\n");
+    for line in lines {
+        diff.push_str(&format!(" {line}\n"));
+    }
+    let mut hunks = build_model(&diff).files.into_iter().flat_map(|f| f.hunks);
+    hunks.next().map(|hunk| hunk.lines).unwrap_or_default()
+}
+
+/// Add to a model what the diff's text does not say.
+pub fn apply_context(model: &mut DiffModel, context: &ReviewContext) {
+    if context.pr.is_some() {
+        expand::mark(model);
+    }
     if model.files.len() == 1 {
         if let Some(path) = &context.editor_target {
             model.files[0].path = path.to_string_lossy().into_owned();
@@ -169,7 +194,7 @@ pub fn review_text(
         bail!("output is not a terminal; to pipe a diff, use git directly");
     }
     let mut model = build_model(diff_text);
-    apply_path_hint(&mut model, &context);
+    apply_context(&mut model, &context);
 
     // Resolve config first (this can fail cleanly on malformed TOML, before the
     // terminal is touched). It seeds the initial toggles; a saved state.json
@@ -496,6 +521,87 @@ fn spawn_fetch(fetch: &ReloadFn) -> Receiver<Result<String>> {
     receiver
 }
 
+/// Files of a pull request that are being loaded, to show more than its diff.
+struct PendingFiles {
+    paths: Vec<String>,
+    texts: Receiver<Vec<Result<String>>>,
+    open: Open,
+}
+
+/// Which folds to open in them. One that hides a comment opens anyway.
+#[derive(Clone, Copy, PartialEq)]
+enum Open {
+    /// The one above this hunk, or below the last one.
+    Gap(usize),
+    All,
+    Discussed,
+}
+
+impl PendingFiles {
+    fn load(pr: &PullRequest, paths: Vec<String>, open: Open) -> Self {
+        let (sender, texts) = mpsc::channel();
+        let (pr, wanted) = (pr.clone(), paths.clone());
+        std::thread::spawn(move || {
+            let _ = sender.send(pr.files(&wanted));
+        });
+        Self { paths, texts, open }
+    }
+
+    /// Show the files in full, and let `marks` follow their lines. Returns what
+    /// went wrong, if anything did.
+    fn show(
+        self,
+        texts: Vec<Result<String>>,
+        model: &mut DiffModel,
+        comments: &mut Comments,
+        folds: &mut HashSet<FoldId>,
+        mut marks: [&mut Option<LinePos>; 2],
+    ) -> Option<String> {
+        let mut problem = None;
+        // Each file, and how many lines its last hunk had before those below it.
+        let mut filled = Vec::new();
+        for (path, text) in self.paths.iter().zip(texts) {
+            let wanted = |file: &FileDiff| file.left_out && file.path == *path;
+            let Some(index) = model.files.iter().position(wanted) else {
+                continue;
+            };
+            let file = &mut model.files[index];
+            let shown = file.hunks.last().map_or(0, |hunk| hunk.lines.len());
+            match text.and_then(|text| expand::fill(file, whole_file(&text))) {
+                Ok(added) => {
+                    for pos in marks.iter_mut().filter_map(|mark| mark.as_mut()) {
+                        if pos.file == index {
+                            pos.line += added[pos.hunk];
+                        }
+                    }
+                    filled.push((index, shown + added.last().unwrap_or(&0)));
+                }
+                Err(error) => {
+                    let error = printable(&format!("{error:#}"));
+                    problem = Some(format!(" {} did not load: {error} ", printable(path)));
+                }
+            }
+        }
+        comments.relocate(model);
+        for (file, end) in filled {
+            let hunks = &model.files[file].hunks;
+            for (hunk, fold) in file_folds(hunks, file) {
+                let asked = match self.open {
+                    Open::All => true,
+                    Open::Gap(gap) if gap == hunks.len() => hunk + 1 == gap && fold.end > end,
+                    Open::Gap(gap) => gap == hunk && fold.start == 0,
+                    Open::Discussed => false,
+                };
+                let mut lines = (fold.start..fold.end).map(|line| LinePos { file, hunk, line });
+                if asked || lines.any(|pos| comments.is_discussed(pos)) {
+                    folds.insert(fold.id);
+                }
+            }
+        }
+        problem
+    }
+}
+
 /// Load what a pull request says besides its diff, on another thread.
 fn spawn_overview(pr: &PullRequest) -> Receiver<Overview> {
     let (sender, receiver) = mpsc::channel();
@@ -506,11 +612,29 @@ fn spawn_overview(pr: &PullRequest) -> Receiver<Overview> {
     receiver
 }
 
-fn toggle_fold(expanded: &mut HashSet<FoldId>, id: FoldId) {
+/// Open or close a fold. Lines that a pull request's diff leaves out have to be
+/// loaded first. Returns a message for the reader.
+fn toggle_fold(
+    expanded: &mut HashSet<FoldId>,
+    id: FoldId,
+    pr: Option<&PullRequest>,
+    model: &DiffModel,
+    pending: &mut Option<PendingFiles>,
+) -> Option<String> {
+    if let (Some(hunk), Some(pr)) = (gap_hunk(id), pr) {
+        if pending.is_none() {
+            let paths = vec![model.files[id.file].path.clone()];
+            *pending = Some(PendingFiles::load(pr, paths, Open::Gap(hunk)));
+        }
+        return Some(LOADING.to_string());
+    }
     if !expanded.insert(id) {
         expanded.remove(&id);
     }
+    None
 }
+
+const LOADING: &str = " loading… ";
 
 /// Carry expanded folds over to a refreshed model. Fold ids hold a file index,
 /// so a file added or removed above would otherwise open folds in another file.
@@ -766,6 +890,9 @@ fn run_loop(
     let mut pending_fetch: Option<Receiver<Result<String>>> = None;
     // The pull request's description and discussion, which load beside the review.
     let mut pending_overview = context.pr.as_ref().map(spawn_overview);
+    // Files that a comment needs are asked for by themselves, but only once.
+    let mut pending_files: Option<PendingFiles> = None;
+    let mut asked: HashSet<String> = HashSet::new();
     if let Some(pr) = &context.pr {
         let loading = "loading its description, checks, and comments…";
         comments.overview = Some(Overview::noting(pr.label(), loading));
@@ -1063,7 +1190,7 @@ fn run_loop(
                     // text changed; an unchanged diff skips the whole block (no
                     // rebuild, no `git blame`, no flicker).
                     if let Some(mut new_model) = apply_live_fetch(&current_text, &text) {
-                        apply_path_hint(&mut new_model, &context);
+                        apply_context(&mut new_model, &context);
                         current_text = text;
                         // Content changed, so a live blame gutter is now stale.
                         if blame_on {
@@ -1104,11 +1231,25 @@ fn run_loop(
             continue;
         }
 
-        let tick = if pending_fetch.is_some() || pending_overview.is_some() {
-            50
-        } else {
-            250
-        };
+        let texts = pending_files.as_ref().map(|files| files.texts.try_recv());
+        if let Some(Ok(texts)) = texts {
+            let files = pending_files.take().expect("it was just read");
+            let marks = [&mut cursor, &mut range_start];
+            notice = files.show(texts, model, comments, &mut expanded_folds, marks);
+            needs_render = true;
+            continue;
+        }
+        if let (Some(pr), None) = (&context.pr, &pending_files) {
+            let mut paths = comments.files_left_out(model);
+            paths.retain(|path| asked.insert(path.clone()));
+            if !paths.is_empty() {
+                pending_files = Some(PendingFiles::load(pr, paths, Open::Discussed));
+            }
+        }
+
+        let loading =
+            pending_fetch.is_some() || pending_overview.is_some() || pending_files.is_some();
+        let tick = if loading { 50 } else { 250 };
         match wait_for_input(Duration::from_millis(tick))? {
             Input::Ready => {}
             Input::None => continue,
@@ -1174,7 +1315,9 @@ fn run_loop(
                         if was_dragging && !dragged {
                             let row = line_at(me.row);
                             if let Ok(bar) = fold_bars.binary_search_by_key(&row, |bar| bar.0) {
-                                toggle_fold(&mut expanded_folds, fold_bars[bar].1);
+                                let (id, pr) = (fold_bars[bar].1, context.pr.as_ref());
+                                let folds = &mut expanded_folds;
+                                notice = toggle_fold(folds, id, pr, model, &mut pending_files);
                                 needs_render = true;
                             } else if let Ok(at) = line_rows.binary_search_by_key(&row, |l| l.row) {
                                 let column = me.column.saturating_sub(term_width - main_width);
@@ -1480,11 +1623,8 @@ fn run_loop(
                 // Go to the next or previous comment, from either side.
                 KeyCode::Char('.' | ',') => {
                     let back = key.code == KeyCode::Char(',');
-                    let talked = |pos| {
-                        comments.at(pos).next().is_some()
-                            || comments.threads_at(pos).any(|thread| !thread.resolved)
-                    };
-                    match next_comment(talked, &line_rows, cursor, logical_offset, back) {
+                    let discussed = |pos| comments.is_discussed(pos);
+                    match next_comment(discussed, &line_rows, cursor, logical_offset, back) {
                         Some((pos, removed)) => {
                             cursor = Some(pos);
                             on_removed = removed;
@@ -1556,8 +1696,10 @@ fn run_loop(
                             Ok(text) => {
                                 reload_notice = None;
                                 pending_overview = context.pr.as_ref().map(spawn_overview);
+                                pending_files = None;
+                                asked.clear();
                                 *model = build_model(&text);
-                                apply_path_hint(model, &context);
+                                apply_context(model, &context);
                                 comments.relocate(model);
                                 comments.flag_reviewed(model);
                                 cursor = None;
@@ -1651,13 +1793,23 @@ fn run_loop(
                     let last_row = offset + view_h.saturating_sub(1);
                     let end = visual_rows.logical_at(last_row).0 + 1;
                     if let Some(id) = fold_at_cursor(&fold_bars, logical_offset, end) {
-                        toggle_fold(&mut expanded_folds, id);
+                        let (folds, pr) = (&mut expanded_folds, context.pr.as_ref());
+                        notice = toggle_fold(folds, id, pr, model, &mut pending_files);
                         needs_render = true;
                     }
                 }
                 KeyCode::Char('O') => {
-                    for &(_, id) in &fold_bars {
-                        expanded_folds.insert(id);
+                    let gaps = fold_bars.iter().filter(|(_, id)| gap_hunk(*id).is_some());
+                    let files: BTreeSet<usize> = gaps.map(|(_, id)| id.file).collect();
+                    let folds = fold_bars.iter().map(|&(_, id)| id);
+                    expanded_folds.extend(folds.filter(|&id| gap_hunk(id).is_none()));
+                    if let (Some(pr), false) = (&context.pr, files.is_empty()) {
+                        if pending_files.is_none() {
+                            let path = |file: usize| model.files[file].path.clone();
+                            let paths = files.into_iter().map(path).collect();
+                            pending_files = Some(PendingFiles::load(pr, paths, Open::All));
+                        }
+                        notice = Some(LOADING.to_string());
                     }
                     needs_render = true;
                 }

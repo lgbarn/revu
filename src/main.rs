@@ -11,6 +11,7 @@ mod cli;
 mod comments;
 mod config;
 mod diff;
+mod expand;
 mod fold;
 mod forge;
 mod github;

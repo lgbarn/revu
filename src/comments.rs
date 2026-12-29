@@ -9,9 +9,12 @@
 //! without a store (a pipe, two files) it lives in memory. The app owns the keys
 //! and the clipboard.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::diff::{revealed, DiffLine, DiffModel, FileDiff, Hunk, LineKind};
+use crate::expand::leaves_out;
 use crate::gitlab::sha1_hex;
 use crate::overview::{Overview, Thread};
 use crate::render::{parse_hunk_new_start, parse_hunk_old_start};
@@ -155,6 +158,13 @@ impl Anchor {
         same.map(|(_, pos)| (pos, true)).or(gone)
     }
 
+    /// Whether the line is one that the diff leaves out.
+    fn is_left_out(&self, model: &DiffModel) -> bool {
+        let mut files = model.files.iter().filter(|file| file.path == self.path);
+        let number = self.number;
+        number.is_some_and(|number| files.any(|file| leaves_out(file, number, self.removed)))
+    }
+
     /// `line 12` or `removed line 9`, for the status bar.
     pub fn label(&self) -> String {
         let removed = if self.removed { "removed " } else { "" };
@@ -264,6 +274,14 @@ impl Comment {
         !self.from_agent && self.replies.is_empty() && self.stage != Stage::Delivered
     }
 
+    /// Whether the diff itself has its lines, other than those loaded around it.
+    pub fn is_in_diff(&self, model: &DiffModel) -> bool {
+        let start = self.start.as_ref().and_then(|start| start.locate(model));
+        let mut ends = self.pos.into_iter().chain(start.map(|(pos, _)| pos));
+        self.pos.is_some()
+            && ends.all(|pos| !model.files[pos.file].hunks[pos.hunk].lines[pos.line].loaded)
+    }
+
     /// Whether the agent had the last word.
     pub fn is_answered(&self) -> bool {
         self.replies.last().is_some_and(|reply| reply.from_agent)
@@ -296,6 +314,11 @@ impl Comment {
     /// review, so a missing file does not mean the change is gone.
     fn place(&mut self, model: &DiffModel, partial: bool) {
         let Some(anchor) = &self.anchor else { return };
+        if anchor.is_left_out(model) {
+            // Wait for the app to load the line. A lookalike is not the same.
+            (self.pos, self.outdated) = (None, false);
+            return;
+        }
         let found = anchor.locate(model);
         self.pos = found.map(|(pos, _)| pos);
         if found.is_some() || !partial {
@@ -421,7 +444,8 @@ pub fn fingerprint(file: &FileDiff) -> String {
     if file.binary {
         seen.extend(format!("{:?}", file.meta.index).bytes());
     }
-    for line in file.hunks.iter().flat_map(|hunk| &hunk.lines) {
+    let lines = file.hunks.iter().flat_map(|hunk| &hunk.lines);
+    for line in lines.filter(|line| !line.loaded) {
         let kind = match line.kind {
             LineKind::Add => b'+',
             LineKind::Remove => b'-',
@@ -497,7 +521,7 @@ impl Comments {
                     Some(_) if c.outdated && c.stage == Stage::Delivered => {
                         c.is_answered() && c.pos.is_some()
                     }
-                    Some(_) => c.pos.is_some(),
+                    Some(_) => c.pos.is_some() || !c.outdated,
                     None => c.stage == Stage::Sent,
                 });
                 let paths: Vec<&str> = model.files.iter().map(|f| f.path.as_str()).collect();
@@ -620,6 +644,29 @@ impl Comments {
     /// the comments of vanished lines together on the nearest one left.
     pub fn at(&self, pos: LinePos) -> impl Iterator<Item = &Comment> {
         self.on(Some(pos))
+    }
+
+    /// The files to load, because someone commented on a line that the diff
+    /// leaves out.
+    pub fn files_left_out(&self, model: &DiffModel) -> Vec<String> {
+        let own = self.items().iter().filter(|c| c.pos.is_none());
+        let own = own.filter_map(|c| {
+            let anchor = c.anchor.as_ref()?;
+            anchor.is_left_out(model).then_some(&anchor.path)
+        });
+        let threads = self.overview.iter().flat_map(|o| &o.threads);
+        let theirs = threads.filter(|t| t.pos.is_none() && !t.outdated && !t.resolved);
+        let theirs = theirs.filter_map(|t| {
+            let file = model.files.iter().find(|file| file.path == t.path)?;
+            leaves_out(file, t.line?, t.removed).then_some(&t.path)
+        });
+        let paths: BTreeSet<&String> = own.chain(theirs).collect();
+        paths.into_iter().cloned().collect()
+    }
+
+    /// Whether someone's open comment is on a line.
+    pub fn is_discussed(&self, pos: LinePos) -> bool {
+        self.at(pos).next().is_some() || self.threads_at(pos).any(|thread| !thread.resolved)
     }
 
     /// The comments on the change as a whole.

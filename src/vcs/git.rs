@@ -164,6 +164,16 @@ impl GitAdapter {
         self.line(&["rev-parse", "--verify", "-q", "--end-of-options", &commit])
     }
 
+    /// The file at `path` (from the root) in a commit, if this repository has it.
+    pub fn file_at(&self, commit: &str, path: &str) -> Option<String> {
+        if commit.is_empty() || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let out = self.run(&["cat-file", "blob", &format!("{commit}:{path}")]);
+        let out = out.ok().filter(|out| out.status.success())?;
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
     /// Where this worktree's private files go.
     pub fn git_dir(&self) -> Result<PathBuf> {
         self.repo_root()?;
