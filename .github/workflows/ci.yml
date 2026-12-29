@@ -13,8 +13,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   # Hard ceiling on the number of transitive crates in the resolved dependency
-  # graph (excluding the root crate). This is the ONE place the budget lives.
-  # It was 150 on 2026-12-29. See the `crate-budget` job below.
+  # graph (excluding the root crate). It is decided here; the `justfile` repeats it.
+  # The count was 144 on 2026-12-29. See the `crate-budget` job below.
   CRATE_BUDGET: 155
 
 concurrency:
@@ -122,8 +122,8 @@ jobs:
         uses: taiki-e/install-action@c7eb1735f09259a5035e8e5d44b1406b1cddc0fb
         with:
           tool: cargo-deny,cargo-audit
-      # Fails on advisories, disallowed licenses, banned/duplicate crates, and
-      # non-crates.io sources, per deny.toml.
+      # Fails on advisories, disallowed licenses, banned crates, and non-crates.io
+      # sources, per deny.toml. A crate in two versions is only a warning.
       - name: cargo deny
         run: cargo deny check
       # Fails on RustSec vulnerabilities (unmaintained crates are warnings only).

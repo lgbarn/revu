@@ -17,31 +17,39 @@ revu setup     # once: your coding agent can now ask you for a review with /revu
 revu is a review-first terminal diff viewer that is easy to install, audit, and
 trust:
 
-- **No npm, no runtime** — one static binary per platform, nothing to install
-  alongside it.
-- **Memory safety, no C in the core** — pure-Rust throughout, including syntax
-  highlighting (`syntect` on the `fancy-regex` engine, not oniguruma).
-- **A small, auditable dependency tree** — enforced in CI with `cargo-deny`,
-  `cargo-audit`, and a hard transitive-crate budget. New dependencies need a
-  written justification.
-- **No telemetry, ever** — revu makes zero network calls. There is no update
-  check and no analytics.
+- **No npm, no runtime**: one binary per platform, nothing to install alongside
+  it but the `git` you already have.
+- **Memory safety, no C**: pure Rust throughout, including syntax highlighting
+  (`syntect` on the `fancy-regex` engine, not oniguruma).
+- **A small, auditable dependency tree**, enforced in CI with `cargo-deny`,
+  `cargo-audit`, and a hard limit on the number of crates. New dependencies need
+  a written justification.
+- **No telemetry, ever**: revu makes no network calls itself, not even to check
+  for updates. Only pull and merge requests go online, through the `gh` or `glab`
+  that you are signed in with.
+- **Nothing hidden**: characters that could disguise code are spelled out, such as
+  `<U+202E>`. If a repository makes git treat source code as binary, revu shows it
+  anyway, or warns you where it cannot.
 
 ## Features
 
 - **Review anything**: the working tree, staged changes, a branch or revision
-  range, a commit, a stash, a merge, a patch file, or two arbitrary files. `show` and `stash show` display the commit
-  metadata header (hash, author, date, message) above the diff.
-- **Drop-in git pager**: set `revu pager` as git's `core.pager` and every
-  `git diff` / `git show` opens in revu; non-diff output falls back to your
+  range, a commit, a stash, a merge, a patch file, or two arbitrary files. `show`
+  and `stash show` put the hash, author, date, and message above the diff.
+- **Drop-in git pager**: with `revu pager` as git's `core.pager`, `git diff`,
+  `git show`, and `git log -p` open in revu. Everything else goes to your
   plain-text pager.
-- **Side-by-side, unified, or top/bottom**: `--mode split`, `stack`, `vertical`
-  (old block above new), or `auto` (responsive to terminal width); cycle live
-  with `m`.
-- **Syntax highlighting** for the languages `bat` supports, plus **intra-line word-diff** emphasis and
-  **moved-line** coloring (via git's `--color-moved`).
+- **Side-by-side, unified, or top/bottom**: `split`, `stack`, `vertical` (old
+  block above new), or `auto`, which picks by the width of the terminal. `m`
+  switches between them.
+- **Syntax highlighting** for the languages `bat` supports, plus **intra-line
+  word-diff** emphasis and **moved-line** coloring (git's `--color-moved`).
 - **File sidebar** with git status letters and add/remove counts; move with the
   keyboard or click a file.
+- **Folding**: long unchanged stretches start folded, and so do lockfiles,
+  minified bundles, source maps, and common generated code. `o` or a click opens
+  a fold.
+- **Live refresh**: a review of uncommitted changes follows your edits by itself.
 - **Fast on large diffs**: only the files on screen are highlighted, and live
   refresh runs in the background.
 - **Works with coding agents**: your agent opens the review, waits for your
@@ -50,21 +58,24 @@ trust:
 - **Comments** on a line, a range, or the whole change, kept between sessions
   (see [Comments](#comments)).
 - **Reviewed marks**: `R` folds a file away until it changes again.
-- **Pull and merge requests**, on GitHub and GitLab with the same commands: `revu pr`
-  shows the description, the checks, and the discussion with the diff, and `S` submits
-  your comments, an approval, or a request for changes.
+- **Pull and merge requests**, on GitHub and GitLab with the same commands:
+  `revu pr` shows the description, the checks, and the discussion with the diff,
+  and `S` submits your comments, an approval, or a request for changes
+  (see [Pull and merge requests](#pull-and-merge-requests)).
 - **Search, blame, and reload**: in-diff search (`/`), an optional `git blame`
   gutter (`B`, unified layout), and reload-from-source (`r`).
-- **12 built-in themes** + custom TOML themes + automatic light/dark detection,
-  switchable live from a theme picker.
-- **Configurable** via `~/.config/revu/config.toml` and a repo-local
-  `.revu/config.toml`. View toggles persist between runs.
+- **12 built-in themes**, custom colors, and automatic light/dark detection, with
+  a theme picker (`t`).
+- **Configurable** for all repositories and for one
+  (see [Configuration](#configuration)).
 - **Good terminal citizen**: clean `Ctrl-Z` suspend/resume, `Ctrl-C` exit, and
   open-in-`$EDITOR` at the line you are reading.
 
 ## Install
 
-revu is a single static binary with no runtime and no npm package.
+revu runs on Linux and macOS, on x86_64 and ARM. It needs `git`. Pull and merge
+requests also need [`gh`](https://cli.github.com) or
+[`glab`](https://docs.gitlab.com/cli/).
 
 ### Homebrew
 
@@ -75,11 +86,12 @@ brew install lgbarn/tap/revu
 ### Prebuilt binaries
 
 Download the archive for your platform from the
-[latest release](https://github.com/lgbarn/revu/releases/latest) — static musl
-Linux (x86_64, aarch64) and macOS (Intel, Apple Silicon) — unpack it, and put
-`revu` on your `PATH`.
+[latest release](https://github.com/lgbarn/revu/releases/latest), unpack it, and
+put `revu` on your `PATH`. The Linux binaries are static (musl), so they run on any
+distribution. The macOS ones are not notarized by Apple, so macOS may refuse to run
+one that you downloaded with a browser; Homebrew avoids that.
 
-For every release after 0.5.2, each archive comes with a signed record of the commit and the
+From 0.6.0 on, each archive comes with a signed record of the commit and the
 workflow that built it. The [GitHub CLI](https://cli.github.com) checks it:
 
 ```sh
@@ -118,6 +130,10 @@ git diff | revu patch -       # review a piped diff
 An argument that is both a path and a revision is read as the path; write
 `refs/heads/<name>` for the branch. Arguments after `--` are always paths.
 
+A review of uncommitted changes refreshes by itself while files change. So does one
+of two files, once you press `L` or pass `--live`. For everything else, `r` loads
+the diff again.
+
 ### Use as git's pager
 
 ```sh
@@ -125,17 +141,33 @@ git config --global core.pager "revu pager"
 # now `git diff`, `git show`, `git log -p` all open in revu
 ```
 
-`revu difftool <local> <remote>` is also wired for `git difftool`.
+Output that is not a diff, such as `git log --oneline`, goes to `$REVU_TEXT_PAGER`,
+else `$PAGER`, else `less -R`. If a command still opens in another pager, your git
+config has a `pager.diff`, `pager.show`, or `pager.log` for it, which wins over
+`core.pager`.
+
+### Use with `git difftool`
+
+```sh
+git config --global diff.tool revu
+git config --global difftool.revu.cmd 'revu difftool "$LOCAL" "$REMOTE" "$MERGED"'
+git config --global difftool.prompt false   # optional: do not ask before each file
+```
+
+`git difftool` opens the changed files one after the other. To see them all in one
+review, use `revu diff`, which takes the same revisions and paths.
 
 ### Reviewing with a coding agent
 
 Run `revu setup` once. It installs a skill for Claude Code, Codex, and other
-agents that read `~/.agents/skills`. After an upgrade, revu updates that skill by itself
-the next time it runs, unless you edited it or the new one needs more permissions. Then, in a new agent session:
+agents that read `~/.agents/skills`. After an upgrade, revu updates that skill by
+itself the next time it runs, unless you edited it or the new one needs more
+permissions. Then, in a new agent session:
 
-1. Type `/revu` (Codex: `$revu`), or ask to review the changes. revu opens next
-   to the agent, in a pane of tmux, Zellij, kitty (with remote control on),
-   WezTerm, iTerm2, or Ghostty 1.3+, else in a Terminal window on a Mac.
+1. Type `/revu` (Codex: `$revu`), or ask to review the changes. revu opens next to
+   the agent, in a pane of tmux, Zellij, kitty (with remote control on), or
+   WezTerm, and on a Mac also of iTerm2 or Ghostty 1.3+, else in a Terminal window.
+   Anywhere else, the agent asks you to run `revu` in another terminal.
 2. Comment on lines and press `S`, or `q` to send and quit. The agent gets your
    comments at once; there is nothing to copy.
 3. The agent makes the changes. If revu is still open, the diff updates and the
@@ -143,9 +175,9 @@ the next time it runs, unless you edited it or the new one needs more permission
 
 **Let the agent look first.** Type `/revu check`, and the agent reviews the changes
 itself before it opens revu, at the first of its findings. Each is on the line it is
-about, and `.` goes to the next one. Press `f` to have it fixed, `x` to dismiss it, or `Enter` to answer
-in your own words, then `S`. The agent changes only what you answered. `F` hides the
-findings. It never does this unless you ask.
+about, and `.` goes to the next one. Press `f` to have it fixed, `x` to dismiss it,
+or `Enter` to answer in your own words, then `S`. The agent changes only what you
+answered. `F` hides the findings. It never does this unless you ask.
 
 You can also start from your side: run `revu`, comment, quit, and tell the agent
 to run `revu ask`. That works without `revu setup` and with any agent that can run
@@ -160,14 +192,16 @@ What the agent runs:
 | `revu ask --wait [DIFF]` | the same, but wait for you to open it |
 | `revu reply <N> <TEXT>` | answer comment `N` |
 | `revu changes [DIFF]` | print the changes with line numbers, to review them |
-| `revu note <PATH>:<LINE> <TEXT>` | leave a note on a changed line |
+| `revu note <PATH>:<LINE> <TEXT>` | leave a note on a changed line (`<PATH>:-<LINE>` for a removed one) |
 | `revu note < FILE` | leave a review: one `PATH:LINE TEXT` per line |
 | `revu comments` | print every comment and answer |
 
-`DIFF` is what `revu diff` takes, such as `main...HEAD` or `--pr 12`. The text can
-also come from stdin. There is no server: both sides read and write
-`.git/revu/reviews.json`. An agent in a sandbox has to run revu outside of it, to
-write there and to open a window.
+`DIFF` is what `revu diff` takes, such as `main...HEAD` or `--pr 12`; for `revu note`,
+write `--diff main...HEAD` or `--pr 12`. Without it, they use the review that is open,
+else what plain `revu` would show. The text can also come from stdin.
+
+There is no server: both sides read and write `.git/revu/reviews.json`. An agent in a
+sandbox has to run revu outside of it, to write there and to open a window.
 
 ### Comments
 
@@ -211,13 +245,14 @@ new commits arrived since you opened it, revu refuses; press `r` to load them.
 
 Above the diff are the title, the checks (failed ones by name), the description, and
 the comments on the whole request. Other people's comments on a line are below that
-line, each with its author, such as `@dana`; resolved ones take one row. `.` and `,` go
-to those too. They are not passed on to your agent.
+line, each with its author, such as `@dana`; resolved ones take one row. `.` and `,`
+go to those too. They are not passed on to your agent.
 
-As in a local diff, `o`, `O`, or a click opens the unchanged code between the changes.
-revu then loads that file from your clone, or from the host if you have not fetched the
-commit. Files over 1 MB are not loaded. GitHub accepts comments only on lines of its own diff, so one on a line further
-away is submitted in the text of the review, with its place.
+As in a local diff, `o`, `O`, or a click opens the unchanged code between the
+changes. revu then loads that file from your clone, or from the host if you have not
+fetched the commit. Files over 1 MB are not loaded. GitHub accepts comments only on
+lines of its own diff, so one on a line further away is submitted in the text of the
+review, with its place.
 
 revu looks at the git remote to know the host, also when your company runs its own.
 It works through that host's command line tool, where you sign in once:
@@ -231,144 +266,245 @@ If the tool is missing or not signed in, revu prints the command to run.
 
 ### Options
 
-Run `revu --help` or `revu <command> --help` for the authoritative list; this is
-the full surface.
+`revu --help` and `revu <command> --help` list every command and flag. `-V` or
+`--version` prints the version.
 
-Global (work anywhere):
-
-| Flag | Description |
-| --- | --- |
-| `-h`, `--help` | Print help for revu or a subcommand |
-| `-V`, `--version` | Print the version and exit |
-
-`diff` and `ask` additionally accept:
+What to compare, for `diff`, `ask`, and `changes`:
 
 | Flag | Description |
 | --- | --- |
-| `--staged` (alias `--cached`) | Review only staged changes |
-| `--exclude-untracked` | Omit untracked files from the working-tree review |
-| `--pr <N>` (alias `--mr`) | The same as `revu pr <N>` (no in-process network; needs `gh` or `glab`) |
+| `--staged` (alias `--cached`) | Only staged changes |
+| `--exclude-untracked` | Leave out untracked files |
+| `--pr <N>` (alias `--mr`) | The same as `revu pr <N>` |
 
-Display flags — override the config file, and are accepted by `diff`, `pr`, `show`,
-`stash show`, `difftool`, `pager`, and `patch`:
+How to show it, for `diff`, `pr`, `show`, `stash show`, `difftool`, `pager`, and
+`patch`:
 
 | Flag | Description |
 | --- | --- |
-| `--theme <THEME>` | Color theme (e.g. `auto`, `dracula`, `github-dark`) |
-| `--mode <MODE>` | Layout: `auto` (width-responsive), `split`, `stack`/`unified`, or `vertical` (old above new) |
+| `--theme <THEME>` | Color theme: `auto` or a [built-in one](#themes) |
+| `--mode <MODE>` | Layout: `auto` (split in a wide terminal, else stack), `split`, `stack` (or `unified`), or `vertical` (old above new) |
 | `--line-numbers` / `--no-line-numbers` | Show / hide the line-number gutter |
 | `--wrap` / `--no-wrap` | Wrap / truncate long lines |
 | `--hunk-headers` / `--no-hunk-headers` | Show / hide `@@` hunk headers |
-| `--live` / `--no-live` | Enable / disable automatic refresh for reloadable sources |
+| `--live` / `--no-live` | Refresh the diff by itself / only with `r` |
 | `--comments <FILE>` | Save new comments to `<FILE>` on exit, replacing its contents (empty when there are none) |
 
-Each display flag except `--comments` mirrors a key in `config.toml` (see [Configuration](#configuration));
-the CLI flag wins when both are set.
+Each of these except `--comments` has a key in [`config.toml`](#configuration), and
+the flag wins. Plain `revu` and `revu ask` take none of them and use your
+configuration.
 
 ## Keybindings
 
-| Key | Action | Key | Action |
-| --- | --- | --- | --- |
-| `j` / `k`, arrows | scroll | `s` | toggle sidebar |
-| `Space` / `PgUp` | page down / up | `Tab` / `[` `]` | next / prev file |
-| `d` / `u` | half page down / up | `{` / `}` | prev / next hunk |
-| `g` / `G` | top / bottom | `Left` / `Right` | scroll horizontally |
-| `/`, then `n` / `N` | search; next / prev match | `m` | cycle layout (auto/split/stack/vertical) |
-| `n` | line numbers | `t` | theme picker |
-| `w` | line wrap | `e` | open file in `$EDITOR` |
-| `H` | hunk headers | `r` | reload diff from source |
-| `c` | collapse all context | `B` | blame gutter (unified layout) |
-| `L` | toggle live refresh | `y` | copy all comments (OSC52) |
-| `a` | comment on a line | `x` | delete the comment at the cursor |
-| `v` | comment on a range of lines | `A` | comment on the whole change |
-| `.` / `,` | next / previous comment | `F` | hide / show the agent's findings |
-| `f` | have the finding at the cursor fixed | | |
-| `S` | send comments (agent, GitHub, GitLab) | `R` | mark the file reviewed / not |
-| `o` / `Enter` | toggle first fold on screen | `O` / `C` | expand / collapse all folds |
-| mouse wheel | scroll | drag | select lines; release copies (OSC52) |
-| click a file | jump to it | click a fold | toggle it |
-| click a line | put the comment cursor on it | | |
-| `?` | help | `Ctrl-Z` | suspend (resume with `fg`) |
-| `q` / `Esc` / `Ctrl-C` | quit | | |
+`?` shows this list in revu.
+
+**Move**
+
+| Key | Action |
+| --- | --- |
+| `j` / `k`, `Down` / `Up`, mouse wheel | scroll |
+| `Space` or `PgDn` / `PgUp` | page down / up |
+| `d` / `u` | half a page down / up |
+| `g` or `Home` / `G` or `End` | top / bottom |
+| `Left` / `Right` | scroll sideways, when long lines are not wrapped |
+| `Tab` or `]` / `Shift-Tab` or `[` | next / previous file |
+| `}` / `{` | next / previous hunk |
+| `/`, then `n` / `N` | search, then next / previous match; `Esc` ends the search |
+| click a file | jump to it |
+
+**View**
+
+| Key | Action |
+| --- | --- |
+| `m` | switch the layout: auto, split, stack, vertical |
+| `o` or `Enter`, or click a fold | open or close the first fold on screen, or the clicked one |
+| `O` / `C` | open / close all folds |
+| `c` | hide or show all unchanged lines |
+| `s` | sidebar |
+| `n` | line numbers |
+| `w` | wrap long lines |
+| `H` | hunk headers |
+| `B` | blame gutter (unified layout, without wrapping) |
+| `t` | theme picker: `j` / `k` to move, `Enter` to apply, `Esc` to cancel |
+| `L` | live refresh |
+| `r` | load the diff again |
+
+**Comment and review**
+
+| Key | Action |
+| --- | --- |
+| `a`, or click a line | put the cursor on a line; then `j` / `k` move it |
+| `v` | the same, for a range of lines |
+| `Enter` | at the cursor: write, edit, or reply |
+| `x` | at the cursor: delete the comment, or dismiss the agent's finding |
+| `f` | at the cursor: have the agent's finding fixed |
+| `Left` / `Right` | at the cursor: old / new side in the split layout |
+| `Esc` | put the cursor away |
+| `A` | comment on the whole change |
+| `.` / `,` | next / previous comment |
+| `F` | hide or show the agent's findings |
+| `R` | mark the file reviewed and go to the next one, or take the mark back |
+| `S` | send the comments to the agent, GitHub, or GitLab |
+| `y` | copy all comments |
+
+While you write, `Enter` saves, `Esc` cancels, `Ctrl-W` deletes a word, and `Ctrl-U`
+deletes everything.
+
+**Other**
+
+| Key | Action |
+| --- | --- |
+| `e` | open the file in your editor, at this line |
+| drag | select lines; releasing copies them (without wrapping) |
+| `?` | help |
+| `Ctrl-Z` | suspend (resume with `fg`) |
+| `q`, `Esc`, or `Ctrl-C` | quit |
+
+Copying uses OSC 52, so it also works over SSH, in terminals that support it. tmux
+drops it by default. With `set -s set-clipboard on` in `~/.tmux.conf`, it lets revu
+and every other program in it set the clipboard.
 
 ## Configuration
 
-`~/.config/revu/config.toml` (global) and `.revu/config.toml` (per repo), merged
-with CLI flags taking precedence:
+revu reads `~/.config/revu/config.toml`, then `.revu/config.toml` at the root of the
+repository, which wins where both set a key. Flags win over both. Every key is
+optional; these are the defaults:
 
 ```toml
-theme = "auto"          # "auto", or any built-in / custom theme name
-mode = "auto"           # "auto", "split", "stack" (default), "vertical"
+theme = "auto"                  # a built-in theme, or "auto": light or dark like your terminal
+mode = "stack"                  # "split", "vertical", or "auto": split if the diff has 120 columns
 line_numbers = true
 wrap_lines = false
 hunk_headers = true
-transparent_background = false   # true: use the terminal's background, not the theme's
-live = true              # automatic refresh for working-tree/staged diffs
-live_interval_ms = 1000  # refresh interval; minimum 250 ms
+transparent_background = false  # true: no color behind added and removed lines
+live = true                     # refresh reviews of uncommitted changes by themselves
+live_interval_ms = 1000         # how often to look for changes; at least 250
+```
 
-[custom_theme]          # optional: override a base theme
-base = "dracula"
-add = "#9ece6a"
-remove = "#f7768e"
+`vcs` is accepted too, but does nothing yet: git is the only system revu supports.
+
+### What revu remembers
+
+When you quit, revu saves four settings of the view in `state.json`, next to your
+`config.toml`: line numbers, wrapping, hunk headers, and whether unchanged lines are
+hidden (`c`). The next review starts with them, also when they came from a flag such
+as `--wrap`, and **they win over `config.toml`**. To go back to what your
+configuration says, delete the file:
+
+```sh
+rm ~/.config/revu/state.json
+```
+
+The layout, the theme, and live refresh start as configured each time.
+
+### Themes
+
+`github-light`, `github-dark`, `catppuccin-mocha`, `dracula`, `nord`, `tokyo-night`,
+`gruvbox-dark`, `gruvbox-light`, `solarized-dark`, `solarized-light`, `monokai`, and
+`one-dark`. With `auto`, revu uses `github-dark` or `github-light`.
+
+To change some colors of a theme, add a `[custom_theme]`:
+
+```toml
+[custom_theme]
+base = "dracula"        # the theme to start from; without it, the one `theme` names
+added = "#9ece6a"
+removed = "#f7768e"
 
 [custom_theme.syntax]
 keyword = "#bb9af7"
 string = "#9ece6a"
 ```
 
-Themes: `github-light`, `github-dark`, `catppuccin-mocha`, `dracula`, `nord`,
-`tokyo-night`, `gruvbox-dark`, `gruvbox-light`, `solarized-dark`,
-`solarized-light`, `monokai`, `one-dark`.
+Colors are written as `#rrggbb`. These can be set in `[custom_theme]`:
 
-`transparent_background = true` drops the add/remove row tints so the terminal's
-own background shows through (the `+`/`-` foreground colors and the change-bar
-still mark changes). The `vcs` (string) key is accepted but **not yet applied**
-— only `git` is supported today, so setting it has no effect yet.
+| Key | Color of |
+| --- | --- |
+| `added`, `removed` | the `+` and `-` signs and the bar beside changed lines |
+| `added_bg`, `removed_bg` | the background of changed lines |
+| `added_emph_bg`, `removed_emph_bg` | the background of the words that changed |
+| `moved_added`, `moved_removed` | the signs of moved lines; the first also colors your agent's comments |
+| `file_header`, `hunk_header` | file names and your comments; `@@` lines |
+| `gutter` | line numbers, folds, and other secondary text |
+| `context` | the description of a pull request |
+| `status_fg`, `status_bg` | the status bar |
+
+`[custom_theme.syntax]` takes `keyword`, `string`, `comment`, `function`, `number`,
+`type`, `constant`, `variable`, `operator`, `punctuation`, `tag`, and `attribute`, or
+any TextMate scope, such as `"storage.type"` for the `fn` and `let` of Rust.
+
+`--theme` replaces `base`, and a repository's `[custom_theme]` replaces yours as a
+whole.
+
+### Environment variables
+
+| Variable | Used for |
+| --- | --- |
+| `VISUAL`, else `EDITOR` | the editor that `e` opens; `vi` if neither is set |
+| `REVU_TEXT_PAGER`, else `PAGER` | output without a diff in `revu pager`; `less -R` if neither is set |
+| `COLORFGBG` | whether `auto` picks a light or dark theme; if not set, revu asks the terminal |
+| `XDG_CONFIG_HOME` | the directory that holds `revu/config.toml`, instead of `~/.config` |
+| `CLAUDE_CONFIG_DIR` | where `revu setup` finds Claude Code, instead of `~/.claude` |
+
+`e` opens the file at the line you are reading in vi, Vim, Neovim, Nano, Emacs,
+Kakoune, Micro, Helix, Sublime Text, Zed, VS Code, VSCodium, Cursor, and Windsurf.
+Other editors open it without going to the line.
 
 ## Status
 
 The full review feature set is implemented and tested. revu is young; issues
-and PRs welcome. See [CHANGELOG.md](CHANGELOG.md) for the release history and
-[SECURITY.md](SECURITY.md) to report a vulnerability.
+and PRs welcome. See [CHANGELOG.md](CHANGELOG.md) for the release history,
+[CONTRIBUTING.md](CONTRIBUTING.md) to work on revu, and [SECURITY.md](SECURITY.md) to
+report a vulnerability.
 
 ## Releasing
 
-Pushing a `v*` tag triggers the release workflow, which:
+1. Set the new version in `Cargo.toml`, `Cargo.lock`, and
+   `packaging/homebrew/revu.rb`. In `CHANGELOG.md`, move what is under `Unreleased`
+   to a section with the version and the date, and update the links at the end of the
+   file. That section becomes the release notes.
+2. Merge that, and tag the merged commit:
+
+   ```sh
+   git tag -a vX.Y.Z -m "revu vX.Y.Z" && git push origin vX.Y.Z
+   ```
+
+The tag starts the release workflow, which:
 
 1. runs every CI check on the tagged commit and stops there if one fails,
 2. builds static binaries for all four targets,
 3. signs a record of where they were built, and publishes the GitHub Release with
-   all of them at once and this version's section of `CHANGELOG.md` as the notes, and
-4. regenerates the Homebrew formula (from `packaging/homebrew/revu.rb`) with the
-   new version + checksums and pushes it to the tap — so `brew upgrade` just
-   works, no manual formula edits.
+   all of them at once, and
+4. fills in the Homebrew formula (from `packaging/homebrew/revu.rb`) with the new
+   version and checksums and pushes it to the
+   [tap](https://github.com/lgbarn/homebrew-tap), so `brew upgrade` just works.
 
-```sh
-# bump version in Cargo.toml and date the changelog section first, then:
-git tag -a vX.Y.Z -m "revu vX.Y.Z" && git push origin vX.Y.Z
-```
+If a release fails halfway, re-run its failed jobs: nothing is public until every
+binary is there. A published release is final, so a mistake in one needs a new
+version.
 
-**One-time setup for the auto-tap-update** (step 4): the release runs in this
-repo and the default token can't write to the separate tap repo, so add a
-cross-repo token once:
+A weekly workflow checks the dependencies for new vulnerabilities and opens an issue
+when it finds one.
 
-1. Create a fine-grained PAT with **Contents: read and write** scoped to
-   `lgbarn/homebrew-tap`.
-2. In this repo's settings, under **Environments**, open or create `homebrew` and
-   let only tags that match `v*` deploy to it. No other branch or tag can then
+### Maintaining the tap
+
+The release workflow runs in this repository, and its own token cannot write to the
+tap's. So step 4 needs another token, set up once:
+
+1. Create a fine-grained personal access token with **Contents: read and write**, for
+   `lgbarn/homebrew-tap` only.
+2. In this repository's settings, under **Environments**, open or create `homebrew`
+   and let only tags that match `v*` deploy to it. No other branch or tag can then
    read its secrets.
 3. Store the token in that environment, not as a repository secret:
+
    ```sh
    gh secret set HOMEBREW_TAP_TOKEN --env homebrew --repo lgbarn/revu
    ```
 
-Without the secret the release still publishes binaries; only the tap update is
-skipped (with a warning).
-
-If a release fails halfway, re-run its failed jobs: nothing is public until every
-binary is there. A published release is final, so a mistake in one needs a new
-version. A weekly workflow checks the dependencies for new vulnerabilities and
-opens an issue when it finds one.
+Without the secret, a release skips the tap with a warning and still publishes the
+binaries. With an expired token, the tap job fails. Repeat steps 1 and 3, then re-run
+that job, unless a newer version is out: it would put the tap back to the old one.
 
 ## License
 

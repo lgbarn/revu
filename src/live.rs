@@ -10,10 +10,10 @@ pub enum DiffSource {
     /// Staged diff — changes as you stage/unstage. Live by default.
     Staged,
     /// Two arbitrary files (`revu diff a b`, `difftool`). Re-fetchable, but
-    /// live is opt-in (the runtime toggle, added later, can enable it).
+    /// live is opt-in (`--live` or the `L` key).
     TwoFile,
-    /// A commit (`show`), a stash, a GitHub PR (`--pr`), or a patch file:
-    /// re-fetchable for the `r` key, but never auto-polled.
+    /// A commit (`show`), a range of commits, a stash, a pull or merge request, or
+    /// a patch file: re-fetchable for the `r` key, but never auto-polled.
     Fixed,
     /// Piped stdin (`pager`/`patch -`) — no re-fetch source at all.
     Stdin,
@@ -27,8 +27,8 @@ pub struct LivePolicy {
     /// Whether live auto-refresh starts enabled for this source.
     pub default_on: bool,
     /// Whether the `L` key can turn live auto-refresh on/off here. False for
-    /// sources that are re-fetchable for `r` but must never auto-poll (a commit,
-    /// stash, PR, or patch file), and for non-reloadable stdin. When false, the
+    /// sources that are re-fetchable for `r` but must never auto-poll
+    /// ([`DiffSource::Fixed`]), and for non-reloadable stdin. When false, the
     /// status-bar indicator is greyed out and `L` is a no-op.
     pub toggleable: bool,
 }

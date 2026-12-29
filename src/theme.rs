@@ -66,7 +66,8 @@ pub struct Theme {
     pub moved_add: Color,
     /// Moved-out (`-`) line prefix under git `--color-moved`.
     pub moved_remove: Color,
-    /// Selection accent (the sidebar's selected-file bar).
+    /// Selection accent. Nothing draws with it yet: the sidebar shows the selected
+    /// file in reversed colors.
     pub selection: Color,
     /// Status-bar foreground.
     pub status_fg: Color,
@@ -520,12 +521,9 @@ pub fn parse_hex(s: &str) -> Result<Color> {
     Ok(Color::Rgb(parse(0..2)?, parse(2..4)?, parse(4..6)?))
 }
 
-/// Detect whether the terminal has a dark background. Honest heuristic: parse
-/// `$COLORFGBG` if present, else assume dark (the common terminal default).
-///
-/// ponytail: a real OSC 11 background query (writing the escape and reading the
-/// reply off the tty) is the full solution; `$COLORFGBG` is a widely-set, zero-IO
-/// proxy that covers the common case. Upgrade to OSC 11 later if needed.
+/// Detect whether the terminal has a dark background: from `$COLORFGBG` if it is
+/// set, else by asking the terminal for its colors (OSC 10/11, for at most 200 ms),
+/// else assume dark (the common terminal default).
 pub fn terminal_is_dark() -> bool {
     if let Some(dark) = std::env::var("COLORFGBG")
         .ok()

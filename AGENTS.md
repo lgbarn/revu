@@ -18,11 +18,12 @@ needed (neither exists yet). See `docs/agents/domain.md`.
 ## Architecture
 
 revu is a single Rust binary: a terminal diff/review tool. Data flows
-`git / gh / file / stdin -> parse -> model -> render -> ratatui`. Source modules (`src/`):
+`git / gh / glab / file / stdin -> parse -> model -> render -> ratatui`. Source modules
+(`src/`):
 
 | Module | Role |
 |--------|------|
-| `main.rs` | Entry point; parses CLI, loads the diff with `source.rs` and reviews it, or runs a `pager::run_*` or `agent::run_*`. |
+| `main.rs` | Entry point; parses CLI, loads the diff with `source.rs` and reviews it, or runs a `pager::run_*`, `agent::run_*`, or `skill::run_setup`. |
 | `cli.rs` | clap command/arg defs (`diff`, `pr`, `show`, `stash`, `difftool`, `pager`, `patch`, and for agents `ask`, `reply`, `changes`, `note`, `comments`, `setup`). |
 | `source.rs` | Loads what is reviewed: picks the default diff, splits revisions from paths, and names the saved review (`ReviewTarget`) it belongs to. |
 | `app.rs` | Terminal setup + the interactive review loop (`run_loop`): keys, mouse, search prompt, help, theme selector, background live refresh, open-in-editor, sending comments. Hottest file. |
@@ -76,7 +77,14 @@ just audit    # cargo-deny + cargo-audit; skips a tool that is not installed
 ```
 
 CI runs the tests on Linux and macOS; the other checks run on Linux only.
-`CONTRIBUTING.md` lists the terminal behavior to verify manually.
+`CONTRIBUTING.md` lists the terminal behavior to verify manually, and which documents
+to update with a change: `CHANGELOG.md`, `README.md`, `HELP` in `app.rs`, `skill.md`,
+and this file.
 
 New dependencies need a written justification (see the rationale comments in
-`Cargo.toml`); a CI job enforces a hard transitive-crate budget.
+`Cargo.toml`); a CI job enforces a hard transitive-crate budget. `audit.yml` checks the
+dependencies again every week and opens an issue when it finds a vulnerability.
+
+A `v*` tag publishes a release, and a published release cannot be changed. "Releasing"
+in `README.md` has the steps. `release.yml` runs only then, so try a change to it
+beforehand, in a temporary copy that publishes nothing.

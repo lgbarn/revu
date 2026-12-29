@@ -32,8 +32,8 @@ pub trait VcsAdapter {
     /// not inside a repository.
     fn repo_root(&self) -> Result<PathBuf>;
 
-    /// The unified diff selected by `opts`, as the VCS would print it (plain
-    /// text, no color).
+    /// The unified diff selected by `opts`, with the VCS's colors: they tell which
+    /// lines moved. [`crate::diff::parse_unified_diff_colored`] reads and strips them.
     fn diff(&self, opts: &DiffOptions) -> Result<String>;
 
     /// The unified diff between two arbitrary files, which need not be inside a

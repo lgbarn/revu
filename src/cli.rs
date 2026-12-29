@@ -1,7 +1,6 @@
-//! Command-line interface: the clap command and argument definitions for the
-//! `diff`, `show`, `stash`, `difftool`, `pager`, and `patch` subcommands, plus
-//! the shared `DisplayFlags` that carry display overrides into config
-//! resolution.
+//! Command-line interface: the clap definitions of every subcommand and its
+//! arguments, plus the shared `DisplayFlags` that carry display overrides into
+//! config resolution.
 
 use std::path::PathBuf;
 
@@ -239,15 +238,16 @@ pub enum Command {
 
     /// Diff two files, as invoked by `git difftool`
     ///
-    /// `git difftool` runs the configured tool with the LOCAL and REMOTE temp
-    /// file paths (and optionally the in-repo path). This renders that file
-    /// pair via `git diff --no-index`, so no repository is required.
+    /// To set it up: `git config --global diff.tool revu`, then
+    /// `git config --global difftool.revu.cmd 'revu difftool "$LOCAL" "$REMOTE" "$MERGED"'`.
+    /// No repository is required.
     Difftool {
         /// Left (LOCAL) file path
         left: String,
         /// Right (REMOTE) file path
         right: String,
-        /// In-repo path git difftool passes (informational in v1)
+        /// The file's name in the repository (MERGED): shown as its name, and opened
+        /// by `e`
         path: Option<String>,
         #[command(flatten)]
         display: DisplayFlags,

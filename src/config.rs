@@ -27,16 +27,14 @@ pub const MIN_LIVE_INTERVAL_MS: u64 = 250;
 
 /// Fully-resolved configuration the rest of the app consumes.
 ///
-/// `theme`, `mode`, `transparent_background`, and `custom_theme` are parsed and
-/// carried here but NOT applied in this issue: theme application lands in #9 and
-/// the `mode` (split/auto layout) in #6. They live on `Config` now so those
-/// issues can consume them without re-plumbing config.
+/// A saved `state.json` ([`crate::state`]) overrides `line_numbers`, `wrap_lines`,
+/// and `hunk_headers`, except where a flag set them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    /// Color theme name. Parsed only; applied in #9. Default "auto".
+    /// Color theme name: `auto` or one of [`crate::theme::catalog`]. Default "auto".
     pub theme: String,
-    /// Layout mode (auto/split/unified). Default "stack" — revu opens the
-    /// unified view; "auto" and "split" stay available via `--mode`/the `m` key.
+    /// Layout: `auto`, `split`, `stack` (or `unified`), or `vertical`. Default
+    /// "stack" — revu opens the unified view; the `m` key switches.
     pub mode: String,
     /// Show a line-number gutter. Default true.
     pub line_numbers: bool,
@@ -44,12 +42,11 @@ pub struct Config {
     pub wrap_lines: bool,
     /// Show `@@ ... @@` hunk headers. Default true.
     pub hunk_headers: bool,
-    /// Use the terminal's background instead of the theme's. Parsed only;
-    /// applied in #9. Default false.
+    /// Use the terminal's background instead of the theme's. Default false.
     pub transparent_background: bool,
-    /// Preferred VCS backend (e.g. "git"). Parsed only; carried for later use.
+    /// Preferred VCS backend (e.g. "git"). Parsed only: git is the only one so far.
     pub vcs: Option<String>,
-    /// Custom theme definition. Parsed only; applied in #9.
+    /// Colors that change the theme.
     pub custom_theme: Option<CustomTheme>,
     /// Auto-refresh the diff while editing (working-tree/staged sources only).
     /// Master switch; the per-source default still decides which sources poll.
@@ -77,10 +74,11 @@ impl Default for Config {
     }
 }
 
-/// A user-defined theme (`[custom_theme]`). Parsed only in this issue (#9
-/// applies it). `base`/`label` are reserved keys; every other top-level string
-/// key under `[custom_theme]` is a UI color and flattens into `colors`, while
-/// `[custom_theme.syntax]` holds the per-token syntax colors.
+/// A user-defined theme (`[custom_theme]`), which
+/// [`resolve_theme`](crate::theme::resolve_theme) applies. `base`/`label` are
+/// reserved keys; every other top-level string key under `[custom_theme]` is a UI
+/// color and flattens into `colors`, while `[custom_theme.syntax]` holds the
+/// per-token syntax colors.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct CustomTheme {
     pub base: Option<String>,
@@ -132,10 +130,6 @@ impl Config {
     /// Read the real config files and resolve. Missing files are fine (their
     /// layer is simply absent); malformed TOML returns a clear error so the
     /// caller can report it cleanly before entering the terminal UI.
-    ///
-    /// Deviation from the issue's `-> Config` sketch: this returns `Result` so a
-    /// malformed `config.toml` surfaces a clean error instead of being silently
-    /// swallowed (the smoke test requires that).
     pub fn load(overrides: &ConfigOverrides) -> Result<Config> {
         let global = global_config_path().and_then(|p| fs::read_to_string(p).ok());
         let repo = read_repo_config(&repo_config_path());

@@ -53,8 +53,8 @@ impl ViewState {
     }
 
     /// Load the persisted state if a `state.json` exists and is readable. Returns
-    /// `None` when the file is absent so the caller can keep the config-derived
-    /// defaults; a malformed file yields `Some(default)` (present but unusable).
+    /// `None` when the file is absent or malformed, so the caller can keep the
+    /// config-derived defaults.
     pub fn load() -> Option<ViewState> {
         let text = fs::read_to_string(state_path()?).ok()?;
         ViewState::parse_json(&text)

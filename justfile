@@ -1,10 +1,11 @@
-# Run `just` with no args to list recipes. `just check` mirrors CI's gates.
+# Run `just` with no args to list recipes. CONTRIBUTING.md says what CI runs beyond
+# `just check`.
 
 # Default: show available recipes.
 default:
     @just --list
 
-# Everything CI runs that can run locally without extra tools.
+# What CI runs on Linux, except the API docs and the supply-chain audit.
 check: fmt-check clippy test crate-budget
 
 # Format check (CI: fmt job).
