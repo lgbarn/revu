@@ -61,7 +61,6 @@ pub fn run_pager(overrides: ConfigOverrides) -> Result<()> {
                 &text,
                 &overrides,
                 None,
-                false,
                 DiffSource::Stdin,
                 app::ReviewContext::default(),
             )
@@ -83,7 +82,6 @@ pub fn run_patch(file: Option<String>, overrides: ConfigOverrides) -> Result<()>
                 &s,
                 &overrides,
                 None,
-                false,
                 DiffSource::Stdin,
                 app::ReviewContext::default(),
             )
@@ -100,7 +98,6 @@ pub fn run_patch(file: Option<String>, overrides: ConfigOverrides) -> Result<()>
                 &text,
                 &overrides,
                 Some(fetch),
-                false,
                 DiffSource::Fixed,
                 app::ReviewContext::default(),
             )

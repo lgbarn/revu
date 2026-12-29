@@ -83,6 +83,9 @@ pub struct FileDiff {
     /// Commit metadata that precedes this file in a multi-commit patch. The
     /// first commit stays in [`DiffModel::preamble`] for compatibility.
     pub preamble: Vec<String>,
+    /// The reviewer marked this diff of the file as reviewed. Not part of the
+    /// diff text: [`crate::comments::Comments::flag_reviewed`] sets it.
+    pub reviewed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -193,6 +196,7 @@ fn build_model<I: Iterator<Item = (String, bool)>>(lines: I) -> DiffModel {
                 meta: FileMeta::default(),
                 hunks: Vec::new(),
                 preamble: take_trimmed(&mut pending_preamble),
+                reviewed: false,
             });
             pending_old_path = None;
         } else if cur_hunk.is_none()
@@ -252,6 +256,7 @@ fn build_model<I: Iterator<Item = (String, bool)>>(lines: I) -> DiffModel {
                         },
                         hunks: Vec::new(),
                         preamble: take_trimmed(&mut pending_preamble),
+                        reviewed: false,
                     });
                 }
             } else if let Some(f) = cur_file.as_mut() {

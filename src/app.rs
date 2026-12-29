@@ -24,10 +24,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::comments::{printable, Anchor, Comments, LinePos};
+use crate::agent;
+use crate::comments::{self, count_label, printable, Anchor, Comments, LinePos};
 use crate::config::{Config, ConfigOverrides};
 use crate::diff::{parse_unified_diff_colored, DiffModel, FileDiff, FileStatus, LineKind};
-use crate::fold::{fold_at_cursor, FoldId};
+use crate::fold::{file_fold_id, fold_at_cursor, FoldId};
+use crate::github::{self, PullRequest, Verdict};
 use crate::highlight::Highlighter;
 use crate::live::DiffSource;
 use crate::osc;
@@ -36,267 +38,13 @@ use crate::render::{
     FileSummary, LayoutMode, LineRow, RenderOptions,
 };
 use crate::search::{Match, Search};
+use crate::source::{BlameSide, ReviewTarget};
 use crate::state::ViewState;
+use crate::store::Store;
 use crate::theme::{self, resolve_theme, Theme};
 use crate::vcs::git::GitAdapter;
-use crate::vcs::{DiffOptions, VcsAdapter};
+use crate::vcs::VcsAdapter;
 use crate::worddiff::compute_word_emphasis;
-
-/// Load the selected diff and review it interactively.
-///
-/// `revu diff <fileA> <fileB>` (two existing paths) diffs those files directly
-/// and does not require a repository. Otherwise `targets` are revisions followed
-/// by path filters, and `paths` (after `--`) are always path filters. `overrides` carries the CLI
-/// display flags into config resolution.
-pub fn run_diff(
-    staged: bool,
-    exclude_untracked: bool,
-    pr: Option<u64>,
-    targets: Vec<String>,
-    paths: Vec<String>,
-    overrides: ConfigOverrides,
-) -> Result<()> {
-    // `--pr <n>` reviews a GitHub PR by delegating the fetch to the user's `gh`
-    // (revu itself makes no network call). It supersedes the working-tree paths.
-    if let Some(number) = pr {
-        let fetch: ReloadFn = Arc::new(move || gh_pr_diff(number));
-        let diff_text = fetch()?;
-        // A PR's new side isn't the local working tree, so blame is disabled.
-        // Re-fetchable for `r`, but never auto-polled (it hits the network).
-        return review_text(
-            &diff_text,
-            &overrides,
-            Some(fetch),
-            false,
-            DiffSource::Fixed,
-            ReviewContext {
-                repo_root: GitAdapter::new().repo_root().ok(),
-                editor_target: None,
-            },
-        );
-    }
-
-    // Build a closure that (re-)fetches the diff, so the initial load and the
-    // `r` reload share one source of truth. It captures the source parameters
-    // and re-runs git on each call.
-    let two_file = targets.len() == 2
-        && paths.is_empty()
-        && !staged
-        && std::path::Path::new(&targets[0]).exists()
-        && std::path::Path::new(&targets[1]).exists();
-    let editor_target = two_file.then(|| PathBuf::from(&targets[1]));
-    // Outside a repository there is nothing to review but two files.
-    let repo_root = if two_file {
-        None
-    } else {
-        Some(GitAdapter::new().repo_root()?)
-    };
-    // Whether both sides are commits, so the diff can never change under us.
-    let mut between_commits = false;
-    let fetch: ReloadFn = if two_file {
-        // Two-file mode: arbitrary file comparison, no repo required.
-        let left = targets[0].clone();
-        let right = targets[1].clone();
-        Arc::new(move || GitAdapter::new().diff_files(&left, &right))
-    } else {
-        let git = GitAdapter::new();
-        let (revs, mut filters) = split_targets(
-            targets,
-            |arg| Path::new(arg).exists(),
-            |arg| git.is_revision(arg),
-            |arg| git.is_known_path(arg),
-        )?;
-        filters.extend(paths);
-        between_commits = revs.len() > 1 || revs.iter().any(|rev| rev.contains(".."));
-        let opts = DiffOptions {
-            staged,
-            revs,
-            paths: filters,
-            include_untracked: !exclude_untracked && !between_commits,
-        };
-        Arc::new(move || {
-            let adapter = GitAdapter::new();
-            // Fail fast (and cleanly) if not in a repo.
-            adapter.repo_root()?;
-            adapter.diff(&opts)
-        })
-    };
-    let diff_text = fetch()?;
-    // Blame (`git blame` of the working tree) maps cleanly only to an unstaged
-    // working-tree diff. Two-file and staged diffs have a different new side, so
-    // blame is disabled there to avoid showing the wrong revision's authorship.
-    let blame_enabled = !two_file && !staged && !between_commits;
-    // Working-tree and staged diffs change as you edit/stage, so they auto-poll
-    // by default; an arbitrary two-file comparison is re-fetchable but opt-in.
-    let source = if two_file {
-        DiffSource::TwoFile
-    } else if between_commits {
-        DiffSource::Fixed
-    } else if staged {
-        DiffSource::Staged
-    } else {
-        DiffSource::WorkingTree
-    };
-    review_text(
-        &diff_text,
-        &overrides,
-        Some(fetch),
-        blame_enabled,
-        source,
-        ReviewContext {
-            repo_root,
-            editor_target,
-        },
-    )
-}
-
-/// Split `revu diff` arguments into leading revisions and trailing paths, as
-/// `git diff` does. An existing path wins over a revision of the same name. An
-/// argument that is neither is an error: silently filtering on it would show an
-/// empty review for a mistyped branch.
-fn split_targets(
-    targets: Vec<String>,
-    exists: impl Fn(&str) -> bool,
-    is_revision: impl Fn(&str) -> bool,
-    is_known_path: impl Fn(&str) -> bool,
-) -> Result<(Vec<String>, Vec<String>)> {
-    let mut revs = Vec::new();
-    let mut paths = Vec::new();
-    for target in targets {
-        if exists(&target) {
-            paths.push(target);
-        } else if paths.is_empty() && is_revision(&target) {
-            revs.push(target);
-        } else if is_known_path(&target) {
-            paths.push(target);
-        } else {
-            bail!("`{target}` is not a revision or a path in this repository");
-        }
-    }
-    Ok((revs, paths))
-}
-
-/// The argv (after the `gh` program name) that fetches PR `number`'s diff.
-/// Split out as a pure function so it is unit-testable without invoking `gh`,
-/// mirroring the git-argv tests in `vcs::git`.
-fn gh_pr_diff_args(number: u64) -> Vec<String> {
-    vec!["pr".to_string(), "diff".to_string(), number.to_string()]
-}
-
-/// Fetch a GitHub pull request's diff by shelling out to `gh pr diff <n>`. revu
-/// makes no network call itself — `gh` does, using the user's existing auth.
-/// Surfaces a clear, actionable error when `gh` is missing or the command fails
-/// (not installed, not a GitHub repo, unknown PR, not authenticated).
-fn gh_pr_diff(number: u64) -> Result<String> {
-    let output = std::process::Command::new("gh")
-        .args(gh_pr_diff_args(number))
-        .output()
-        .context("could not run `gh` — install the GitHub CLI and ensure it is on PATH")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        if detail.is_empty() {
-            bail!("`gh pr diff {number}` failed (exit {})", output.status);
-        }
-        bail!("`gh pr diff {number}` failed: {detail}");
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// Review a commit. `reff` defaults to `HEAD`. Reuses the shared [`review_text`]
-/// render path. `overrides` carries CLI display flags (currently always
-/// default for `show`).
-pub fn run_show(reff: Option<String>, overrides: ConfigOverrides) -> Result<()> {
-    let reff = reff.unwrap_or_else(|| "HEAD".to_string());
-    let fetch: ReloadFn = Arc::new(move || {
-        let adapter = GitAdapter::new();
-        // Fail fast (and cleanly) if not in a repo.
-        adapter.repo_root()?;
-        adapter.revision_show(&reff)
-    });
-    let text = fetch()?;
-    // Blame is the working-tree-diff MVP only; disabled for show/stash/difftool.
-    review_text(
-        &text,
-        &overrides,
-        Some(fetch),
-        false,
-        DiffSource::Fixed,
-        ReviewContext {
-            repo_root: GitAdapter::new().repo_root().ok(),
-            editor_target: None,
-        },
-    )
-}
-
-/// Review a stash entry. `reff` defaults to `stash@{0}` (the latest stash).
-/// Reuses the shared [`review_text`] render path. `overrides` carries CLI
-/// display flags (currently always default for `stash show`).
-pub fn run_stash_show(reff: Option<String>, overrides: ConfigOverrides) -> Result<()> {
-    let reff = reff.unwrap_or_else(|| "stash@{0}".to_string());
-    let fetch: ReloadFn = Arc::new(move || {
-        let adapter = GitAdapter::new();
-        // Fail fast (and cleanly) if not in a repo.
-        adapter.repo_root()?;
-        adapter.stash_show(&reff)
-    });
-    let text = fetch()?;
-    // Blame is the working-tree-diff MVP only; disabled for show/stash/difftool.
-    review_text(
-        &text,
-        &overrides,
-        Some(fetch),
-        false,
-        DiffSource::Fixed,
-        ReviewContext {
-            repo_root: GitAdapter::new().repo_root().ok(),
-            editor_target: None,
-        },
-    )
-}
-
-/// `revu difftool <left> <right> [path]`: render the diff between two file
-/// paths, as invoked by `git difftool` (which passes the LOCAL and REMOTE temp
-/// files, optionally the in-repo path). Uses `git diff --no-index`, so it does
-/// NOT require a repository (no `repo_root` call).
-///
-/// ponytail: `path` is accepted for `git difftool` compatibility but unused in
-/// v1. Syntax highlighting already derives the language from the diff's file
-/// headers (which `--no-index` populates with the real paths), so the extra
-/// hint is redundant. Wire it into highlight selection if that ever changes.
-pub fn run_difftool(
-    left: String,
-    right: String,
-    path: Option<String>,
-    overrides: ConfigOverrides,
-) -> Result<()> {
-    let right_target = PathBuf::from(&right);
-    let fetch: ReloadFn = Arc::new(move || GitAdapter::new().diff_files(&left, &right));
-    let text = fetch()?;
-    let repo_root = GitAdapter::new().repo_root().ok();
-    let editor_target = path.map(PathBuf::from).map(|path| {
-        if path.is_absolute() {
-            path
-        } else if let Some(root) = &repo_root {
-            root.join(path)
-        } else {
-            path
-        }
-    });
-    // Blame is the working-tree-diff MVP only; disabled for show/stash/difftool.
-    // Re-fetchable for `r`; auto-poll is opt-in for an arbitrary file pair.
-    review_text(
-        &text,
-        &overrides,
-        Some(fetch),
-        false,
-        DiffSource::TwoFile,
-        ReviewContext {
-            repo_root,
-            editor_target: editor_target.or(Some(right_target)),
-        },
-    )
-}
 
 /// Re-fetches the diff text from its original source on demand (the `r` reload
 /// key). `None` for sources that cannot be re-fetched, like piped stdin.
@@ -304,17 +52,23 @@ pub fn run_difftool(
 /// Shared and thread-safe so live refresh can run it off the UI thread.
 pub type ReloadFn = Arc<dyn Fn() -> Result<String> + Send + Sync>;
 
-/// Filesystem identity carried alongside display-only diff paths.
+/// What is known about the diff besides its text.
 #[derive(Debug, Default)]
 pub struct ReviewContext {
-    repo_root: Option<PathBuf>,
-    editor_target: Option<PathBuf>,
+    pub repo_root: Option<PathBuf>,
+    pub editor_target: Option<PathBuf>,
+    /// Where blame reads the diff's new side. `None` when git has no such version.
+    pub blame: Option<BlameSide>,
+    /// Where to keep the comments. `None` keeps them for this session only.
+    pub saved: Option<ReviewTarget>,
+    /// The pull request under review, to submit the comments to.
+    pub pr: Option<PullRequest>,
 }
 
 /// Parse unified diff text into the renderable model: the ANSI-aware parse plus
 /// intra-line word emphasis. Shared by the initial load and every reload so they
 /// build the model identically.
-fn build_model(diff_text: &str) -> DiffModel {
+pub fn build_model(diff_text: &str) -> DiffModel {
     // The colored parser is ANSI-aware (for git's `--color-moved` output) but
     // behaves identically to the plain parser on zero-ANSI input, so it safely
     // handles arbitrary pager/patch stdin too.
@@ -404,7 +158,6 @@ pub fn review_text(
     diff_text: &str,
     overrides: &ConfigOverrides,
     reload: Option<ReloadFn>,
-    blame_enabled: bool,
     source: DiffSource,
     context: ReviewContext,
 ) -> Result<()> {
@@ -453,10 +206,11 @@ pub fn review_text(
     install_mouse_cleanup_panic_hook();
     let termination_signal = register_termination_signals()?;
     let mut terminal = init_review_terminal();
-    let mut comments = Comments::default();
+    let mut comments = open_comments(&context, &model);
+    comments.flag_reviewed(&mut model);
     let result = run_loop(
         &mut terminal,
-        model,
+        &mut model,
         &mut comments,
         highlighter,
         theme,
@@ -464,7 +218,6 @@ pub fn review_text(
         wrap,
         config.mode,
         reload,
-        blame_enabled,
         source,
         context,
         diff_text.to_string(),
@@ -476,7 +229,7 @@ pub fn review_text(
     );
     restore_review_terminal();
     // However the review ended, hand over the comments: they exist nowhere else.
-    let delivered = deliver_comments(&comments, overrides.comments.as_deref());
+    let delivered = deliver_comments(&mut comments, &model, overrides.comments.as_deref());
     #[cfg(unix)]
     {
         let signal = termination_signal.load(Ordering::Relaxed);
@@ -487,24 +240,63 @@ pub fn review_text(
     result.and(delivered)
 }
 
-/// Save the comments to `file`, or print them when there is none or it cannot be
-/// written. Printing is best-effort: after SIGHUP the terminal may be gone.
-fn deliver_comments(comments: &Comments, file: Option<&Path>) -> Result<()> {
+/// The saved comments on this diff, or a review that lasts as long as this
+/// session when the diff has no repository to keep it in.
+fn open_comments(context: &ReviewContext, model: &DiffModel) -> Comments {
+    let git_dir = || {
+        let adapter = context.repo_root.as_deref().map(GitAdapter::at);
+        adapter.unwrap_or_default().git_dir().ok()
+    };
+    match (
+        &context.saved,
+        context.saved.as_ref().and_then(|_| git_dir()),
+    ) {
+        (Some(target), Some(git_dir)) => {
+            let ReviewTarget { key, args, partial } = target.clone();
+            Comments::open(Store::new(&git_dir), key, args, partial, model)
+        }
+        _ => Comments::default(),
+    }
+}
+
+/// Finish the review: hand the comments to the waiting agent, or save them to
+/// `file`, or print them. Printing is best-effort: after SIGHUP the terminal may
+/// be gone.
+fn deliver_comments(comments: &mut Comments, model: &DiffModel, file: Option<&Path>) -> Result<()> {
     use std::io::Write;
 
-    let text = comments.export();
+    let waiting = comments.agent_is_waiting();
+    let sent = comments.send(model);
+    comments.clear_answered(model);
     let mut stdout = std::io::stdout();
     if let Some(file) = file {
+        let unread = comments.undelivered();
+        let text = comments::export(unread.iter());
         let saved = std::fs::write(file, &text);
         if saved.is_ok() {
-            let count = comments.count_label();
+            // Whoever reads the file has them; an agent need not get them twice.
+            if !waiting {
+                comments.mark_delivered(model);
+            }
+            let count = count_label(unread.len());
             let _ = writeln!(stdout, "{count} saved to {}", file.display());
             return Ok(());
         }
         let _ = stdout.write_all(text.as_bytes());
         return saved.with_context(|| format!("cannot save comments to {}", file.display()));
     }
-    let _ = stdout.write_all(text.as_bytes());
+    if waiting {
+        let count = count_label(sent.len());
+        let _ = writeln!(stdout, "{count} sent to your agent");
+        return Ok(());
+    }
+    let _ = stdout.write_all(comments::export(sent.iter()).as_bytes());
+    if comments.is_saved() && !sent.is_empty() {
+        let _ = writeln!(
+            stdout,
+            "\nTo hand these to a coding agent, tell it: run `revu ask`"
+        );
+    }
     Ok(())
 }
 
@@ -748,7 +540,7 @@ fn main_content_width(term_width: u16, sidebar_visible: bool) -> u16 {
 #[allow(clippy::too_many_arguments)]
 fn run_loop(
     terminal: &mut DefaultTerminal,
-    mut model: DiffModel,
+    model: &mut DiffModel,
     comments: &mut Comments,
     mut highlighter: Highlighter,
     mut theme: Theme,
@@ -756,7 +548,6 @@ fn run_loop(
     mut wrap: bool,
     mut mode: String,
     reload: Option<ReloadFn>,
-    blame_enabled: bool,
     source: DiffSource,
     context: ReviewContext,
     mut current_text: String,
@@ -769,8 +560,7 @@ fn run_loop(
     let mut file_count = model.files.len();
     // Blame gutter (`B`): off until toggled; `blame_cache` maps a file index to
     // its `git blame` of the working tree, fetched lazily on first toggle and
-    // reused. `blame_now` stamps the relative ages. Only meaningful when
-    // `blame_enabled` (an unstaged working-tree diff).
+    // reused. `blame_now` stamps the relative ages.
     let mut blame_on = false;
     let mut blame_cache: HashMap<usize, Vec<crate::blame::BlameLine>> = HashMap::new();
     let blame_now = std::time::SystemTime::now()
@@ -806,14 +596,23 @@ fn run_loop(
     // it prefers where the split layout shows two lines in one row.
     let mut cursor: Option<LinePos> = None;
     let mut on_removed = false;
+    // Where `v` started a range of lines; it ends at the cursor.
+    let mut range_start: Option<LinePos> = None;
     // Scroll the cursor's line and its comment into view on the next frame.
     let mut reveal_cursor = false;
-    // The comment being typed for the cursor's line, while its prompt is open.
+    // The comment being typed, while its prompt is open. It is for the cursor's
+    // line unless `on_whole` is set, which makes it one on the whole change.
     let mut comment_input: Option<String> = None;
+    let mut on_whole = false;
+    // The highlighted choice while the menu for sending a PR review is open.
+    let mut send_menu: Option<usize> = None;
+    // Whether an agent is waiting for this review, looked up now and then.
+    let mut agent_waiting = false;
+    let mut agent_checked: Option<Instant> = None;
     // The folds the user has expanded. Empty = every fold collapsed (the default
     // view). A render toggle (like the display toggles) re-renders when it changes.
     let mut expanded_folds: HashSet<FoldId> = HashSet::new();
-    let mut summaries = file_summaries(&model);
+    let mut summaries = file_summaries(model);
     let mut offset: usize = 0;
     let mut show_help = false;
     let mut help_scroll: u16 = 0;
@@ -874,6 +673,24 @@ fn run_loop(
         if termination_signal.load(Ordering::Relaxed) != 0 {
             break;
         }
+        if agent_checked.is_none_or(|at| at.elapsed() >= AGENT_POLL) {
+            agent_checked = Some(Instant::now());
+            comments.announce();
+            let waited = std::mem::replace(&mut agent_waiting, comments.agent_is_waiting());
+            // The agent is back, so "sent to your agent" is old news.
+            if agent_waiting && !waited {
+                notice = None;
+            }
+            if comments.sync(model) {
+                comments.flag_reviewed(model);
+                summaries = file_summaries(model);
+                keep_place = place_of(model, &file_starts, &visual_rows, offset);
+                needs_render = true;
+            }
+        }
+        if let Some(problem) = comments.take_problem() {
+            notice = Some(format!(" comments last for this session only: {problem} "));
+        }
         // Resolve the effective layout from the configured mode + live width so a
         // resize (which changes the width here) re-evaluates `auto` and split
         // column sizing without any extra event.
@@ -893,7 +710,7 @@ fn run_loop(
         {
             opts.mode = eff_mode;
             let r = render_layout(
-                &model,
+                model,
                 &highlighter,
                 &theme,
                 &opts,
@@ -972,7 +789,7 @@ fn run_loop(
             }
             if !std::mem::replace(&mut painted[file], true) {
                 let rows = highlight_file(
-                    &model,
+                    model,
                     file,
                     &highlighter,
                     &theme,
@@ -989,30 +806,61 @@ fn run_loop(
         // Status line for the search prompt / counter, shown in place of the
         // normal status bar while typing a query or with a search active.
         let cursor_label = cursor
-            .and_then(|pos| Anchor::new(&model, pos))
-            .map(|anchor| anchor.label());
+            .and_then(|pos| Anchor::new(model, pos))
+            .map(|anchor| match range_start {
+                Some(_) => format!("lines to {}", anchor.label()),
+                None => anchor.label(),
+            });
+        let prompt_pos = cursor.filter(|_| !on_whole);
         let search_status = match (&comment_input, &cursor_label) {
-            (Some(text), Some(label)) => Some(comment_prompt(label, text, term_width)),
+            (Some(text), label) => {
+                let place = match label {
+                    Some(label) if !on_whole => label,
+                    _ => "the whole change",
+                };
+                let replying = match prompt_pos {
+                    Some(pos) => comments.at(pos).next(),
+                    None => comments.whole().next(),
+                };
+                let replying = replying.is_some_and(|comment| !comment.is_editable());
+                let action = if replying { "Reply on" } else { "Comment on" };
+                Some(comment_prompt(action, place, text, term_width))
+            }
             _ => search_status_text(search_input.as_deref(), search.as_ref()),
         };
-        let cursor_hint = cursor_label.map(|label| {
-            let commented = cursor.is_some_and(|pos| comments.at(pos).next().is_some());
-            if commented {
-                format!(" {label}  Enter edit comment  x delete it  Esc done ")
-            } else {
-                format!(" {label}  j/k move  Enter comment  Esc done ")
+        let cursor_hint =
+            cursor_label.map(
+                |label| match cursor.and_then(|pos| comments.at(pos).next()) {
+                    _ if range_start.is_some() => {
+                        format!(" {label}  j/k extend  Enter comment  Esc one line ")
+                    }
+                    Some(comment) if comment.is_editable() => {
+                        format!(" {label}  Enter edit comment  x delete it  Esc done ")
+                    }
+                    Some(_) => format!(" {label}  Enter reply  x delete thread  Esc done "),
+                    None => format!(" {label}  j/k move  Enter comment  v more lines  Esc done "),
+                },
+            );
+        let mut cursor_cells = Vec::new();
+        if let (Some(pos), Some(start)) = (cursor, range_start) {
+            let covered = start.min(pos)..=start.max(pos);
+            for line in &line_rows {
+                let sides = [Some(line.pos), line.removed];
+                if sides.iter().flatten().any(|side| covered.contains(side)) {
+                    cursor_cells.push((line.row, 0..usize::MAX));
+                }
             }
-        });
-        let cursor_cells = cursor.and_then(|pos| {
-            let line = line_rows.iter().find(|line| line.shows(pos))?;
-            let cell = split_cell_width(main_width);
-            let columns = match line.removed {
-                None => 0..usize::MAX,
-                Some(removed) if removed == pos => 0..cell,
-                Some(_) => cell + 1..usize::MAX,
-            };
-            Some((line.row, columns))
-        });
+        } else if let Some(pos) = cursor {
+            if let Some(line) = line_rows.iter().find(|line| line.shows(pos)) {
+                let cell = split_cell_width(main_width);
+                let columns = match line.removed {
+                    None => 0..usize::MAX,
+                    Some(removed) if removed == pos => 0..cell,
+                    Some(_) => cell + 1..usize::MAX,
+                };
+                cursor_cells.push((line.row, columns));
+            }
+        }
         let (search_matches, search_current): (&[Match], Option<Match>) = match &search {
             Some(s) => (&s.matches, s.current_match()),
             None => (&[], None),
@@ -1042,7 +890,10 @@ fn run_loop(
             notice: notice.clone(),
             reload_notice: reload_notice.clone().or(cursor_hint),
             cursor: cursor_cells,
-            comment_count: comments.len(),
+            comment_count: comments.written(),
+            reviewed_count: model.files.iter().filter(|file| file.reviewed).count(),
+            agent_waiting,
+            send_menu,
             blame_on,
             blame_cache: &blame_cache,
             blame_keys: &blame_keys,
@@ -1094,24 +945,18 @@ fn run_loop(
                         current_text = text;
                         // Content changed, so a live blame gutter is now stale.
                         if blame_on {
-                            blame_cache = refresh_blame_scoped(
-                                &model,
-                                &new_model,
-                                &blame_cache,
-                                context.repo_root.as_deref(),
-                            );
+                            blame_cache =
+                                refresh_blame_scoped(model, &new_model, &blame_cache, &context);
                         }
-                        keep_place = file_starts.get(active_file).and_then(|&start| {
-                            let below = offset.checked_sub(visual_rows.visual_start(start))?;
-                            Some((model.files[active_file].path.clone(), below))
-                        });
-                        expanded_folds = remap_folds(&expanded_folds, &model, &new_model);
-                        cursor = cursor
-                            .and_then(|pos| Anchor::new(&model, pos)?.locate(&new_model))
-                            .map(|(pos, _)| pos);
+                        keep_place = place_of(model, &file_starts, &visual_rows, offset);
+                        expanded_folds = remap_folds(&expanded_folds, model, &new_model);
+                        let follow = |pos| Anchor::new(model, pos)?.locate(&new_model);
+                        cursor = cursor.and_then(follow).map(|(pos, _)| pos);
+                        range_start = None;
                         comments.relocate(&new_model);
-                        model = new_model;
-                        summaries = file_summaries(&model);
+                        *model = new_model;
+                        comments.flag_reviewed(model);
+                        summaries = file_summaries(model);
                         file_count = model.files.len();
                         drag_anchor = None;
                         selection = None;
@@ -1136,7 +981,8 @@ fn run_loop(
         // cursor on a line. The main view's
         // top is row 0, so a body row maps to line `offset + row`.
         if let Event::Mouse(me) = &ev {
-            let prompting = search_input.is_some() || comment_input.is_some();
+            let prompting =
+                search_input.is_some() || comment_input.is_some() || send_menu.is_some();
             if !show_theme_selector && !show_help && !prompting {
                 let in_sidebar = main_width < term_width && me.column < SIDEBAR_W;
                 // Clamp a body row to a valid line index (rows >= view_h are the
@@ -1190,6 +1036,7 @@ fn run_loop(
                                 let column = me.column.saturating_sub(term_width - main_width);
                                 on_removed = usize::from(column) < split_cell_width(main_width);
                                 cursor = Some(line_on_side(&line_rows[at], on_removed));
+                                range_start = None;
                             }
                         }
                         if was_dragging && dragged {
@@ -1289,6 +1136,25 @@ fn run_loop(
                 }
                 continue;
             }
+            if let (Some(choice), Some(pr)) = (send_menu, &context.pr) {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q' | 'S') => send_menu = None,
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        send_menu = Some((choice + 1).min(SEND_CHOICES.len() - 1));
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => send_menu = Some(choice.saturating_sub(1)),
+                    KeyCode::Enter => {
+                        send_menu = None;
+                        notice = Some(match SEND_CHOICES[choice].1 {
+                            None => send_to_agent(comments, model, agent_waiting),
+                            Some(verdict) => submit_review(pr, verdict, comments, model),
+                        });
+                        needs_render = true;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             // While typing a search query the prompt captures every key so they
             // don't scroll the diff. Each edit live-recomputes the matches and
             // jumps to the first; Enter confirms (keeping the search for n/N),
@@ -1332,10 +1198,17 @@ fn run_loop(
                 match key.code {
                     KeyCode::Esc => comment_input = None,
                     KeyCode::Enter => {
-                        if let (Some(pos), Some(text)) = (cursor, comment_input.take()) {
-                            comments.set(&model, pos, &text);
+                        let text = comment_input.take().unwrap_or_default();
+                        let pos = prompt_pos;
+                        if on_whole || pos.is_some() {
+                            let (start, end) = range_ends(range_start, pos);
+                            comments.write(model, start, end, &text);
+                            cursor = if on_whole { cursor } else { end };
+                            range_start = None;
+                            // The whole change's comments are at the top.
+                            offset = if on_whole { 0 } else { offset };
                             needs_render = true;
-                            reveal_cursor = true;
+                            reveal_cursor = !on_whole;
                         }
                     }
                     _ => edit_input(input, key.code, key.modifiers),
@@ -1355,25 +1228,42 @@ fn run_loop(
                     _ => None,
                 };
                 if let Some(step) = step {
-                    cursor = Some(step_cursor(pos, step, on_removed, &line_rows));
+                    let next = step_cursor(pos, step, on_removed, &line_rows);
+                    // A range stays inside its hunk, as its line numbers must.
+                    let leaves =
+                        |start: LinePos| (start.file, start.hunk) != (next.file, next.hunk);
+                    if !range_start.is_some_and(leaves) {
+                        cursor = Some(next);
+                    }
                     reveal_cursor = true;
                     continue;
                 }
                 match key.code {
                     KeyCode::Enter | KeyCode::Char('a') => {
-                        let existing = comments.at(pos).next();
-                        comment_input = Some(existing.map_or(String::new(), |c| c.text.clone()));
+                        on_whole = false;
+                        let (_, end) = range_ends(range_start, Some(pos));
+                        let text = comments.editable_text(end).unwrap_or_default();
+                        comment_input = Some(text.to_string());
+                        continue;
+                    }
+                    KeyCode::Char('v') => {
+                        range_start = match range_start {
+                            Some(_) => None,
+                            None => Some(pos),
+                        };
                         continue;
                     }
                     KeyCode::Char('x') => {
-                        if comments.remove(pos) {
+                        if comments.remove(model, pos) {
                             notice = Some(" comment deleted ".to_string());
                             needs_render = true;
                         }
                         continue;
                     }
                     KeyCode::Esc => {
-                        cursor = None;
+                        if range_start.take().is_none() {
+                            cursor = None;
+                        }
                         continue;
                     }
                     _ => {}
@@ -1418,16 +1308,49 @@ fn run_loop(
                     }
                 }
                 // Start commenting: put the cursor on the first change in view.
-                KeyCode::Char('a') => {
-                    cursor = first_cursor(&model, &line_rows, &visual_rows, offset, view_h);
+                // `v` starts a range of lines there too.
+                KeyCode::Char('a' | 'v') => {
+                    cursor = first_cursor(model, &line_rows, &visual_rows, offset, view_h);
                     if cursor.is_some() {
+                        range_start = cursor.filter(|_| key.code == KeyCode::Char('v'));
                         reveal_cursor = true;
                     } else {
                         notice = Some(" no line to comment on below ".to_string());
                     }
                 }
+                KeyCode::Char('A') => {
+                    on_whole = true;
+                    let text = comments.editable_text(None).unwrap_or_default();
+                    comment_input = Some(text.to_string());
+                }
+                // Send the comments without leaving. A pull request can also
+                // take them as a review, so there it asks where they should go.
+                KeyCode::Char('S') => {
+                    if context.pr.is_some() {
+                        send_menu = Some(usize::from(!agent_waiting));
+                    } else {
+                        notice = Some(send_to_agent(comments, model, agent_waiting));
+                        needs_render = true;
+                    }
+                }
+                // Mark the file reviewed, which folds it away, and go on to the
+                // next one that is not.
+                KeyCode::Char('R') if active_file < model.files.len() => {
+                    comments.toggle_reviewed(model, active_file);
+                    expanded_folds.remove(&file_fold_id(active_file));
+                    summaries = file_summaries(model);
+                    let done = model.files[active_file].reviewed;
+                    let order = (active_file..model.files.len()).chain(0..active_file);
+                    let next = order.into_iter().find(|&file| !model.files[file].reviewed);
+                    let next = next.filter(|_| done).unwrap_or(active_file);
+                    keep_place = Some((model.files[next].path.clone(), 0));
+                    if model.files.iter().all(|file| file.reviewed) {
+                        notice = Some(" every file is reviewed ".to_string());
+                    }
+                    needs_render = true;
+                }
                 KeyCode::Char('y') => {
-                    notice = Some(if comments.is_empty() {
+                    notice = Some(if comments.written() == 0 {
                         " no comments to copy ".to_string()
                     } else {
                         let _ = write_osc52_copy(&comments.export());
@@ -1446,15 +1369,17 @@ fn run_loop(
                         match fetch() {
                             Ok(text) => {
                                 reload_notice = None;
-                                model = build_model(&text);
-                                apply_path_hint(&mut model, &context);
-                                comments.relocate(&model);
+                                *model = build_model(&text);
+                                apply_path_hint(model, &context);
+                                comments.relocate(model);
+                                comments.flag_reviewed(model);
                                 cursor = None;
+                                range_start = None;
                                 // Track the reloaded text so the next live-poll's
                                 // compare-before-rebuild sees it unchanged and skips
                                 // a redundant fetch+rebuild right after `r`.
                                 current_text = text;
-                                summaries = file_summaries(&model);
+                                summaries = file_summaries(model);
                                 file_count = model.files.len();
                                 offset = 0;
                                 h_offset = 0;
@@ -1468,7 +1393,7 @@ fn run_loop(
                                 // stale — refetch against the new files when blame is
                                 // on, else just drop it.
                                 blame_cache = if blame_on {
-                                    fetch_all_blame(&summaries, context.repo_root.as_deref())
+                                    fetch_all_blame(&summaries, &context)
                                 } else {
                                     HashMap::new()
                                 };
@@ -1570,13 +1495,17 @@ fn run_loop(
                 // Sidebar visibility toggle. (Tab/BackTab and `[`/`]` file
                 // navigation are handled by `scroll_offset` above.)
                 KeyCode::Char('s') => sidebar_visible = !sidebar_visible,
-                // Toggle the blame gutter (only for an unstaged working-tree
-                // diff). On first turn-on, fetch `git blame` for each file once
+                // Toggle the blame gutter. On first turn-on, fetch `git blame` for each file once
                 // and cache it; subsequent toggles reuse the cache.
-                KeyCode::Char('B') if blame_enabled => {
-                    blame_on = !blame_on;
+                KeyCode::Char('B') => {
+                    let obstacle = blame_obstacle(&context, eff_mode, wrap);
+                    if blame_on || obstacle.is_none() {
+                        blame_on = !blame_on;
+                    } else {
+                        notice = obstacle.map(str::to_string);
+                    }
                     if blame_on && blame_cache.is_empty() {
-                        blame_cache = fetch_all_blame(&summaries, context.repo_root.as_deref());
+                        blame_cache = fetch_all_blame(&summaries, &context);
                     }
                 }
                 // Toggle live auto-refresh. A no-op on sources that can never go
@@ -1596,9 +1525,11 @@ fn run_loop(
     }
 
     // Quitting mid-comment (Ctrl-C, a signal) keeps what was typed.
-    if let (Some(pos), Some(text)) = (cursor, comment_input) {
-        if !text.trim().is_empty() {
-            comments.set(&model, pos, &text);
+    let pos = cursor.filter(|_| !on_whole);
+    if let Some(text) = comment_input {
+        if !text.trim().is_empty() && (on_whole || pos.is_some()) {
+            let (start, end) = range_ends(range_start, pos);
+            comments.write(model, start, end, &text);
         }
     }
 
@@ -1612,6 +1543,103 @@ fn run_loop(
     }
     .save();
     Ok(())
+}
+
+/// How often to look for an agent's replies, and for one waiting.
+const AGENT_POLL: Duration = Duration::from_millis(250);
+
+/// Where a pull request's comments can go. `None` is the agent.
+const SEND_CHOICES: [(&str, Option<Verdict>); 4] = [
+    ("To your coding agent", None),
+    ("To GitHub as comments", Some(Verdict::Comment)),
+    ("To GitHub, and approve", Some(Verdict::Approve)),
+    (
+        "To GitHub, and request changes",
+        Some(Verdict::RequestChanges),
+    ),
+];
+
+/// Send the comments written so far to the agent. Without one waiting, they also
+/// go to the clipboard, ready to paste into any agent. Returns the message for
+/// the reviewer.
+fn send_to_agent(comments: &mut Comments, model: &DiffModel, waiting: bool) -> String {
+    if waiting {
+        let sent = comments.send(model);
+        return format!(" sent {} to your agent ", count_label(sent.len()));
+    }
+    let unread = comments.undelivered();
+    if unread.is_empty() {
+        return " no new comments to send ".to_string();
+    }
+    let _ = write_osc52_copy(&agent::for_agent(&unread));
+    let count = count_label(unread.len());
+    if !comments.is_saved() {
+        return format!(" copied {count} for your agent: paste them there ");
+    }
+    comments.send(model);
+    format!(" copied {count}: paste them to your agent, or tell it to run `revu ask` ")
+}
+
+/// Submit the comments to GitHub. They leave the review once GitHub has them.
+fn submit_review(
+    pr: &PullRequest,
+    verdict: Verdict,
+    comments: &mut Comments,
+    model: &DiffModel,
+) -> String {
+    let unread = comments.undelivered();
+    match github::submit(pr, verdict, &unread) {
+        Ok(()) => {
+            let ids: Vec<u64> = unread.iter().map(|comment| comment.id).collect();
+            comments.remove_ids(model, &ids);
+            let count = count_label(unread.len());
+            match verdict {
+                Verdict::Comment => format!(" submitted {count} to PR {} ", pr.number),
+                Verdict::Approve => format!(" approved PR {} with {count} ", pr.number),
+                Verdict::RequestChanges => {
+                    format!(" requested changes on PR {} with {count} ", pr.number)
+                }
+            }
+        }
+        Err(error) => {
+            let reason = printable(&format!("{error:#}"));
+            format!(" not submitted: {reason} ")
+        }
+    }
+}
+
+/// A range's first and last line. The cursor may have moved up from its start.
+fn range_ends(start: Option<LinePos>, pos: Option<LinePos>) -> (Option<LinePos>, Option<LinePos>) {
+    match (start, pos) {
+        (Some(start), Some(pos)) => (Some(start.min(pos)), Some(start.max(pos))),
+        _ => (None, pos),
+    }
+}
+
+/// The file at the top of the view and how far it is scrolled, to come back to
+/// after rows above it change.
+fn place_of(
+    model: &DiffModel,
+    file_starts: &[usize],
+    visual_rows: &VisualRows,
+    offset: usize,
+) -> Option<(String, usize)> {
+    let file = file_at_offset(file_starts, visual_rows.logical_at(offset).0);
+    let below = offset.checked_sub(visual_rows.visual_start(*file_starts.get(file)?))?;
+    Some((model.files.get(file)?.path.clone(), below))
+}
+
+/// Why the blame gutter cannot be shown, for the status bar.
+fn blame_obstacle(context: &ReviewContext, mode: LayoutMode, wrap: bool) -> Option<&'static str> {
+    if context.blame.is_none() {
+        Some(" no blame here: git has no commit or file for this side of the diff ")
+    } else if mode != LayoutMode::Stack {
+        Some(" blame needs the unified layout: press m ")
+    } else if wrap {
+        Some(" blame needs wrapping off: press w ")
+    } else {
+        None
+    }
 }
 
 /// The line of a row that the cursor stands on, given the side it prefers.
@@ -1709,8 +1737,8 @@ fn edit_input(input: &mut String, key: KeyCode, modifiers: KeyModifiers) {
 
 /// The comment prompt for the status line. Text too long for it loses its start,
 /// so the end being typed stays visible.
-fn comment_prompt(label: &str, text: &str, width: u16) -> String {
-    let prompt = format!(" Comment on {label} (Enter saves, Esc cancels): ");
+fn comment_prompt(action: &str, label: &str, text: &str, width: u16) -> String {
+    let prompt = format!(" {action} {label} (Enter saves, Esc cancels): ");
     let room = (width as usize).saturating_sub(prompt.len() + 1);
     let mut start = 0;
     while Span::raw(&text[start..]).width() > room {
@@ -1894,9 +1922,14 @@ struct ReviewFrame<'a> {
     notice: Option<String>,
     /// Most recent automatic/manual reload error, cleared on recovery.
     reload_notice: Option<String>,
-    /// The comment cursor: its row and the columns to reverse.
-    cursor: Option<(usize, Range<usize>)>,
+    /// The comment cursor: its rows and the columns to reverse in each.
+    cursor: Vec<(usize, Range<usize>)>,
     comment_count: usize,
+    reviewed_count: usize,
+    /// Whether an agent waits for this review.
+    agent_waiting: bool,
+    /// The highlighted choice of the open send menu.
+    send_menu: Option<usize>,
     /// Whether the blame gutter is shown (stack layout only).
     blame_on: bool,
     /// Per-file `git blame`, indexed by file then new-side line (0-based).
@@ -1978,7 +2011,7 @@ fn draw_review(frame: &mut Frame, v: &ReviewFrame) {
             }
         }
     }
-    if let Some((row, columns)) = &v.cursor {
+    for (row, columns) in &v.cursor {
         if on_screen.contains(row) {
             let line = &mut display_lines[row - logical_start];
             *line = reverse_columns(line, columns);
@@ -1997,6 +2030,22 @@ fn draw_review(frame: &mut Frame, v: &ReviewFrame) {
     frame.render_widget(paragraph, main);
 
     let max_off = v.total.saturating_sub(main.height as usize);
+    // The chip goes first, where a narrow pane cannot cut it off, but not in the
+    // way of a prompt.
+    let bar = if v.agent_waiting && v.search_status.is_none() {
+        let chip = " agent waiting: S sends ";
+        let width = chip.len() as u16;
+        let parts =
+            Layout::horizontal([Constraint::Length(width), Constraint::Min(0)]).split(chunks[1]);
+        let style = Style::default()
+            .fg(v.theme.status_fg)
+            .bg(v.theme.status_bg)
+            .add_modifier(Modifier::BOLD | Modifier::REVERSED);
+        frame.render_widget(Paragraph::new(chip).style(style), parts[0]);
+        parts[1]
+    } else {
+        chunks[1]
+    };
     if let Some(text) = status_notice(
         v.search_status.as_deref(),
         v.notice.as_deref(),
@@ -2007,7 +2056,7 @@ fn draw_review(frame: &mut Frame, v: &ReviewFrame) {
         frame.render_widget(
             Paragraph::new(Line::from(text.to_string()))
                 .style(Style::default().add_modifier(Modifier::BOLD)),
-            chunks[1],
+            bar,
         );
     } else {
         frame.render_widget(
@@ -2022,13 +2071,17 @@ fn draw_review(frame: &mut Frame, v: &ReviewFrame) {
                 v.live_on,
                 v.live_toggleable,
                 v.comment_count,
+                v.reviewed_count,
             ),
-            chunks[1],
+            bar,
         );
     }
 
     if v.show_help {
         render_help(frame, area, &v.theme.name, v.help_scroll);
+    }
+    if let Some(choice) = v.send_menu {
+        render_send_menu(frame, area, choice, v.comment_count);
     }
     if v.show_theme_selector {
         render_theme_selector(frame, area, v.catalog, v.theme_cursor, &v.theme.name);
@@ -2160,18 +2213,28 @@ fn write_osc52_copy(text: &str) -> std::io::Result<()> {
     out.flush()
 }
 
-/// Fetch `git blame` (working tree) for every file in `summaries`, keyed by file
+/// Where to run `git blame`, and at which revision (`None`: the working tree).
+fn blame_source(context: &ReviewContext) -> (GitAdapter, Option<&str>) {
+    let adapter = context.repo_root.as_deref().map(GitAdapter::at);
+    let side = match &context.blame {
+        Some(BlameSide::Commit(commit)) => Some(commit.as_str()),
+        Some(BlameSide::WorkingTree) | None => None,
+    };
+    (adapter.unwrap_or_default(), side)
+}
+
+/// Fetch `git blame` for every file in `summaries`, keyed by file
 /// index. A file whose blame fails (e.g. revu launched from a subdir) is simply
 /// omitted, so its gutter renders blank rather than wrong.
 fn fetch_all_blame(
     summaries: &[FileSummary],
-    repo_root: Option<&Path>,
+    context: &ReviewContext,
 ) -> HashMap<usize, Vec<crate::blame::BlameLine>> {
-    let adapter = repo_root.map_or_else(GitAdapter::new, GitAdapter::at);
+    let (adapter, side) = blame_source(context);
     let mut cache = HashMap::new();
     for (idx, summary) in summaries.iter().enumerate() {
         let path = path_from_bytes(&summary.path_bytes, &summary.path);
-        if let Ok(porcelain) = adapter.blame(None, &path) {
+        if let Ok(porcelain) = adapter.blame(side, &path) {
             cache.insert(idx, crate::blame::parse_blame(&porcelain));
         }
     }
@@ -2188,14 +2251,14 @@ fn refresh_blame_scoped(
     old_model: &DiffModel,
     new_model: &DiffModel,
     old_cache: &HashMap<usize, Vec<crate::blame::BlameLine>>,
-    repo_root: Option<&Path>,
+    context: &ReviewContext,
 ) -> HashMap<usize, Vec<crate::blame::BlameLine>> {
     let (mut cache, to_fetch) = plan_blame_reuse(old_model, new_model, old_cache);
-    let adapter = repo_root.map_or_else(GitAdapter::new, GitAdapter::at);
+    let (adapter, side) = blame_source(context);
     for idx in to_fetch {
         let file = &new_model.files[idx];
         let path = path_from_bytes(&file.path_bytes, &file.path);
-        if let Ok(porcelain) = adapter.blame(None, &path) {
+        if let Ok(porcelain) = adapter.blame(side, &path) {
             cache.insert(idx, crate::blame::parse_blame(&porcelain));
         }
     }
@@ -2497,7 +2560,7 @@ fn sidebar(
         let path_budget = inner_w.saturating_sub(counts.len() + 3).max(1);
         let path = format!(
             "{} {}",
-            s.status.letter(),
+            if s.reviewed { '✓' } else { s.status.letter() },
             truncate_path(&s.path, path_budget)
         );
         let pad = inner_w.saturating_sub(Span::raw(&path).width() + counts.len());
@@ -2540,6 +2603,7 @@ fn status_bar(
     live_on: bool,
     live_toggleable: bool,
     comment_count: usize,
+    reviewed_count: usize,
 ) -> Paragraph<'static> {
     let pct = if max_offset == 0 {
         100
@@ -2590,8 +2654,12 @@ fn status_bar(
         1 => "1 comment".to_string(),
         n => format!("{n} comments"),
     };
+    let reviewed = match reviewed_count {
+        0 => String::new(),
+        n => format!("  {n} reviewed"),
+    };
     let text = format!(
-        " file {pos}/{file_count}  {pct}%  [{toggles}]  {comments}  o fold  s sidebar  e edit  ? help "
+        " file {pos}/{file_count}{reviewed}  {pct}%  [{toggles}]  {comments}  o fold  s sidebar  e edit  ? help "
     );
     let base = Style::default()
         .fg(theme.status_fg)
@@ -2685,12 +2753,16 @@ const HELP: &[&str] = &[
     "  a   comment on a line   (then j/k move, Enter write)",
     "      Enter / x   edit / delete the comment on this line",
     "      Left / Right   old / new side in split layout",
-    "  y   copy all comments (OSC52); quitting prints them",
+    "      v   comment on several lines   (then j/k extend)",
+    "  A   comment on the change as a whole",
+    "  S   send the comments to your agent, or a PR review to GitHub",
+    "  y   copy all comments (OSC52); quitting sends or prints them",
+    "  R   mark the file reviewed (folds it) / not reviewed",
     "",
     "  e   open file in $EDITOR at this line",
     "  r   reload the diff from its source",
     "  L   toggle live auto-refresh",
-    "  B   blame gutter (working-tree diff)",
+    "  B   blame gutter (unified layout)",
     "  Ctrl-Z   suspend",
     "",
     "  click   select a file or a line / toggle a fold",
@@ -2733,6 +2805,31 @@ fn render_theme_selector(
     let block = Block::default()
         .borders(Borders::ALL)
         .title(" themes ")
+        .style(Style::default().fg(Color::White).bg(Color::Black));
+    frame.render_widget(Clear, popup);
+    frame.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+/// The menu for where a pull request's comments go.
+fn render_send_menu(frame: &mut Frame, area: Rect, choice: usize, comment_count: usize) {
+    let mut lines = vec![
+        Line::from(format!("  Send {}", count_label(comment_count))),
+        Line::from(""),
+    ];
+    for (index, (name, _)) in SEND_CHOICES.iter().enumerate() {
+        let style = if index == choice {
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        lines.push(Line::styled(format!("  {name}  "), style));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from("  j/k choose  Enter send  Esc cancel"));
+    let popup = centered_rect(40, lines.len() as u16 + 2, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" send review ")
         .style(Style::default().fg(Color::White).bg(Color::Black));
     frame.render_widget(Clear, popup);
     frame.render_widget(Paragraph::new(lines).block(block), popup);
@@ -2841,10 +2938,11 @@ index 5555555..6666666 100644
             status: FileStatus::Modified,
             additions: 0,
             deletions: 0,
+            reviewed: false,
         };
         let rooted = ReviewContext {
             repo_root: Some(PathBuf::from("/repo")),
-            editor_target: None,
+            ..ReviewContext::default()
         };
         assert_eq!(
             review_path(&rooted, &summary),
@@ -2854,6 +2952,7 @@ index 5555555..6666666 100644
         let direct = ReviewContext {
             repo_root: Some(PathBuf::from("/repo")),
             editor_target: Some(PathBuf::from("/tmp/right.rs")),
+            ..ReviewContext::default()
         };
         assert_eq!(
             review_path(&direct, &summary),
@@ -3009,8 +3108,11 @@ index 5555555..6666666 100644
             selection: None,
             notice: None,
             reload_notice: None,
-            cursor: None,
+            cursor: Vec::new(),
             comment_count: 0,
+            reviewed_count: 0,
+            agent_waiting: false,
+            send_menu: None,
             blame_on: false,
             blame_cache: &blame_empty,
             blame_keys: &blame_keys_empty,
@@ -3080,8 +3182,11 @@ index 5555555..6666666 100644
             selection: None,
             notice: None,
             reload_notice: None,
-            cursor: None,
+            cursor: Vec::new(),
             comment_count: 0,
+            reviewed_count: 0,
+            agent_waiting: false,
+            send_menu: None,
             blame_on: true,
             blame_cache: &blame_cache,
             blame_keys: &rendered.blame_keys,
@@ -3249,14 +3354,6 @@ index 5555555..6666666 100644
         );
         // With no hunks, `{`/`}` are not handled (return None).
         assert_eq!(scroll_offset(KeyCode::Char('}'), 0, 10, 100, fs, &[]), None);
-    }
-
-    #[test]
-    fn gh_pr_diff_args_builds_pr_diff_command() {
-        assert_eq!(
-            gh_pr_diff_args(123),
-            vec!["pr".to_string(), "diff".to_string(), "123".to_string()]
-        );
     }
 
     #[test]
@@ -3428,8 +3525,11 @@ index 5555555..6666666 100644
             selection: None,
             notice: None,
             reload_notice: None,
-            cursor: None,
+            cursor: Vec::new(),
             comment_count: 0,
+            reviewed_count: 0,
+            agent_waiting: false,
+            send_menu: None,
             blame_on: false,
             blame_cache: &blame_empty,
             blame_keys: &blame_keys_empty,
@@ -3447,44 +3547,6 @@ index 5555555..6666666 100644
             .unwrap();
 
         insta::assert_snapshot!(terminal.backend());
-    }
-
-    #[test]
-    fn split_targets_separates_revisions_from_paths() {
-        let split = |args: &[&str]| {
-            split_targets(
-                args.iter().map(|arg| arg.to_string()).collect(),
-                |arg| matches!(arg, "src" | "docs"),
-                |arg| matches!(arg, "main" | "v1" | "main...HEAD" | "docs"),
-                |arg| matches!(arg, "deleted.rs"),
-            )
-        };
-        let owned = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
-
-        assert_eq!(split(&[]).unwrap(), (owned(&[]), owned(&[])));
-        assert_eq!(
-            split(&["main...HEAD"]).unwrap(),
-            (owned(&["main...HEAD"]), owned(&[]))
-        );
-        assert_eq!(
-            split(&["main", "v1", "src"]).unwrap(),
-            (owned(&["main", "v1"]), owned(&["src"]))
-        );
-        // Both a directory and a branch: the path wins.
-        assert_eq!(split(&["docs"]).unwrap(), (owned(&[]), owned(&["docs"])));
-        assert_eq!(
-            split(&["deleted.rs"]).unwrap(),
-            (owned(&[]), owned(&["deleted.rs"]))
-        );
-        assert_eq!(
-            split(&["mian"]).unwrap_err().to_string(),
-            "`mian` is not a revision or a path in this repository"
-        );
-        // A revision cannot follow a path.
-        assert_eq!(
-            split(&["src", "main"]).unwrap_err().to_string(),
-            "`main` is not a revision or a path in this repository"
-        );
     }
 
     #[test]

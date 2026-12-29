@@ -9,7 +9,7 @@ use std::ops::Range;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::comments::{Comments, LinePos};
+use crate::comments::{Comment, Comments, LinePos};
 use crate::diff::{DiffLine, DiffModel, FileDiff, FileStatus, Hunk, LineKind};
 use crate::fold::{compute_hunk_folds, file_fold_id, is_expanded, is_generated, FoldId};
 use crate::highlight::{Highlighter, Paint};
@@ -112,6 +112,7 @@ pub struct FileSummary {
     pub status: FileStatus,
     pub additions: usize,
     pub deletions: usize,
+    pub reviewed: bool,
 }
 
 /// Per-file add/remove line counts for the sidebar. `additions` counts
@@ -139,6 +140,7 @@ pub fn file_summaries(model: &DiffModel) -> Vec<FileSummary> {
                 status: file.meta.status,
                 additions,
                 deletions,
+                reviewed: file.reviewed,
             }
         })
         .collect()
@@ -162,6 +164,15 @@ pub fn render_layout(
 ) -> RenderedDiff {
     let mut rendered = layout_rows(model, highlighter, theme, opts, folds, width, Paint::Plain);
     rendered.insert_comments(comments, theme, width);
+    // Comments on the change as a whole go above everything.
+    let mut whole: Vec<Line<'static>> = comments
+        .whole()
+        .flat_map(|comment| thread_rows(comment, "", theme, width))
+        .collect();
+    if !whole.is_empty() {
+        whole.push(Line::from(""));
+        rendered.prepend(whole);
+    }
     rendered
 }
 
@@ -275,7 +286,7 @@ fn file_rows(
 /// bars, and blame keys — down by the header height so `{`/`}`/`Tab` navigation
 /// and the blame gutter stay aligned with the rows they point at.
 fn prepend_commit_header(rendered: &mut RenderedDiff, preamble: &[String], theme: &Theme) {
-    let mut header: Vec<Line<'static>> = preamble
+    let header: Vec<Line<'static>> = preamble
         .iter()
         .enumerate()
         .map(|(i, raw)| {
@@ -289,13 +300,18 @@ fn prepend_commit_header(rendered: &mut RenderedDiff, preamble: &[String], theme
             Line::styled(raw.clone(), Style::default().fg(color))
         })
         .collect();
-    let shift = header.len();
-    header.append(&mut rendered.lines);
-    rendered.lines = header;
-    rendered.move_rows(|row| row + shift);
+    rendered.prepend(header);
 }
 
 impl RenderedDiff {
+    /// Put rows above everything.
+    fn prepend(&mut self, mut rows: Vec<Line<'static>>) {
+        let shift = rows.len();
+        rows.append(&mut self.lines);
+        self.lines = rows;
+        self.move_rows(|row| row + shift);
+    }
+
     /// Renumber every row index after rows were inserted.
     fn move_rows(&mut self, moved: impl Fn(usize) -> usize) {
         for row in self.file_starts.iter_mut().chain(&mut self.hunk_starts) {
@@ -351,22 +367,39 @@ pub fn comment_rows(
     theme: &Theme,
     width: u16,
 ) -> Vec<Line<'static>> {
-    const INDENT: &str = "    ┃ ";
-    let text_width = (width as usize).saturating_sub(30).clamp(20, 100);
-    let style = Style::default()
-        .fg(theme.file_header)
-        .add_modifier(Modifier::BOLD);
     let on_removed = line.removed.into_iter().flat_map(|pos| comments.at(pos));
     let on_removed = on_removed.map(|comment| ("on the removed line: ", comment));
     let on_line = comments.at(line.pos).map(|comment| ("", comment));
     on_removed
         .chain(on_line)
-        .flat_map(|(side, comment)| {
-            let state = if comment.outdated { "outdated: " } else { "" };
-            wrap_words(&format!("{state}{side}{}", comment.text), text_width)
-        })
-        .map(|text| Line::styled(format!("{INDENT}{text}"), style))
+        .flat_map(|(side, comment)| thread_rows(comment, side, theme, width))
         .collect()
+}
+
+/// One comment with its replies. The agent's words have their own color.
+fn thread_rows(comment: &Comment, side: &str, theme: &Theme, width: u16) -> Vec<Line<'static>> {
+    const INDENT: &str = "    ┃ ";
+    let text_width = (width as usize).saturating_sub(30).clamp(20, 100);
+    let state = if comment.outdated { "outdated: " } else { "" };
+    let author = if comment.from_agent { "agent: " } else { "" };
+    let first = format!("{state}{side}{author}{}", comment.text);
+    let mut texts = vec![(comment.from_agent, first)];
+    for reply in &comment.replies {
+        let author = if reply.from_agent { "agent" } else { "you" };
+        texts.push((reply.from_agent, format!("{author}: {}", reply.text)));
+    }
+    let rows = texts.iter().flat_map(|(from_agent, text)| {
+        let color = if *from_agent {
+            theme.moved_add
+        } else {
+            theme.file_header
+        };
+        let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+        wrap_words(text, text_width)
+            .into_iter()
+            .map(move |text| Line::styled(format!("{INDENT}{text}"), style))
+    });
+    rows.collect()
 }
 
 /// Break `text` into lines at most `width` columns wide, at spaces where it can.
@@ -710,23 +743,27 @@ fn file_collapse_bar(
     folds: &HashSet<FoldId>,
     theme: &Theme,
 ) -> bool {
-    if !is_generated(&file.path) {
+    let why = if file.reviewed {
+        "reviewed"
+    } else if is_generated(&file.path) {
+        "generated"
+    } else {
         return false;
-    }
+    };
     let id = file_fold_id(file_idx);
     let hidden: usize = file.hunks.iter().map(|h| h.lines.len()).sum();
     fold_bars.push((out.len(), id));
     let expanded = is_expanded(folds, id);
-    out.push(file_fold_bar_line(hidden, expanded, theme));
+    out.push(file_fold_bar_line(hidden, why, expanded, theme));
     !expanded
 }
 
 /// The whole-file fold bar for a generated file: collapsed (`▼`) hides the whole
 /// diff body behind a one-line summary; expanded (`▲`) gives re-collapse a row to
 /// target. Drawn like a normal fold bar so it reads as the same chrome.
-fn file_fold_bar_line(hidden: usize, expanded: bool, theme: &Theme) -> Line<'static> {
+fn file_fold_bar_line(hidden: usize, why: &str, expanded: bool, theme: &Theme) -> Line<'static> {
     let arrow = if expanded { '▲' } else { '▼' };
-    let text = format!("  {arrow} {hidden} lines hidden (generated)");
+    let text = format!("  {arrow} {hidden} lines hidden ({why})");
     Line::from(Span::styled(
         text,
         Style::default()
@@ -2719,13 +2756,14 @@ index 0000000..1111111
         let folds = HashSet::new();
         let mut comments = Comments::default();
         for (file, line, text) in [(0, 1, "why?"), (0, 2, "and why?"), (1, 1, "really?")] {
-            comments.set(
+            comments.write(
                 &model,
-                LinePos {
+                None,
+                Some(LinePos {
                     file,
                     hunk: 0,
                     line,
-                },
+                }),
                 text,
             );
         }
@@ -2798,8 +2836,8 @@ index 0000000..1111111
             hunk: 0,
             line,
         };
-        comments.set(&model, pos(0, 1), "about old");
-        comments.set(&model, pos(0, 2), "about new1");
+        comments.write(&model, None, Some(pos(0, 1)), "about old");
+        comments.write(&model, None, Some(pos(0, 2)), "about new1");
         for mode in [LayoutMode::Stack, LayoutMode::Split, LayoutMode::Vertical] {
             let opts = RenderOptions {
                 mode,

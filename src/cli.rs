@@ -11,9 +11,64 @@ use crate::config::ConfigOverrides;
 
 #[derive(Parser)]
 #[command(name = "revu", version, about = "Terminal diff/review tool")]
+#[command(
+    after_help = "Without a command, revu reviews your uncommitted changes. If there are \
+none, it reviews what your branch adds to the default branch, else the last commit."
+)]
 pub struct Cli {
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
+}
+
+/// What `revu diff` and `revu ask` compare.
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiffArgs {
+    /// Show only staged changes (alias: --cached)
+    #[arg(long, visible_alias = "cached")]
+    pub staged: bool,
+
+    /// Omit untracked files from the working-tree review
+    #[arg(long)]
+    pub exclude_untracked: bool,
+
+    /// Review a GitHub pull request by number, via your already-authenticated
+    /// `gh`; revu makes no network call itself. Ignores the other arguments.
+    #[arg(long, value_name = "N")]
+    pub pr: Option<u64>,
+
+    /// Revisions to compare (`main`, `main...HEAD`, `v1 v2`), then paths to
+    /// limit the review to. Exactly two existing paths are diffed against
+    /// each other. A name that is both a path and a revision is a path.
+    pub targets: Vec<String>,
+
+    /// Paths to limit the review to, never read as revisions
+    #[arg(last = true)]
+    pub paths: Vec<String>,
+}
+
+impl DiffArgs {
+    /// The command line that means the same, or nothing when all is default.
+    pub fn to_args(&self) -> Vec<String> {
+        if *self == Self::default() {
+            return Vec::new();
+        }
+        let mut args = vec!["diff".to_string()];
+        if self.staged {
+            args.push("--staged".into());
+        }
+        if self.exclude_untracked {
+            args.push("--exclude-untracked".into());
+        }
+        if let Some(number) = self.pr {
+            args.extend(["--pr".into(), number.to_string()]);
+        }
+        args.extend(self.targets.iter().cloned());
+        if !self.paths.is_empty() {
+            args.push("--".into());
+            args.extend(self.paths.iter().cloned());
+        }
+        args
+    }
 }
 
 /// Display flags shared by every subcommand that renders a diff interactively.
@@ -100,32 +155,54 @@ fn flag_pair(yes: bool, no: bool) -> Option<bool> {
 pub enum Command {
     /// Review the working tree, the index, or the changes between revisions
     Diff {
-        /// Show only staged changes (alias: --cached)
-        #[arg(long, visible_alias = "cached")]
-        staged: bool,
-
-        /// Omit untracked files from the working-tree review
-        #[arg(long)]
-        exclude_untracked: bool,
-
-        /// Review a GitHub pull request by number, via `gh pr diff <n>`. revu
-        /// makes no network call itself — the fetch is delegated to your
-        /// already-authenticated `gh`. Ignores the working tree and other flags.
-        #[arg(long, value_name = "N")]
-        pr: Option<u64>,
-
+        #[command(flatten)]
+        what: DiffArgs,
         #[command(flatten)]
         display: DisplayFlags,
-
-        /// Revisions to compare (`main`, `main...HEAD`, `v1 v2`), then paths to
-        /// limit the review to. Exactly two existing paths are diffed against
-        /// each other. A name that is both a path and a revision is a path.
-        targets: Vec<String>,
-
-        /// Paths to limit the review to, never read as revisions
-        #[arg(last = true)]
-        paths: Vec<String>,
     },
+
+    /// Review a GitHub pull request, via your `gh` CLI
+    Pr {
+        /// Its number (default: the current branch's pull request)
+        number: Option<u64>,
+        #[command(flatten)]
+        display: DisplayFlags,
+    },
+
+    /// For a coding agent: open a review for the user and wait for their comments
+    ///
+    /// Without arguments, uses the review that is open, else opens the same
+    /// changes as plain `revu`. Prints comments that were already sent at once.
+    Ask {
+        /// Do not open a window: wait for the user to run revu
+        #[arg(long)]
+        wait: bool,
+        #[command(flatten)]
+        what: DiffArgs,
+    },
+
+    /// For a coding agent: answer a comment
+    Reply {
+        /// The number `revu ask` printed
+        id: u64,
+        /// The answer; read from stdin when left out
+        text: Vec<String>,
+    },
+
+    /// For a coding agent: explain a changed line to the reviewer
+    Note {
+        /// The line, by its number in the new version of the file
+        #[arg(value_name = "PATH:LINE")]
+        place: String,
+        /// The note; read from stdin when left out
+        text: Vec<String>,
+    },
+
+    /// Print the saved comments with their replies
+    Comments,
+
+    /// Teach your coding agents to use revu, by installing a skill for them
+    Setup,
 
     /// Review a commit (defaults to HEAD)
     Show {
@@ -190,14 +267,14 @@ mod tests {
     #[test]
     fn parses_diff_pr_number() {
         let cli = Cli::parse_from(["revu", "diff", "--pr", "123"]);
-        match cli.command {
-            Command::Diff { pr, .. } => assert_eq!(pr, Some(123)),
+        match cli.command.unwrap() {
+            Command::Diff { what, .. } => assert_eq!(what.pr, Some(123)),
             _ => panic!("expected Diff"),
         }
         // Absent by default.
         let cli = Cli::parse_from(["revu", "diff"]);
-        match cli.command {
-            Command::Diff { pr, .. } => assert!(pr.is_none()),
+        match cli.command.unwrap() {
+            Command::Diff { what, .. } => assert!(what.pr.is_none()),
             _ => panic!("expected Diff"),
         }
     }
@@ -205,7 +282,7 @@ mod tests {
     #[test]
     fn comments_file_reaches_the_overrides() {
         let cli = Cli::parse_from(["revu", "show", "--comments", "review.txt"]);
-        match cli.command {
+        match cli.command.unwrap() {
             Command::Show { display, .. } => {
                 let file = display.into_overrides().comments;
                 assert_eq!(file, Some(PathBuf::from("review.txt")));
@@ -217,7 +294,7 @@ mod tests {
     #[test]
     fn parses_difftool_with_path() {
         let cli = Cli::parse_from(["revu", "difftool", "LOCAL", "REMOTE", "src/x.rs"]);
-        match cli.command {
+        match cli.command.unwrap() {
             Command::Difftool {
                 left, right, path, ..
             } => {
@@ -232,7 +309,7 @@ mod tests {
     #[test]
     fn parses_difftool_path_optional() {
         let cli = Cli::parse_from(["revu", "difftool", "LOCAL", "REMOTE"]);
-        match cli.command {
+        match cli.command.unwrap() {
             Command::Difftool {
                 left, right, path, ..
             } => {
@@ -255,7 +332,7 @@ mod tests {
             "split",
             "--no-line-numbers",
         ]);
-        match cli.command {
+        match cli.command.unwrap() {
             Command::Show { reff, display } => {
                 assert_eq!(reff.as_deref(), Some("HEAD"));
                 let ov = display.into_overrides();
@@ -271,7 +348,7 @@ mod tests {
     fn live_flags_resolve_to_override() {
         // --no-live -> Some(false).
         let cli = Cli::parse_from(["revu", "diff", "--no-live"]);
-        match cli.command {
+        match cli.command.unwrap() {
             Command::Diff { display, .. } => {
                 assert_eq!(display.into_overrides().live, Some(false));
             }
@@ -279,7 +356,7 @@ mod tests {
         }
         // --live -> Some(true).
         let cli = Cli::parse_from(["revu", "diff", "--live"]);
-        match cli.command {
+        match cli.command.unwrap() {
             Command::Diff { display, .. } => {
                 assert_eq!(display.into_overrides().live, Some(true));
             }
@@ -287,7 +364,7 @@ mod tests {
         }
         // Neither -> None (defer to config).
         let cli = Cli::parse_from(["revu", "diff"]);
-        match cli.command {
+        match cli.command.unwrap() {
             Command::Diff { display, .. } => assert_eq!(display.into_overrides().live, None),
             _ => panic!("expected Diff"),
         }
@@ -298,10 +375,10 @@ mod tests {
         // Bare `revu pager` (how git invokes it) must still parse.
         assert!(matches!(
             Cli::parse_from(["revu", "pager"]).command,
-            Command::Pager { .. }
+            Some(Command::Pager { .. })
         ));
         let cli = Cli::parse_from(["revu", "pager", "--theme", "nord"]);
-        match cli.command {
+        match cli.command.unwrap() {
             Command::Pager { display } => {
                 assert_eq!(display.into_overrides().theme.as_deref(), Some("nord"));
             }
@@ -312,11 +389,28 @@ mod tests {
     #[test]
     fn diff_keeps_arguments_after_the_separator_as_paths() {
         let cli = Cli::try_parse_from(["revu", "diff", "main", "src", "--", "main"]).unwrap();
-        let Command::Diff { targets, paths, .. } = cli.command else {
+        let Some(Command::Diff { what, .. }) = cli.command else {
             panic!("parsed a different subcommand");
         };
-        assert_eq!(targets, ["main", "src"]);
-        assert_eq!(paths, ["main"]);
+        assert_eq!(what.targets, ["main", "src"]);
+        assert_eq!(what.paths, ["main"]);
+    }
+
+    #[test]
+    fn diff_arguments_survive_being_written_out_again() {
+        for args in [
+            vec!["diff", "--staged", "--exclude-untracked"],
+            vec!["diff", "main...HEAD", "src", "--", "main"],
+            vec!["diff", "--pr", "12"],
+        ] {
+            let argv = std::iter::once("revu").chain(args.iter().copied());
+            let Some(Command::Diff { what, .. }) = Cli::parse_from(argv).command else {
+                panic!("parsed a different subcommand");
+            };
+            assert_eq!(what.to_args(), args);
+        }
+        assert!(DiffArgs::default().to_args().is_empty());
+        assert!(Cli::parse_from(["revu"]).command.is_none());
     }
 
     #[test]

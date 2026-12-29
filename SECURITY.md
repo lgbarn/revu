@@ -27,9 +27,10 @@ window to investigate and ship a fix before any public disclosure.
 ## Scope and threat model
 
 revu is a local command-line tool. Its Rust code contains no network client and
-collects **no telemetry**. The optional `--pr` flow delegates fetching to the
-user-installed `gh` CLI, which may use the network under the user's existing
-authentication.
+collects **no telemetry**. The optional pull request flow delegates fetching a
+diff, and submitting a review when the user chooses to, to the user-installed `gh`
+CLI, which may use the network under the user's existing authentication.
+Comments are saved in the git directory (`.git/revu/`) and are not encrypted.
 The security-relevant surfaces are:
 
 - **Parsing untrusted diff/patch input** (`revu patch`, piped `pager` input, two
@@ -38,9 +39,10 @@ The security-relevant surfaces are:
 - **Writing diff text to the terminal.** Exported comments quote paths and lines
   from the diff, with control characters removed. An escape sequence in a diff
   that reaches the terminal is a valid report.
-- **Invoking external programs** — `git`, `$EDITOR`/`$VISUAL`, and
-  `$PAGER`/`$REVU_TEXT_PAGER`. revu builds these as argument vectors (never a
-  shell string) and separates user-supplied paths with `--`. A path that escapes
+- **Invoking external programs** — `git`, `gh`, `$EDITOR`/`$VISUAL`,
+  `$PAGER`/`$REVU_TEXT_PAGER`, and for `revu ask` the terminal that opens the
+  review (`tmux`, `zellij`, `kitten`, `wezterm`, `osascript`, `open`). revu builds these as argument vectors (never a
+  shell string; Mac terminals get a script file with every argument quoted) and separates user-supplied paths with `--`. A path that escapes
   argument boundaries or reaches a shell is a valid report.
 - **Reading repo-local configuration** (`.revu/config.toml`) from a possibly
   untrusted cloned repository. Config is data only; any path that turns config

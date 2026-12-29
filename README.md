@@ -8,8 +8,8 @@ A fast, memory-safe **terminal diff and code-review tool** in Rust, shipped as a
 single static binary with no runtime.
 
 ```sh
-revu diff            # review your working-tree changes
-git show | less?     # no — point git's pager at revu instead (see below)
+revu           # review what you changed, comment on lines
+revu setup     # once: your coding agent can now ask you for a review with /revu
 ```
 
 ## Why revu
@@ -44,10 +44,16 @@ trust:
   keyboard or click a file.
 - **Fast on large diffs**: only the files on screen are highlighted, and live
   refresh runs in the background.
-- **Line comments**: leave notes on lines as you read and get them back as plain
-  text for a person or a coding agent (see [Comments](#comments)).
+- **Works with coding agents**: your agent opens the review, waits for your
+  comments, acts on them, and answers next to them
+  (see [Reviewing with a coding agent](#reviewing-with-a-coding-agent)).
+- **Comments** on a line, a range, or the whole change, kept between sessions
+  (see [Comments](#comments)).
+- **Reviewed marks**: `R` folds a file away until it changes again.
+- **Pull requests**: `revu pr` reviews one, and `S` submits your comments, an
+  approval, or a request for changes, through your `gh`.
 - **Search, blame, and reload**: in-diff search (`/`), an optional `git blame`
-  gutter (`B`, working-tree diffs), and reload-from-source (`r`).
+  gutter (`B`, unified layout), and reload-from-source (`r`).
 - **12 built-in themes** + custom TOML themes + automatic light/dark detection,
   switchable live from a theme picker.
 - **Configurable** via `~/.config/revu/config.toml` and a repo-local
@@ -84,14 +90,16 @@ cargo install --git https://github.com/lgbarn/revu
 ## Usage
 
 ```sh
-revu diff                     # working-tree changes
+revu                          # uncommitted changes, else this branch, else HEAD
+revu diff                     # unstaged and untracked changes
 revu diff --staged            # only staged changes
 revu diff main                # working tree against a branch
 revu diff main...HEAD         # what this branch changed, as in a pull request
 revu diff v1.0 v1.1           # between two revisions
 revu diff -- src/             # scope to a path
 revu diff old.txt new.txt     # compare two arbitrary files
-revu diff --pr 123            # review GitHub PR #123 (via your gh CLI)
+revu pr                       # this branch's GitHub PR (via your gh CLI)
+revu pr 123                   # GitHub PR #123
 revu show                     # review HEAD
 revu show <commit>            # review a specific commit
 revu stash show               # review the latest stash
@@ -111,15 +119,50 @@ git config --global core.pager "revu pager"
 
 `revu difftool <local> <remote>` is also wired for `git difftool`.
 
+### Reviewing with a coding agent
+
+Run `revu setup` once. It installs a skill for Claude Code, Codex, and other
+agents that read `~/.agents/skills`. Then, in a new agent session:
+
+1. Type `/revu` (Codex: `$revu`), or ask to review the changes. revu opens next
+   to the agent, in a pane of tmux, Zellij, kitty (with remote control on),
+   WezTerm, iTerm2, or Ghostty 1.3+, else in a Terminal window on a Mac.
+2. Comment on lines and press `S`, or `q` to send and quit. The agent gets your
+   comments at once; there is nothing to copy.
+3. The agent makes the changes. If revu is still open, the diff updates and the
+   agent's answers appear under your comments. Reply with `Enter`, or press `q`.
+
+You can also start from your side: run `revu`, comment, quit, and tell the agent
+to run `revu ask`. That works without `revu setup` and with any agent that can run
+a command, because `revu ask` prints what to do next. With no agent waiting, `S`
+also copies the comments, ready to paste.
+
+What the agent runs:
+
+| Command | Action |
+| --- | --- |
+| `revu ask [DIFF]` | open the review if needed, wait, and print the comments |
+| `revu ask --wait [DIFF]` | the same, but wait for you to open it |
+| `revu reply <N> <TEXT>` | answer comment `N` |
+| `revu note <PATH>:<LINE> <TEXT>` | explain a changed line to you |
+| `revu comments` | print every comment and answer |
+
+`DIFF` is what `revu diff` takes, such as `main...HEAD` or `--pr 12`. The text can
+also come from stdin. There is no server: both sides read and write
+`.git/revu/reviews.json`. An agent in a sandbox has to run revu outside of it, to
+write there and to open a window.
+
 ### Comments
 
 Press `a` to put a cursor on the first change in view (or click a line), move it
 with `j` / `k`, and press `Enter` to write a comment. It appears below its line.
-`Enter` on a commented line edits it, `x` deletes it, and `Esc` puts the cursor
-away. In the split layout, `Left` / `Right` choose the old or new side.
+`v` starts a range of lines instead, and `A` comments on the change as a whole.
+`Enter` on a commented line edits the comment, or replies once an agent has read
+it. `x` deletes it with its replies, and `Esc` puts the cursor away. In the split
+layout, `Left` / `Right` choose the old or new side.
 
-Quitting prints your comments, `y` copies them to the clipboard at any time, and
-`--comments <FILE>` saves them to a file on exit instead of printing them:
+Quitting prints your new comments, `y` copies all of them to the clipboard at any
+time, and `--comments <FILE>` saves the new ones to a file on exit instead:
 
 ```text
 src/app.rs:42
@@ -131,15 +174,22 @@ src/app.rs:57 (removed line)
 Why was this check dropped?
 ```
 
-To have a coding agent act on a review, run
-`revu diff --comments /tmp/review.txt` and point the agent at that file.
-
 - A comment follows its line through a refresh. If the line is changed or gone,
   the comment moves to the nearest line left, marked outdated, and the export
   says `no longer in the diff`.
+- Comments are kept in the git directory, separately for uncommitted changes, each
+  range, each commit, and each PR. One goes away when the agent has answered it and
+  you quit, or when you review again after its change was committed or undone.
+- Comments on a stash, a patch file, two arbitrary files, or a piped diff last for
+  one session.
 - A comment on a line that is folded away is hidden with it, but still exported.
-- Comments last for one session. revu never sends them anywhere, and does not
-  submit GitHub reviews.
+
+### Pull requests
+
+`revu pr` opens the current branch's PR. Press `S` to choose where your comments
+go: to your agent, or to GitHub as plain comments, with an approval, or with a
+request for changes. Nothing is posted until you choose. If the PR got new commits
+since you opened it, revu refuses; press `r` to load them.
 
 ### Options
 
@@ -153,15 +203,15 @@ Global (work anywhere):
 | `-h`, `--help` | Print help for revu or a subcommand |
 | `-V`, `--version` | Print the version and exit |
 
-`diff` additionally accepts:
+`diff` and `ask` additionally accept:
 
 | Flag | Description |
 | --- | --- |
 | `--staged` (alias `--cached`) | Review only staged changes |
 | `--exclude-untracked` | Omit untracked files from the working-tree review |
-| `--pr <N>` | Review GitHub PR `<N>` via `gh pr diff` (no in-process network; needs the `gh` CLI) |
+| `--pr <N>` | The same as `revu pr <N>` (no in-process network; needs the `gh` CLI) |
 
-Display flags — override the config file, and are accepted by `diff`, `show`,
+Display flags — override the config file, and are accepted by `diff`, `pr`, `show`,
 `stash show`, `difftool`, `pager`, and `patch`:
 
 | Flag | Description |
@@ -172,7 +222,7 @@ Display flags — override the config file, and are accepted by `diff`, `show`,
 | `--wrap` / `--no-wrap` | Wrap / truncate long lines |
 | `--hunk-headers` / `--no-hunk-headers` | Show / hide `@@` hunk headers |
 | `--live` / `--no-live` | Enable / disable automatic refresh for reloadable sources |
-| `--comments <FILE>` | Save line comments to `<FILE>` on exit, replacing its contents (empty when there are none) |
+| `--comments <FILE>` | Save new comments to `<FILE>` on exit, replacing its contents (empty when there are none) |
 
 Each display flag except `--comments` mirrors a key in `config.toml` (see [Configuration](#configuration));
 the CLI flag wins when both are set.
@@ -189,9 +239,11 @@ the CLI flag wins when both are set.
 | `n` | line numbers | `t` | theme picker |
 | `w` | line wrap | `e` | open file in `$EDITOR` |
 | `H` | hunk headers | `r` | reload diff from source |
-| `c` | collapse all context | `B` | blame gutter (working-tree diff) |
+| `c` | collapse all context | `B` | blame gutter (unified layout) |
 | `L` | toggle live refresh | `y` | copy all comments (OSC52) |
 | `a` | comment on a line | `x` | delete the comment at the cursor |
+| `v` | comment on a range of lines | `A` | comment on the whole change |
+| `S` | send comments (agent or GitHub) | `R` | mark the file reviewed / not |
 | `o` / `Enter` | toggle first fold on screen | `O` / `C` | expand / collapse all folds |
 | mouse wheel | scroll | drag | select lines; release copies (OSC52) |
 | click a file | jump to it | click a fold | toggle it |
