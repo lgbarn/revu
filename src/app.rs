@@ -11,6 +11,7 @@ use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
+use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
     MouseButton, MouseEventKind,
@@ -524,11 +525,15 @@ fn init_review_terminal() -> DefaultTerminal {
     terminal
 }
 
-/// Leave the review UI: disable mouse capture, then restore the normal screen
-/// and cooked mode, handing the terminal back clean to the shell, `$EDITOR`, or
+/// Leave the review UI: disable mouse capture, show the cursor, then restore the
+/// normal screen and cooked mode, handing the terminal back clean to the shell, `$EDITOR`, or
 /// the exiting process. Mirrors [`init_review_terminal`].
+///
+/// ratatui only shows the cursor when its `Terminal` is dropped. That is too late
+/// for an editor or a Ctrl-Z, and never happens when a signal ends the process.
 fn restore_review_terminal() {
     let _ = write_mouse_disable(std::io::stdout());
+    let _ = execute!(std::io::stdout(), Show);
     ratatui::restore();
 }
 

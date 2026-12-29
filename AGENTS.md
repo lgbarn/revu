@@ -43,7 +43,9 @@ revu is a single Rust binary: a terminal diff/review tool. Data flows
 
 Modules keep their tests in an inline `#[cfg(test)]` block; `render.rs`/`app.rs` also have
 insta snapshot tests in `src/snapshots/`. `tests/supply_chain.rs` fails CI if a
-network/telemetry crate enters the dependency tree.
+network/telemetry crate enters the dependency tree. `tests/terminal.rs` runs the real
+binary in a pseudo-terminal; add a test there when you change a key, a mouse action, or a
+command in `app.rs`, `pager.rs`, or `main.rs`.
 
 ## Development
 
@@ -61,8 +63,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 just audit    # cargo-deny + cargo-audit; skips a tool that is not installed
 ```
 
-CI runs on Linux only, so check macOS-specific code (terminal input in `app.rs`) by
-hand. `CONTRIBUTING.md` lists the terminal behavior to verify manually.
+CI runs the tests on Linux and macOS; the other checks run on Linux only.
+`CONTRIBUTING.md` lists the terminal behavior to verify manually.
 
 New dependencies need a written justification (see the rationale comments in
 `Cargo.toml`); a CI job enforces a hard transitive-crate budget.

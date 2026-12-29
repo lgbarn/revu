@@ -71,3 +71,12 @@ rustix = { version = "0.38", features = ["fs"] }
 [dev-dependencies]
 # insta: snapshot testing of rendered terminal buffers.
 insta = "1"
+# vt100: turns the bytes revu writes to a terminal into a screen of text, so
+# tests/terminal.rs can assert on what a user would see. 0.15 because later
+# releases need a newer unicode-width than ratatui 0.29 allows.
+vt100 = "0.15"
+
+# tests/terminal.rs opens a pseudo-terminal per test. This only enables features
+# on the rustix copy already in the tree; a dedicated pty crate would add 13.
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "0.38", features = ["fs", "process", "pty", "stdio", "termios"] }
