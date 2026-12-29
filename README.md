@@ -78,6 +78,13 @@ Download the archive for your platform from the
 Linux (x86_64, aarch64) and macOS (Intel, Apple Silicon) — unpack it, and put
 `revu` on your `PATH`.
 
+For every release after 0.5.2, each archive comes with a signed record of the commit and the
+workflow that built it. The [GitHub CLI](https://cli.github.com) checks it:
+
+```sh
+gh attestation verify revu-*.tar.gz --repo lgbarn/revu
+```
+
 ### From source
 
 ```sh
@@ -317,9 +324,9 @@ and PRs welcome. See [CHANGELOG.md](CHANGELOG.md) for the release history and
 Pushing a `v*` tag triggers the release workflow, which:
 
 1. runs every CI check on the tagged commit and stops there if one fails,
-2. creates the GitHub Release, with this version's section of `CHANGELOG.md` as
-   the notes,
-3. builds and uploads static binaries for all four targets, and
+2. builds static binaries for all four targets,
+3. signs a record of where they were built, and publishes the GitHub Release with
+   all of them at once and this version's section of `CHANGELOG.md` as the notes, and
 4. regenerates the Homebrew formula (from `packaging/homebrew/revu.rb`) with the
    new version + checksums and pushes it to the tap — so `brew upgrade` just
    works, no manual formula edits.
@@ -335,13 +342,21 @@ cross-repo token once:
 
 1. Create a fine-grained PAT with **Contents: read and write** scoped to
    `lgbarn/homebrew-tap`.
-2. Store it as an Actions secret in this repo:
+2. In this repo's settings, under **Environments**, open or create `homebrew` and
+   let only tags that match `v*` deploy to it. No other branch or tag can then
+   read its secrets.
+3. Store the token in that environment, not as a repository secret:
    ```sh
-   gh secret set HOMEBREW_TAP_TOKEN --repo lgbarn/revu
+   gh secret set HOMEBREW_TAP_TOKEN --env homebrew --repo lgbarn/revu
    ```
 
 Without the secret the release still publishes binaries; only the tap update is
 skipped (with a warning).
+
+If a release fails halfway, re-run its failed jobs: nothing is public until every
+binary is there. A published release is final, so a mistake in one needs a new
+version. A weekly workflow checks the dependencies for new vulnerabilities and
+opens an issue when it finds one.
 
 ## License
 

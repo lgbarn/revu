@@ -18,8 +18,8 @@ use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::time::Duration;
 
+use crate::tui::style::Color;
 use anyhow::{anyhow, bail, Result};
-use ratatui::style::Color;
 
 use crate::config::Config;
 

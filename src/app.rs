@@ -11,18 +11,18 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context, Result};
-use ratatui::crossterm::cursor::Show;
-use ratatui::crossterm::event::{
+use crate::tui::crossterm::cursor::Show;
+use crate::tui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
-use ratatui::crossterm::execute;
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
-use ratatui::{DefaultTerminal, Frame};
+use crate::tui::crossterm::execute;
+use crate::tui::layout::{Constraint, Layout, Rect};
+use crate::tui::style::{Color, Modifier, Style};
+use crate::tui::text::{Line, Span};
+use crate::tui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use crate::tui::{DefaultTerminal, Frame};
+use anyhow::{anyhow, bail, Context, Result};
 
 use crate::agent;
 use crate::comments::{self, count_label, printable, Anchor, Comment, Comments, LinePos};
@@ -358,7 +358,7 @@ fn wait_for_input(timeout: Duration) -> Result<Input> {
     // It may hold more than one event from its last read.
     #[cfg(unix)]
     let timeout = {
-        use rustix::event::{poll, PollFd, PollFlags};
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
 
         let stdin = std::io::stdin();
         let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
@@ -367,7 +367,7 @@ fn wait_for_input(timeout: Duration) -> Result<Input> {
                 || (!flags.is_empty() && !stdin.is_terminal())
         };
         // Look, without waiting, before crossterm does.
-        let _ = poll(&mut fds, 0);
+        let _ = poll(&mut fds, Some(&Timespec::default()));
         if closed(fds[0].revents()) {
             return Ok(Input::Closed);
         }
@@ -375,7 +375,7 @@ fn wait_for_input(timeout: Duration) -> Result<Input> {
             return Ok(Input::Ready);
         }
         // A resize or another signal interrupts this, which is as good as a tick.
-        let _ = poll(&mut fds, timeout.as_millis() as i32);
+        let _ = poll(&mut fds, Timespec::try_from(timeout).ok().as_ref());
         let flags = fds[0].revents();
         if closed(flags) {
             return Ok(Input::Closed);
@@ -415,7 +415,7 @@ fn register_termination_signals() -> Result<Arc<AtomicUsize>> {
 /// capture, so a panic can leave capture on. Acceptable — a crash is rare and
 /// the next program's init resets it; wire a custom hook only if it bites.
 fn init_review_terminal() -> DefaultTerminal {
-    let terminal = ratatui::init();
+    let terminal = crate::tui::init();
     // Best-effort: a terminal that rejects mouse capture just won't wheel-scroll;
     // the keyboard path is unaffected.
     let _ = execute!(std::io::stdout(), EnableMouseCapture);
@@ -435,7 +435,7 @@ fn restore_review_terminal() {
     let _ = write_input_modes_disable(std::io::stdout());
     let _ = execute!(std::io::stdout(), Show);
     // `restore` prints an error, and that panics once the terminal is gone.
-    let _ = ratatui::try_restore();
+    let _ = crate::tui::try_restore();
 }
 
 fn write_input_modes_disable(mut writer: impl std::io::Write) -> std::io::Result<()> {
@@ -2069,7 +2069,7 @@ fn suspend_and_resume(terminal: &mut DefaultTerminal) {
     restore_review_terminal();
     // Stop ourselves; control returns to the shell. Best-effort — if the signal
     // cannot be raised we simply re-enter below rather than hanging.
-    let _ = kill_process(getpid(), Signal::Tstp);
+    let _ = kill_process(getpid(), Signal::TSTP);
     // Foregrounded again: re-enter the alternate screen; the loop redraws.
     *terminal = init_review_terminal();
 }
@@ -2139,7 +2139,7 @@ struct ReviewFrame<'a> {
 
 /// The last check on what reaches the terminal: ratatui passes control characters
 /// on. Diff text has none left by now; this covers whatever else came from outside.
-fn keep_terminal_safe(buffer: &mut ratatui::buffer::Buffer) {
+fn keep_terminal_safe(buffer: &mut crate::tui::buffer::Buffer) {
     for cell in &mut buffer.content {
         if cell.symbol().contains(char::is_control) {
             let safe: String = cell.symbol().chars().filter(|c| !c.is_control()).collect();
@@ -3074,8 +3074,8 @@ fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
 mod tests {
     use super::*;
     use crate::render::render_diff;
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
+    use crate::tui::backend::TestBackend;
+    use crate::tui::Terminal;
 
     // A 3-file diff so the sidebar lists multiple entries with varied counts.
     const MULTI_FILE: &str = "\
@@ -3595,7 +3595,7 @@ index 5555555..6666666 100644
 
     #[test]
     fn wheel_scroll_maps_scroll_events_and_ignores_others() {
-        use ratatui::crossterm::event::MouseEventKind;
+        use crate::tui::crossterm::event::MouseEventKind;
         // Down advances by step, clamped at max; Up backs off toward 0.
         assert_eq!(wheel_scroll(MouseEventKind::ScrollDown, 0, 3, 10), Some(3));
         assert_eq!(wheel_scroll(MouseEventKind::ScrollDown, 9, 3, 10), Some(10));
