@@ -27,6 +27,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
       - name: Verify tag matches Cargo package version
         run: |
           set -euo pipefail
@@ -76,6 +78,8 @@ jobs:
             os: macos-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30
       # Builds `revu` for the target and uploads `revu-<target>.tar.gz` to the
       # GitHub Release created above. Handles cross-compilation (musl, aarch64)
@@ -114,6 +118,8 @@ jobs:
       TAP_REPO: lgbarn/homebrew-tap
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
       - name: Regenerate formula and push to tap
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

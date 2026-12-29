@@ -11,7 +11,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -137,7 +138,7 @@ impl Config {
     /// swallowed (the smoke test requires that).
     pub fn load(overrides: &ConfigOverrides) -> Result<Config> {
         let global = global_config_path().and_then(|p| fs::read_to_string(p).ok());
-        let repo = fs::read_to_string(repo_config_path()).ok();
+        let repo = read_repo_config(&repo_config_path());
         resolve(global.as_deref(), repo.as_deref(), overrides)
     }
 }
@@ -247,9 +248,43 @@ fn repo_config_path() -> PathBuf {
     root.join(".revu").join("config.toml")
 }
 
+/// Far more than any real config needs.
+const MAX_REPO_CONFIG_BYTES: u64 = 1024 * 1024;
+
+/// Read the repository's config, which may come from a stranger: as a link to an
+/// endless device or a pipe it would fill the memory or wait forever.
+fn read_repo_config(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_REPO_CONFIG_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    let file = fs::File::open(path).ok()?;
+    file.take(MAX_REPO_CONFIG_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_regular_file_of_sane_size_is_a_repo_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "theme = \"nord\"\n").unwrap();
+        assert_eq!(read_repo_config(&path).unwrap(), "theme = \"nord\"\n");
+        fs::write(&path, "#".repeat(MAX_REPO_CONFIG_BYTES as usize + 1)).unwrap();
+        assert_eq!(read_repo_config(&path), None);
+        #[cfg(unix)]
+        {
+            fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink("/dev/zero", &path).unwrap();
+            assert_eq!(read_repo_config(&path), None);
+        }
+    }
 
     #[test]
     fn defaults_when_no_layers_present() {

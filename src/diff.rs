@@ -465,6 +465,41 @@ fn codes_indicate_move(codes: &[u16]) -> bool {
     false
 }
 
+/// Whether `c` is invisible and can make text read differently from what it is:
+/// direction controls ("Trojan Source"), zero-width characters, and tags, which
+/// people cannot see but a coding agent reads. Joiners are left alone because
+/// emoji and several scripts need them.
+fn is_deceptive(c: char) -> bool {
+    matches!(c,
+        '\u{61c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
+}
+
+/// Spell out deceptive characters as `<U+202E>`, so that neither a reviewer nor
+/// an agent misses them. Run it before anything computes positions in a line.
+pub fn reveal_invisible(model: &mut DiffModel) {
+    let reveal = |text: &mut String| {
+        if !text.contains(is_deceptive) {
+            return;
+        }
+        let mut shown = String::with_capacity(text.len() + 8);
+        for c in text.chars() {
+            if is_deceptive(c) {
+                shown.push_str(&format!("<U+{:04X}>", c as u32));
+            } else {
+                shown.push(c);
+            }
+        }
+        *text = shown;
+    };
+    model.preamble.iter_mut().for_each(reveal);
+    for file in &mut model.files {
+        file.preamble.iter_mut().for_each(reveal);
+        let lines = file.hunks.iter_mut().flat_map(|hunk| &mut hunk.lines);
+        lines.for_each(|line| reveal(&mut line.content));
+    }
+}
+
 fn flush_hunk(file: &mut Option<FileDiff>, hunk: &mut Option<Hunk>) {
     if let (Some(f), Some(h)) = (file.as_mut(), hunk.take()) {
         f.hunks.push(h);
@@ -584,6 +619,19 @@ fn unquote_c_path_bytes(body: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deceptive_characters_are_spelled_out_and_emoji_survive() {
+        let family = "\u{1f468}\u{200d}\u{1f469}";
+        let mut model = parse_unified_diff(&format!(
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+a\u{202e}b\u{200b}c\u{e0069} {family}\n"
+        ));
+        reveal_invisible(&mut model);
+        assert_eq!(
+            model.files[0].hunks[0].lines[0].content,
+            format!("a<U+202E>b<U+200B>c<U+E0069> {family}")
+        );
+    }
 
     #[test]
     fn parses_multiple_files_and_hunks() {

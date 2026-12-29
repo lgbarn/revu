@@ -80,13 +80,17 @@ fn command(opener: Opener, dir: &Path, cwd: &Path, argv: &[OsString]) -> Result<
             let pane = std::env::var("TMUX_PANE").unwrap_or_default();
             if tmux_width(&pane) >= MIN_SPLIT_WIDTH {
                 command.args(["split-window", "-h", "-l", "60%"]);
+                if !pane.is_empty() {
+                    command.args(["-t", &pane]);
+                }
             } else {
+                // Takes no pane as its target; tmux finds the session itself.
                 command.args(["new-window", "-n", "revu"]);
             }
-            if !pane.is_empty() {
-                command.args(["-t", &pane]);
-            }
-            command.arg("-c").arg(cwd).args(argv);
+            // Not `-c cwd`: tmux expands formats in it, and `#(...)` in the name of
+            // a directory would run as a command. Without it, tmux starts in the
+            // directory that it was itself run from.
+            command.current_dir(cwd).args(argv);
         }
         Opener::Zellij => {
             command = Command::new("zellij");
@@ -250,5 +254,15 @@ mod tests {
         let script = write_script(dir.path(), &cwd, &argv).unwrap();
         let output = Command::new(script).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&output.stdout), "a b|`id`|it's|");
+    }
+
+    /// tmux runs `#(...)` in the options where it expands formats.
+    #[test]
+    fn tmux_never_gets_the_directory_as_an_argument() {
+        let cwd = Path::new("/tmp/x#(touch pwned)");
+        let argv = [OsString::from("/bin/revu"), OsString::from("diff")];
+        let command = command(Opener::Tmux, Path::new("/tmp"), cwd, &argv).unwrap();
+        assert!(command.get_args().all(|arg| arg != "-c" && arg != cwd));
+        assert_eq!(command.get_current_dir(), Some(cwd));
     }
 }

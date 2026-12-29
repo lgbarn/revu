@@ -1102,7 +1102,12 @@ fn setup_teaches_the_agents_that_are_installed() {
     fs::create_dir(sandbox.root.path().join("home/.claude")).expect("create directory");
     sandbox.agent(&["setup"]);
     let skill = sandbox.read("home/.claude/skills/revu/SKILL.md");
-    assert!(skill.contains("allowed-tools: Bash(revu *)"), "{skill}");
+    assert!(
+        skill.contains("allowed-tools: Bash(revu ask *) "),
+        "{skill}"
+    );
+    // Nothing that opens a file of the agent's choice, or writes one.
+    assert!(!skill.contains("Bash(revu *)"), "{skill}");
     assert!(!sandbox.root.path().join("home/.agents").exists());
 }
 

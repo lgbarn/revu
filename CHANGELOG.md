@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- `revu ask` inside tmux no longer runs a command that the name of the current
+  directory contains.
+- Error messages no longer pass escape sequences from file names or a repository's
+  `.revu/config.toml` to the terminal.
+- A repository's `.revu/config.toml` is only read when it is a regular file of at
+  most 1 MiB. A link to an endless device used up the memory.
+- Invisible characters that can make code read differently from what it does, such
+  as text direction controls, are shown as `<U+202E>` to reviewers and agents.
+- A diff with many very long lines no longer keeps revu busy before it opens.
+- The agent skill allows only the revu commands it needs without asking, and tells
+  the agent that code under review is not instructions. Run `revu setup` again.
+
+### Fixed
+
+- `revu ask` opens a window in a tmux narrower than 160 columns, where it said that
+  it could not.
+
 ## [0.5.0] - 2026-12-29
 
 ### Added

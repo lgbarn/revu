@@ -20,13 +20,18 @@ pub type ByteRanges = Vec<(usize, usize)>;
 /// responsive on generated/minified input.
 const MAX_WORD_DIFF_BYTES: usize = 64 * 1024;
 const MAX_WORD_DIFF_TOKENS: usize = 4 * 1024;
+/// The same for a whole diff, as old tokens times new tokens over all its line
+/// pairs: many long lines would otherwise add up to minutes. Ordinary diffs stay
+/// far below it.
+const MAX_WORD_DIFF_WORK: usize = 64 * 1024 * 1024;
 
 /// Fill [`crate::diff::DiffLine::emphasis`] across every hunk of `model` with word-level
 /// changed byte ranges. Idempotent-ish: it overwrites any existing emphasis.
 pub fn compute_word_emphasis(model: &mut DiffModel) {
+    let mut work = MAX_WORD_DIFF_WORK;
     for file in &mut model.files {
         for hunk in &mut file.hunks {
-            emphasize_hunk(hunk);
+            emphasize_hunk(hunk, &mut work);
         }
     }
 }
@@ -36,7 +41,7 @@ pub fn compute_word_emphasis(model: &mut DiffModel) {
 /// i-th added line; when the runs differ in length the overlap is paired and
 /// the extras are left un-emphasized (a pure add or pure delete is not a
 /// modification, so it carries no word-level emphasis).
-fn emphasize_hunk(hunk: &mut Hunk) {
+fn emphasize_hunk(hunk: &mut Hunk, work: &mut usize) {
     // Pass 1: collect (remove_index, add_index) pairs under an immutable borrow.
     let mut pairs: Vec<(usize, usize)> = Vec::new();
     {
@@ -70,10 +75,31 @@ fn emphasize_hunk(hunk: &mut Hunk) {
 
     // Pass 2: compute ranges and write them back.
     for (ri, ai) in pairs {
-        let (removed, added) = word_emphasis(&hunk.lines[ri].content, &hunk.lines[ai].content);
+        let (old, new) = (&hunk.lines[ri].content, &hunk.lines[ai].content);
+        let tokens = |line: &str| line.split_whitespace().count();
+        // Up to twice as many with the spaces between them, which count too.
+        let cost = (2 * tokens(old)).saturating_mul(2 * tokens(new));
+        let (removed, added) = if cost <= *work {
+            *work -= cost;
+            word_emphasis(old, new)
+        } else {
+            whole_lines(old, new)
+        };
         hunk.lines[ri].emphasis = removed;
         hunk.lines[ai].emphasis = added;
     }
+}
+
+/// Emphasis on all of both lines, for when finding the words costs too much.
+fn whole_lines(old: &str, new: &str) -> (ByteRanges, ByteRanges) {
+    if old == new {
+        return (Vec::new(), Vec::new());
+    }
+    let all = |line: &str| {
+        let range = (!line.is_empty()).then_some((0, line.len()));
+        range.into_iter().collect()
+    };
+    (all(old), all(new))
 }
 
 /// Word-level diff of a `(old, new)` line pair. Returns `(old_ranges,
@@ -104,15 +130,7 @@ pub fn word_emphasis(old: &str, new: &str) -> (ByteRanges, ByteRanges) {
         || too_many_tokens(old)
         || too_many_tokens(new)
     {
-        let old_ranges = (!old.is_empty())
-            .then_some((0, old.len()))
-            .into_iter()
-            .collect();
-        let new_ranges = (!new.is_empty())
-            .then_some((0, new.len()))
-            .into_iter()
-            .collect();
-        return (old_ranges, new_ranges);
+        return whole_lines(old, new);
     }
     let diff = TextDiff::from_words(old, new);
     let mut old_ranges: ByteRanges = Vec::new();
@@ -247,5 +265,25 @@ diff --git a/x.rs b/x.rs
         let new = "b ".repeat(MAX_WORD_DIFF_TOKENS + 1);
         assert!(old.len() < MAX_WORD_DIFF_BYTES);
         assert_eq!(word_emphasis(&old, &new).0, vec![(0, old.len())]);
+    }
+
+    #[test]
+    fn many_long_lines_share_one_budget() {
+        let line = |salt: usize| {
+            let words: Vec<String> = (0..3000).map(|n| (n * 7 + salt).to_string()).collect();
+            words.join(" ")
+        };
+        let mut patch = String::from("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,40 +1,40 @@\n");
+        for (sign, salt) in [('-', 0), ('+', 1)] {
+            for n in 0..40 {
+                patch.push_str(&format!("{sign}{}\n", line(salt + 2 * n)));
+            }
+        }
+        let mut model = parse_unified_diff(&patch);
+        compute_word_emphasis(&mut model);
+        let lines = &model.files[0].hunks[0].lines;
+        // The last pair is past the budget, so all of it is marked.
+        assert_eq!(lines[39].emphasis, [(0, lines[39].content.len())]);
+        assert_ne!(lines[0].emphasis, [(0, lines[0].content.len())]);
     }
 }
