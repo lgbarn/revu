@@ -1,8 +1,8 @@
 //! Supply-chain guard (no network / no telemetry).
 //!
 //! revu is sync and offline by design: it performs no outbound network calls
-//! and emits no telemetry (the hunk-style phone-home update check is
-//! intentionally absent). This test parses the committed `Cargo.lock` and fails
+//! and emits no telemetry (there is intentionally no phone-home
+//! update check). This test parses the committed `Cargo.lock` and fails
 //! if any crate from a focused denylist of HTTP-client / async-runtime /
 //! telemetry crates enters the resolved dependency graph.
 //!
