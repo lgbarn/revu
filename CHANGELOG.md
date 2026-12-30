@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-29
+
 ### Fixed
 
 - Copying works inside tmux with its default settings. revu said "copied", but tmux
@@ -395,7 +397,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   detection; configuration via `~/.config/revu/config.toml` and a repo-local
   `.revu/config.toml`. No telemetry and zero network calls.
 
-[Unreleased]: https://github.com/lgbarn/revu/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/lgbarn/revu/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/lgbarn/revu/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/lgbarn/revu/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/lgbarn/revu/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/lgbarn/revu/compare/v0.5.2...v0.6.0
