@@ -46,7 +46,7 @@ revu is a single Rust binary: a terminal diff/review tool. Data flows
 | `search.rs` | In-diff text search over the rendered lines. |
 | `blame.rs` | `git blame --porcelain` parsing for the blame gutter. |
 | `live.rs` | Which diff sources can be reloaded, and which refresh live by default. |
-| `osc.rs` | OSC 52 clipboard copy of selected lines and comments. |
+| `osc.rs` | OSC 52 clipboard copy of selected lines and comments. tmux drops that by default, so inside tmux the text also goes to `tmux load-buffer -w`. |
 | `theme.rs` | Theme catalog, custom-theme parsing, terminal light/dark detection. |
 | `config.rs` | Layered config (global + repo-local TOML) + CLI overrides. The repo-local file cannot set colors, because it may be a stranger's. |
 | `state.rs` | View-state (`state.json`) persistence across runs, for what no config file sets. |

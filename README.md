@@ -393,9 +393,14 @@ deletes a word, and `Ctrl-U` deletes everything.
 | `Ctrl-Z` | suspend (resume with `fg`) |
 | `q`, `Esc`, or `Ctrl-C` | quit |
 
-Copying uses OSC 52, so it also works over SSH, in terminals that support it. tmux
-drops it by default. With `set -s set-clipboard on` in `~/.tmux.conf`, it lets revu
-and every other program in it set the clipboard.
+Copying uses OSC 52, so it also works over SSH, in terminals that support it. It works
+inside tmux too: revu hands the text to tmux, which puts it on the clipboard and keeps
+it as its newest buffer.
+
+revu cannot do that when it runs on a server that you reached over SSH from inside tmux.
+That tmux drops OSC 52 unless you put `set -s set-clipboard on` in `~/.tmux.conf` on your
+own computer. Every program in it can then set the clipboard, and also read what was last
+copied in tmux. In tmux 3.7 or newer, `set -s get-clipboard off` stops the reading.
 
 ## Configuration
 

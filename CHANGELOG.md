@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Copying works inside tmux with its default settings. revu said "copied", but tmux
+  dropped the text. Now tmux puts it on the clipboard, and keeps it as its newest buffer.
+  When revu runs on a server that you reached from inside tmux, that tmux still needs
+  `set -s set-clipboard on`.
+
 ## [0.7.0] - 2026-12-29
 
 ### Added

@@ -40,8 +40,9 @@ CI (`.github/workflows/ci.yml`) runs what `just check` does, and three things mo
   `cargo insta review`.
 - `tests/terminal.rs` runs the real binary in a pseudo-terminal: keys, mouse, live
   refresh, comments, git's pager, the agent commands, and pull and merge requests with
-  stand-ins for `gh` and `glab`. Add a test there when you change a key, a mouse
-  action, or a command.
+  stand-ins for `gh` and `glab`. One test copies inside a real tmux, and is skipped
+  where there is none. Add a test there when you change a key, a mouse action, or a
+  command.
 - `tests/supply_chain.rs` fails when a network or telemetry crate enters the
   dependency tree.
 
@@ -57,6 +58,8 @@ The tests cannot reach everything. Try these yourself when you change them:
   tmux is tested, with a stand-in. Run `revu ask` inside the one that you changed.
 - **Submitting a review** (`S` in `revu pr`): submit one to a pull or merge request
   of your own.
+- **Copying** (`osc.rs`): the tests only see what the terminal is told. Drag over some
+  lines and paste them in another program, outside tmux and inside.
 
 ## Dependency policy
 

@@ -1403,7 +1403,7 @@ fn run_loop(
                             if let Some((s, e)) = selection {
                                 let text = osc::selected_lines_text(&line_texts, s, e);
                                 if !text.is_empty() {
-                                    let _ = write_osc52_copy(&text);
+                                    osc::copy(&text);
                                     let n = s.max(e) - s.min(e) + 1;
                                     let plural = if n == 1 { "" } else { "s" };
                                     notice =
@@ -1771,7 +1771,7 @@ fn run_loop(
                     notice = Some(if comments.written() == 0 {
                         " no comments to copy ".to_string()
                     } else {
-                        let _ = write_osc52_copy(&comments.export());
+                        osc::copy(&comments.export());
                         format!(" copied {} to clipboard ", comments.count_label())
                     });
                 }
@@ -2012,7 +2012,7 @@ fn send_to_agent(comments: &mut Comments, model: &DiffModel, waiting: bool) -> S
     if unread.is_empty() {
         return " no new comments to send ".to_string();
     }
-    let _ = write_osc52_copy(&agent::for_agent(&unread));
+    osc::copy(&agent::for_agent(&unread));
     let count = count_label(unread.len());
     if !comments.is_saved() {
         return format!(" copied {count} for your agent: paste them there ");
@@ -2861,16 +2861,6 @@ fn wheel_scroll(
         MouseEventKind::ScrollUp => Some(offset.saturating_sub(step)),
         _ => None,
     }
-}
-
-/// Write the OSC 52 clipboard-copy escape for `text` straight to the terminal
-/// (out of band — ratatui never sees it). Best-effort: a write failure just
-/// means the copy didn't take, which the caller already treats as non-fatal.
-fn write_osc52_copy(text: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut out = std::io::stdout();
-    out.write_all(osc::osc52_copy(text).as_bytes())?;
-    out.flush()
 }
 
 /// Where to run `git blame`, and at which revision (`None`: the working tree).
