@@ -72,6 +72,11 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+      # One test copies inside a real tmux and is skipped without it, so trouble with
+      # the package server does not hold up the others.
+      - name: Install tmux
+        run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
+        continue-on-error: true
       # `cargo test` runs tests/supply_chain.rs, which fails if any
       # network/telemetry crate enters the dependency tree.
       - run: cargo test --all-targets
@@ -88,6 +93,13 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+      # As above. Homebrew has the newest tmux.
+      - name: Install tmux
+        run: brew install tmux
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        continue-on-error: true
       - run: cargo test --all-targets
 
   crate-budget:

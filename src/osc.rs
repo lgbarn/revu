@@ -1,11 +1,58 @@
 //! OSC 52 clipboard copy: a one-shot terminal escape that sets the system
 //! clipboard, written directly to the terminal (not through ratatui's cell
-//! buffer), so it works over SSH with no clipboard daemon. tmux drops it unless its
-//! `set-clipboard` option is `on`.
+//! buffer), so it works over SSH with no clipboard daemon. tmux drops it by
+//! default, so there the text also goes through tmux's own command.
 //!
-//! Pure and dependency-free: a tiny base64 encoder (OSC 52 payloads are
-//! base64) plus the escape builder and the line-range text extraction, all
-//! unit-testable without a terminal.
+//! Dependency-free: a tiny base64 encoder (OSC 52 payloads are base64) plus the
+//! escape builders and the line-range text extraction, all unit-testable
+//! without a terminal.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+/// Copy `text` to the clipboard. Best-effort: a terminal does not tell whether it
+/// took the text.
+pub fn copy(text: &str) {
+    // Written inside tmux too: its control mode, which iTerm uses, leaves this to the
+    // terminal, and `TMUX` may come from a session that this terminal is not in.
+    let mut sequence = osc52_copy(text);
+    if is_set("TMUX") && !give_to_tmux(text) {
+        sequence += &through_tmux(&sequence);
+    }
+    let mut out = std::io::stdout();
+    let _ = out
+        .write_all(sequence.as_bytes())
+        .and_then(|()| out.flush());
+}
+
+fn is_set(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| !value.is_empty())
+}
+
+/// Have tmux keep `text` as its newest buffer and pass it on to the clipboard. False
+/// when it cannot: `load-buffer -w` came with tmux 3.2.
+fn give_to_tmux(text: &str) -> bool {
+    // With `set-clipboard on`, tmux does the same with the escape from a pane, and this
+    // would leave a second buffer. Not so in a popup, which has no `TMUX_PANE`: before
+    // tmux 3.7, the escape is lost there. `-F` compares without running a shell.
+    let takes_escape = if is_set("TMUX_PANE") {
+        "#{==:#{set-clipboard},on}"
+    } else {
+        "0"
+    };
+    let mut command = Command::new("tmux");
+    command.args(["if-shell", "-F", takes_escape, "", "load-buffer -w -"]);
+    command.stdin(Stdio::piped());
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        // Fails when tmux ends without reading it. Its status says whether that is fine.
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    child.wait().is_ok_and(|status| status.success())
+}
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -36,8 +83,14 @@ fn base64(input: &[u8]) -> String {
 
 /// The OSC 52 escape that copies `text` to the clipboard (`c` = clipboard
 /// selection). Terminals without OSC 52 support ignore it harmlessly.
-pub fn osc52_copy(text: &str) -> String {
+fn osc52_copy(text: &str) -> String {
     format!("\x1b]52;c;{}\x1b\\", base64(text.as_bytes()))
+}
+
+/// `sequence`, wrapped so that tmux passes it on to the terminal around it unread.
+/// Since tmux 3.3 that needs its `allow-passthrough` option.
+fn through_tmux(sequence: &str) -> String {
+    format!("\x1bPtmux;{}\x1b\\", sequence.replace('\x1b', "\x1b\x1b"))
 }
 
 /// The plain text of the inclusive line range `[a, b]` (order-independent),
@@ -71,6 +124,14 @@ mod tests {
     #[test]
     fn osc52_wraps_the_base64_payload() {
         assert_eq!(osc52_copy("foo"), "\x1b]52;c;Zm9v\x1b\\");
+    }
+
+    #[test]
+    fn a_sequence_for_the_terminal_around_tmux_has_its_escapes_doubled() {
+        assert_eq!(
+            through_tmux(&osc52_copy("foo")),
+            "\x1bPtmux;\x1b\x1b]52;c;Zm9v\x1b\x1b\\\x1b\\"
+        );
     }
 
     #[test]

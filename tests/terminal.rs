@@ -293,6 +293,27 @@ impl Terminal {
         self.press(&format!("\x1b[<{button};{};{}{end}", column + 1, row + 1));
     }
 
+    /// Drag over three lines of the diff, which copies them.
+    #[track_caller]
+    fn copy_three_lines(&mut self) {
+        self.mouse(0, 60, 3, 'M');
+        self.mouse(32, 60, 5, 'M');
+        self.mouse(0, 60, 5, 'm');
+        self.wait_for("copied 3 lines to clipboard");
+    }
+
+    /// What the terminal was told to put on the clipboard, in base64.
+    fn clipboard(&self) -> Vec<String> {
+        let raw = self.raw();
+        let sequences = raw.split("\x1b]52;").skip(1);
+        let text = |sequence: &str| {
+            let end = sequence.find(['\x07', '\x1b']).expect("an end");
+            let (_, text) = sequence[..end].split_once(';').expect("a text");
+            text.to_string()
+        };
+        sequences.map(text).collect()
+    }
+
     fn screen(&self) -> String {
         self.display
             .lock()
@@ -558,14 +579,82 @@ fn mouse_selects_a_file_and_copies_dragged_lines() {
     revu.mouse(0, 3, 2, 'M');
     revu.mouse(0, 3, 2, 'm');
     revu.wait_for("file 2/2");
-    assert!(!revu.raw().contains("\x1b]52;"), "a click must not copy");
+    assert!(revu.clipboard().is_empty(), "a click must not copy");
 
-    revu.mouse(0, 60, 3, 'M');
-    revu.mouse(32, 60, 5, 'M');
-    revu.mouse(0, 60, 5, 'm');
-    revu.wait_for("copied 3 lines to clipboard");
-    assert!(revu.raw().contains("\x1b]52;c;"), "no clipboard sequence");
+    revu.copy_three_lines();
+    assert_eq!(revu.clipboard().len(), 1);
     revu.quit();
+}
+
+/// Only tmux knows what it passes on, so this runs the real one, if it is there.
+#[test]
+fn a_copy_inside_tmux_reaches_the_clipboard_once() {
+    let sandbox = Sandbox::with_changes();
+    if sandbox.command("tmux").arg("-V").output().is_err() {
+        eprintln!("skipped: there is no tmux");
+        return;
+    }
+    let revu = [REVU, "diff", "--mode", "stack"];
+    let copy = |argv: &[&str]| {
+        let mut terminal = sandbox.terminal(argv);
+        terminal.wait_for("file 1/2");
+        terminal.copy_three_lines();
+        let copied = terminal.clipboard();
+        terminal.quit();
+        copied
+    };
+    let outside = copy(&revu);
+    assert_eq!(outside.len(), 1);
+
+    // By default, tmux ignores the sequence that works outside it.
+    for setting in ["external", "on", "off"] {
+        let start = "tmux -u -f /dev/null -S ../tmux new-session";
+        let mut tmux: Vec<&str> = start.split(' ').collect();
+        tmux.extend(revu);
+        tmux.extend([";", "set-option", "-s", "set-clipboard", setting]);
+        // Takes revu and the server with it when the test fails.
+        tmux.extend([";", "set-option", "destroy-unattached", "on"]);
+        assert_eq!(copy(&tmux), outside, "set-clipboard {setting}");
+    }
+}
+
+/// The parts that need an old tmux or a popup, with a stand-in.
+#[test]
+fn a_copy_is_wrapped_for_a_tmux_that_does_not_take_it() {
+    let sandbox = Sandbox::with_changes();
+    let copy = |variables: &[&str]| {
+        let mut argv = vec!["env"];
+        argv.extend(variables);
+        argv.extend([REVU, "diff", "--mode", "stack"]);
+        let mut revu = sandbox.terminal(&argv);
+        revu.wait_for("file 1/2");
+        revu.copy_three_lines();
+        let raw = revu.raw();
+        revu.quit();
+        raw
+    };
+    let wrapped = "\x1bPtmux;\x1b\x1b]52;c;";
+
+    let script = r#"printf '%s\n' "$@" > ../arguments; cat > ../text"#;
+    sandbox.script("tmux", script);
+    let raw = copy(&["TMUX=x", "TMUX_PANE=%3"]);
+    assert!(!raw.contains(wrapped), "tmux has it already");
+    let text = sandbox.read("text");
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert!(lines[0].ends_with("alpha line 2"), "{text}");
+    assert!(lines[2].ends_with("alpha line 4"), "{text}");
+    assert!(sandbox.read("arguments").contains("set-clipboard"));
+
+    // A popup, where the setting does not tell whether tmux takes the sequence.
+    copy(&["TMUX=x"]);
+    let arguments = sandbox.read("arguments");
+    assert!(arguments.ends_with("load-buffer -w -\n"), "{arguments}");
+    assert!(!arguments.contains("set-clipboard"), "{arguments}");
+
+    sandbox.script("tmux", "echo 'unknown option -- w' >&2; exit 1");
+    let raw = copy(&["TMUX=x", "TMUX_PANE=%3"]);
+    assert!(raw.contains(wrapped), "tmux did not get it");
 }
 
 #[test]
@@ -815,7 +904,7 @@ fn comments_are_shown_copied_and_printed_on_quit() {
     revu.wait_for("┃ rename this");
     revu.press("y");
     revu.wait_for("copied 2 comments to clipboard");
-    assert!(revu.raw().contains("\x1b]52;c;"), "no clipboard sequence");
+    assert_eq!(revu.clipboard().len(), 1);
     // Esc only puts the cursor away.
     revu.press("\x1b");
     revu.wait_for("2 comments  o fold");
